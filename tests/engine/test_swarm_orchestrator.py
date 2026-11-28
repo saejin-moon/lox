@@ -524,11 +524,31 @@ def test_phase1_cli_args_wiki_and_prompts():
     assert args_def.expert_model == "thinkingmachines/inkling-2-small:floor"
     assert args_def.reasoning_effort == "medium"
     assert args_def.seeds == 64
-    assert args_def.race_seeds == 32
+    assert args_def.race_seeds == 64
+    assert args_def.prune_ticks is True
+    assert args_def.keep_tick_generations == 10
     assert args_def.scenario_gate == "off"
 
     args_non_or = parse_args(["--provider", "gemini", "--model", "gemini-2.5-flash"])
     assert args_non_or.expert_model == "gemini-2.5-flash"
+
+    args_eq = parse_args(
+        [
+            "--provider",
+            "openrouter",
+            "--model",
+            "z-ai/glm-5.3-flash",
+            "--seeds",
+            "256",
+            "--no-prune-ticks",
+            "--keep-tick-generations",
+            "25",
+        ]
+    )
+    assert args_eq.seeds == 256
+    assert args_eq.race_seeds == 256
+    assert args_eq.prune_ticks is False
+    assert args_eq.keep_tick_generations == 25
 
     args_custom = parse_args(
         [
@@ -578,6 +598,109 @@ def test_phase1_cli_args_wiki_and_prompts():
         skills={"nav": "def go(): return Action.N\n"},
     )
     assert "fn_24" in user_p  # No silent brs[:20] truncation!
+
+
+def test_productive_proactive_branch_extends_to_five_steps_and_prune_defaults(
+    tmp_path,
+):
+    from lox.author.swarm_peer import PeerCandidate
+    from lox.db.logger import BatchDatabaseLogger
+    from lox.db.schema import init_db
+    from lox.engine.lifecycle import update_proactive_branch_lifecycle
+    from lox.engine.referee_gates import TournamentVerdict
+    from lox.engine.swarm_orchestrator import SwarmCampaignOrchestrator
+
+    db_p = str(tmp_path / "pbranch_ext.duckdb")
+    init_db(db_p).close()
+    logger = BatchDatabaseLogger(db_p)
+
+    # Orchestrator defaults: prune_ticks=True, keep_tick_generations=10, race_seeds=None
+    orch = SwarmCampaignOrchestrator(
+        db_path=db_p,
+        workspace_dir=str(tmp_path / "ws"),
+        frontier_dir=str(tmp_path / "fr"),
+        provider="mock",
+        model="mock-model",
+        seeds_per_batch=16,
+        race_seeds=None,
+    )
+    try:
+        assert orch.db_logger.prune_ticks is True
+        assert orch.keep_tick_generations == 10
+        assert orch.race_seeds is None
+    finally:
+        orch.close()
+
+    cur_fp = "fp_base_123"
+    active_br = {
+        "branch_id": "pbranch_g10_fp_base_",
+        "base_champion_fp": cur_fp,
+        "generation_started": 10,
+        "last_generation": 12,
+        "steps_taken": 3,
+        "max_steps": 4,
+        "status": "active",
+        "capabilities_added": ["cap1"],
+    }
+    p2_cand = PeerCandidate(
+        peer_id="proactive_2",
+        claimed_deficit_id="proactive_sheltered_branch",
+        claimed_label="branch",
+        policy_code="class Policy:\n    pass\n",
+        skills={},
+        sandbox_passed=True,
+        sandbox_metrics={"avg_depth": 4.2},
+        track="proactive_branch",
+    )
+    verdict_step4 = TournamentVerdict(
+        promoted=False,
+        winner_id="incumbent",
+        winner_policy_code="",
+        winner_skills={},
+        winner_batch_eval={},
+        incumbent_avg_depth=3.5,
+        incumbent_avg_score=300.0,
+        winner_avg_depth=3.5,
+        winner_avg_score=300.0,
+        scoreboard=[],
+        all_runner_up_batches=[],
+        select_inc_avg_depth=3.5,
+        select_pair_by_peer={
+            "proactive_2": {"wins": 8, "losses": 2, "winsor_delta": 0.14}
+        },
+        select_stats_by_peer={
+            "proactive_2": {
+                "avg_depth": 4.2,
+                "policy_exceptions": 0,
+                "auto_esc_total": 0,
+            }
+        },
+    )
+
+    update_proactive_branch_lifecycle(
+        db_logger=logger,
+        generation=13,
+        cur_fp=cur_fp,
+        active_branch=active_br,
+        verdict=verdict_step4,
+        peer_candidates=[p2_cand],
+    )
+    br4 = logger.load_active_proactive_branch(cur_fp)
+    assert br4 is not None
+    assert br4["steps_taken"] == 4
+    assert br4["max_steps"] == 5
+    assert br4["status"] == "active"
+
+    # Step 5 reaches max_steps=5 and resets cleanly
+    update_proactive_branch_lifecycle(
+        db_logger=logger,
+        generation=14,
+        cur_fp=cur_fp,
+        active_branch=br4,
+        verdict=verdict_step4,
+        peer_candidates=[p2_cand],
+    )
+    assert logger.load_active_proactive_branch(cur_fp) is None
 
 
 def test_dual_track_1_revision_plus_4_fresh_and_directive_planner(

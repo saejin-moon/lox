@@ -921,3 +921,103 @@ def test_champion_views_include_latest_inc_retained_batch(tmp_path):
         assert tick_ids == ["r87_a"]
     finally:
         con.close()
+
+
+def test_prune_old_telemetry_and_compact_db_cli(tmp_path):
+    from scripts.compact_db import compact_database
+
+    db_p = str(tmp_path / "compact_test.duckdb")
+    con = init_db(db_p)
+    try:
+        # Promoted gen 1 batch + unpromoted gen 2 batch + active stepping stone source + recent gen 12 batch
+        con.execute(
+            """
+            INSERT INTO batches (batch_id, generation, mode, hypothesis_passed, created_at)
+            VALUES ('batch_g1_prom', 1, 'SWARM', TRUE, '2026-01-01 00:00:00'),
+                   ('batch_g2_inc', 2, 'SWARM', FALSE, '2026-01-02 00:00:00'),
+                   ('batch_g12_inc', 12, 'SWARM', FALSE, '2026-01-12 00:00:00')
+            """
+        )
+        # Note: non-champion `select`, `micro_pilot`, `incubate` runs intentionally have NO row in `batches`!
+        con.execute(
+            """
+            INSERT INTO runs (run_id, batch_id, generation, seed, run_kind, is_outlier_good)
+            VALUES ('r1_prom', 'batch_g1_prom', 1, 1, 'champion', FALSE),
+                   ('r2_unprom', 'batch_g2_inc', 2, 2, 'champion', FALSE),
+                   ('r2_outlier', 'batch_g2_inc', 2, 3, 'champion', TRUE),
+                   ('r2_select', 'sel_g2_p1', 2, 4, 'select', FALSE),
+                   ('r2_mp', 'mp_g2_p1', 2, 5, 'micro_pilot', FALSE),
+                   ('r2_stone', 'inc_stone_g2', 2, 6, 'incubate', FALSE),
+                   ('r12_select', 'sel_g12_p1', 12, 7, 'select', FALSE),
+                   ('r12_champ', 'batch_g12_inc', 12, 8, 'champion', FALSE)
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO stepping_stones (
+                stone_id, generation, parent_policy_id, source_peer_id,
+                source_run_kind, source_batch_id, status, policy_code
+            )
+            VALUES ('st_1', 2, 'fp0', 'reactive_1', 'incubate', 'inc_stone_g2', 'active', 'class Policy: pass')
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO expert_runs (run_id, turns, depth, score)
+            VALUES ('exp_1', 500, 4, 300)
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO expert_ticks (run_id, step_idx, turn, depth, hp, max_hp, action_name)
+            VALUES ('exp_1', 1, 1, 1, 16, 16, 'E')
+            """
+        )
+        for rid in (
+            "r1_prom",
+            "r2_unprom",
+            "r2_outlier",
+            "r2_select",
+            "r2_mp",
+            "r2_stone",
+            "r12_select",
+            "r12_champ",
+        ):
+            con.execute(
+                """
+                INSERT INTO ticks (run_id, step_idx, turn, depth, hp, max_hp, action_name, active_function)
+                VALUES (?, 1, 1, 1, 16, 16, 'E', 'explore')
+                """,
+                [rid],
+            )
+    finally:
+        con.close()
+
+    # Dry-run must leave everything untouched
+    dry = compact_database(db_p, keep_generations=5, dry_run=True)
+    assert dry["ticks_pruned"] == 0
+
+    stats = compact_database(db_p, keep_generations=5)
+    assert stats["ticks_pruned"] == 3  # r2_unprom, r2_select, r2_mp pruned
+
+    con_chk = connect_db(db_p, read_only=True)
+    try:
+        remaining_tick_runs = {
+            r[0] for r in con_chk.execute("SELECT run_id FROM ticks").fetchall()
+        }
+        assert remaining_tick_runs == {
+            "r1_prom",
+            "r2_outlier",
+            "r2_stone",
+            "r12_select",
+            "r12_champ",
+        }
+        # 100% of runs, expert_ticks, stepping_stones, and champion views preserved
+        run_cnt = con_chk.execute("SELECT COUNT(*) FROM runs").fetchone()
+        assert run_cnt is not None and run_cnt[0] == 8
+        exp_cnt = con_chk.execute("SELECT COUNT(*) FROM expert_ticks").fetchone()
+        assert exp_cnt is not None and exp_cnt[0] == 1
+        champ_cnt = con_chk.execute("SELECT COUNT(*) FROM champion_runs").fetchone()
+        assert champ_cnt is not None and champ_cnt[0] == 1
+    finally:
+        con_chk.close()

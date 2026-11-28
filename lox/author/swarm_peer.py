@@ -408,6 +408,7 @@ def incubate_candidate(
                 priority_seeds=list(shard_seeds) if shard_seeds else None,
                 shards=organic_shards if organic_shards else None,
                 record_ticks=True,
+                show_progress=False,
             )
             c_runs = cand_eval.get("runs", [])
             if db_path and c_runs:
@@ -520,11 +521,15 @@ def incubate_candidate(
                         if sd in d_succ_set:
                             guard_d_diffs.append(cd - bd)
 
-                    if (
-                        target_bytes_checked >= 2
-                        and total_bytes_checked >= 2
-                        and total_bytes_diverged == 0
-                    ):
+                    is_proactive_track = str(
+                        getattr(candidate, "track", "") or ""
+                    ).strip().lower() in ("proactive_capability", "proactive_branch")
+                    should_reject_zero_div = (
+                        (total_bytes_diverged == 0)
+                        if is_proactive_track
+                        else (target_bytes_checked >= 2 and total_bytes_diverged == 0)
+                    )
+                    if total_bytes_checked >= 2 and should_reject_zero_div:
                         metrics["zero_shard_divergence"] = True
                         candidate.sandbox_metrics = metrics
                         candidate.sandbox_passed = False
@@ -549,8 +554,13 @@ def incubate_candidate(
                         g_delta = sum(guard_d_diffs) / len(guard_d_diffs)
                         metrics["guard_depth_delta"] = round(g_delta, 4)
 
-                    # Catastrophe-only depth regression guard (avoid noisy -0.15 vetoes on 12-14 seeds)
-                    reg_thresh = -0.50 if len(paired_d_diffs) >= 6 else -0.75
+                    # Catastrophe-only depth regression guard:
+                    # reactive tracks keep tight -0.50/-0.75 gate; proactive structural tracks
+                    # allow -0.85/-1.00 on 32 shards so high-variance upgrades reach full S_select.
+                    if is_proactive_track:
+                        reg_thresh = -0.85 if len(paired_d_diffs) >= 6 else -1.00
+                    else:
+                        reg_thresh = -0.50 if len(paired_d_diffs) >= 6 else -0.75
                     if len(paired_d_diffs) >= 4 and avg_d_delta <= reg_thresh:
                         candidate.sandbox_metrics = metrics
                         candidate.sandbox_passed = False
@@ -655,6 +665,8 @@ class SwarmPeerAgent:
         incumbent_skills: dict[str, str] | None = None,
         track: str = "reactive",
         proactive_branch: dict[str, Any] | None = None,
+        shared_baseline_map: dict[int, dict[str, Any]] | None = None,
+        shared_baseline_lock: Any = None,
     ) -> PeerCandidate:
         peer_track = str(track or "reactive").strip().lower()
         skills_copy = dict(current_skills or {})
@@ -740,6 +752,8 @@ class SwarmPeerAgent:
             peer_probe_seeds=list((probe_seeds or [])[:12]),
             max_peer_micro_pilots=4,
             peer_id=self.peer_id,
+            shared_baseline_map=shared_baseline_map,
+            shared_baseline_lock=shared_baseline_lock,
         )
         self.author.tools.enforce_peer_research_gate = self.provider != "mock"
         self.author.tools.current_policy_code = str(current_policy or "")

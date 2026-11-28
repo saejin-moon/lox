@@ -1274,3 +1274,128 @@ def test_post_incubation_auto_recover_rescues_winning_micro_pilot(tmp_path):
         )
     assert res.sandbox_passed is True
     assert "Action.E" in res.policy_code
+
+
+def test_micro_pilot_updates_shared_baselines_on_horizon_mismatch(tmp_path):
+    import threading
+
+    from lox.author.tools import AuthorToolRegistry
+    from lox.author.tools.micro_pilot import run_peer_paired_micro_pilot
+    from lox.db.schema import connect_db, init_db
+
+    dbp = str(tmp_path / "mp_shared.duckdb")
+    init_db(dbp).close()
+
+    base_pol = "from lox.env.actions import Action\nclass Policy:\n    def step(self, s):\n        return Action.WAIT\n"
+    cand_pol = "from lox.env.actions import Action\nclass Policy:\n    def step(self, s):\n        return Action.SEARCH\n"
+
+    class _CountingPool:
+        max_steps = 2000
+
+        def __init__(self):
+            self.base_calls = 0
+            self.cand_calls = 0
+
+        def evaluate_batch(self, batch_id, policy_code, **kwargs):
+            seeds = list(kwargs.get("priority_seeds") or [])
+            if "Action.WAIT" in policy_code:
+                self.base_calls += 1
+                return {
+                    "batch_id": batch_id,
+                    "runs": [
+                        {
+                            "seed": sd,
+                            "depth": 1,
+                            "max_depth": 1,
+                            "score": 80,
+                            "turns": 150,
+                            "steps": 180,
+                            "policy_exceptions": 0,
+                        }
+                        for sd in seeds
+                    ],
+                }
+            self.cand_calls += 1
+            return {
+                "batch_id": batch_id,
+                "runs": [
+                    {
+                        "seed": sd,
+                        "depth": 2,
+                        "max_depth": 2,
+                        "score": 160,
+                        "turns": 200,
+                        "steps": 220,
+                        "policy_exceptions": 0,
+                    }
+                    for sd in seeds
+                ],
+            }
+
+    pool = _CountingPool()
+    shared_map: dict[int, dict] = {
+        # Stale horizon baseline (> 6500 steps vs eval_pool.max_steps == 2000)
+        101: {
+            "seed": 101,
+            "depth": 3,
+            "max_depth": 3,
+            "score": 300,
+            "turns": 3000,
+            "steps": 7500,
+        },
+        102: {
+            "seed": 102,
+            "depth": 3,
+            "max_depth": 3,
+            "score": 300,
+            "turns": 3000,
+            "steps": 7500,
+        },
+    }
+    shared_lock = threading.Lock()
+
+    reg1 = AuthorToolRegistry(db_path=dbp)
+    reg1.configure_generation(
+        generation=10,
+        mode="SWARM_PEER",
+        peer_id="reactive_1",
+        pool=pool,
+        baseline_runs=list(shared_map.values()),
+        peer_target_seeds=[101, 102],
+        shared_baseline_map=shared_map,
+        shared_baseline_lock=shared_lock,
+    )
+    reg1.current_policy_code = base_pol
+    mp1 = run_peer_paired_micro_pilot(reg1, cand_pol, {})
+    assert "Paired Micro-Pilot" in mp1, mp1
+    assert "ZERO-DIVERGENCE WARNING" not in mp1
+    assert pool.base_calls == 1
+    assert shared_map[101]["steps"] == 180
+    assert reg1.baseline_runs[0]["steps"] == 180
+
+    # Sibling peer reuses refreshed shared_map -> zero baseline re-runs or duplicate DB rows!
+    reg2 = AuthorToolRegistry(db_path=dbp)
+    reg2.configure_generation(
+        generation=10,
+        mode="SWARM_PEER",
+        peer_id="reactive_2",
+        pool=pool,
+        baseline_runs=list(shared_map.values()),
+        peer_target_seeds=[101, 102],
+        shared_baseline_map=shared_map,
+        shared_baseline_lock=shared_lock,
+    )
+    reg2.current_policy_code = base_pol
+    mp2 = run_peer_paired_micro_pilot(reg2, cand_pol, {})
+    assert "Paired Micro-Pilot" in mp2, mp2
+    assert pool.base_calls == 1
+    assert pool.cand_calls == 2
+
+    con = connect_db(dbp, read_only=True)
+    try:
+        cnt = con.execute(
+            "SELECT COUNT(*) FROM runs WHERE run_kind = 'micro_pilot_baseline'"
+        ).fetchone()
+        assert cnt is not None and cnt[0] == 2
+    finally:
+        con.close()

@@ -59,11 +59,23 @@ def run_peer_paired_micro_pilot(
     if not all_seeds:
         return ""
 
-    base_by_seed: dict[int, dict[str, Any]] = {
-        int(r["seed"]): r
-        for r in (registry.baseline_runs or [])
-        if isinstance(r, dict) and "seed" in r and not r.get("is_shard")
-    }
+    shared_map = getattr(registry, "shared_baseline_map", None)
+    bs_lock = getattr(registry, "shared_baseline_lock", None) or _PEER_MICRO_PILOT_LOCK
+
+    def _load_base_snapshot() -> dict[int, dict[str, Any]]:
+        snap: dict[int, dict[str, Any]] = {
+            int(r["seed"]): r
+            for r in (registry.baseline_runs or [])
+            if isinstance(r, dict) and "seed" in r and not r.get("is_shard")
+        }
+        if isinstance(shared_map, dict):
+            for sd_k, run_v in shared_map.items():
+                if isinstance(run_v, dict) and not run_v.get("is_shard"):
+                    snap[int(sd_k)] = run_v
+        return snap
+
+    with bs_lock:
+        base_by_seed = _load_base_snapshot()
 
     # Include ALL selected seeds (guards, targets, probes) when sizing step horizon so a
     # long guard seed is never artificially truncated against a longer cached incumbent run!
@@ -86,17 +98,6 @@ def run_peer_paired_micro_pilot(
     desired_cap = 6500 if max_cached_horizon >= 4000 else max(4000, max_cached_horizon)
     micro_max_steps = max(200, min(pool_cap, desired_cap))
 
-    # Any seed missing from cache OR cached with a longer run than `micro_max_steps`
-    # must be evaluated at the exact same `micro_max_steps` so comparison is strictly apples-to-apples.
-    missing_base = [s for s in all_seeds if s not in base_by_seed]
-    horizon_mismatch_base = [
-        s
-        for s in all_seeds
-        if s in base_by_seed
-        and int(base_by_seed[s].get("steps", 0) or 0) > micro_max_steps
-    ]
-    base_eval_seeds = list(dict.fromkeys(missing_base + horizon_mismatch_base))
-
     attempt_idx = registry.peer_micro_pilots_used + 1
     peer_tag = str(registry.peer_id or "peer")
     base_batch_id = f"peer_mp_inc_g{registry.generation}_{peer_tag}_a{attempt_idx}_{int(time.time() * 1000)}"
@@ -111,7 +112,18 @@ def run_peer_paired_micro_pilot(
             if registry.baseline_skills is not None
             else registry.skills
         )
-        with _PEER_MICRO_PILOT_LOCK:
+        # Lock ONLY around checking/filling missing or horizon-mismatched shared baseline runs,
+        # writing updated `micro_max_steps`-matched entries back so no seed ever re-runs twice!
+        with bs_lock:
+            base_by_seed = _load_base_snapshot()
+            missing_base = [s for s in all_seeds if s not in base_by_seed]
+            horizon_mismatch_base = [
+                s
+                for s in all_seeds
+                if s in base_by_seed
+                and int(base_by_seed[s].get("steps", 0) or 0) > micro_max_steps
+            ]
+            base_eval_seeds = list(dict.fromkeys(missing_base + horizon_mismatch_base))
             if base_eval_seeds and base_pol_eval.strip():
                 base_res = registry.pool.evaluate_batch(
                     batch_id=base_batch_id,
@@ -124,25 +136,37 @@ def run_peer_paired_micro_pilot(
                     record_ticks=True,
                     show_progress=False,
                 )
+                seed_to_idx = {
+                    int(r["seed"]): idx_r
+                    for idx_r, r in enumerate(registry.baseline_runs or [])
+                    if isinstance(r, dict) and "seed" in r and not r.get("is_shard")
+                }
                 for br in base_res.get("runs", []) or []:
                     if isinstance(br, dict) and "seed" in br:
                         sd_i = int(br["seed"])
-                        base_by_seed[sd_i] = dict(br)
-                        if sd_i in missing_base:
-                            registry.baseline_runs.append(dict(br))
-                        new_base_runs.append(dict(br))
+                        br_copy = dict(br)
+                        base_by_seed[sd_i] = br_copy
+                        if isinstance(shared_map, dict):
+                            shared_map[sd_i] = br_copy
+                        if sd_i in seed_to_idx:
+                            registry.baseline_runs[seed_to_idx[sd_i]] = br_copy
+                        else:
+                            seed_to_idx[sd_i] = len(registry.baseline_runs)
+                            registry.baseline_runs.append(br_copy)
+                        new_base_runs.append(br_copy)
 
-            cand_res = registry.pool.evaluate_batch(
-                batch_id=cand_batch_id,
-                policy_code=policy_code,
-                macros_code="",
-                skills=cand_skills,
-                target_episodes=len(all_seeds),
-                priority_seeds=all_seeds,
-                max_steps=micro_max_steps,
-                record_ticks=True,
-                show_progress=False,
-            )
+        # Evaluate candidate outside any global micro-pilot lock so all 4 peers run concurrently!
+        cand_res = registry.pool.evaluate_batch(
+            batch_id=cand_batch_id,
+            policy_code=policy_code,
+            macros_code="",
+            skills=cand_skills,
+            target_episodes=len(all_seeds),
+            priority_seeds=all_seeds,
+            max_steps=micro_max_steps,
+            record_ticks=True,
+            show_progress=False,
+        )
     except Exception as exc:
         return f"\n- Paired Micro-Pilot: unavailable ({type(exc).__name__}: {exc})"
 
@@ -171,18 +195,14 @@ def run_peer_paired_micro_pilot(
                 attempt_num=attempt_idx,
                 run_id_prefix=f"g{registry.generation}_{peer_tag}_mp{attempt_idx}",
             )
-            paired_base_runs = (
-                new_base_runs
-                if len(new_base_runs) == len(all_seeds)
-                else [base_by_seed[sd] for sd in all_seeds if sd in base_by_seed]
-            )
-            if paired_base_runs:
+            # Persist ONLY newly evaluated baseline runs so cached baseline ticks are never duplicated on every attempt
+            if new_base_runs:
                 mp_ticks_logged += db_log.save_runs_and_ticks(
                     batch_id=base_batch_id,
                     generation=int(registry.generation),
                     run_kind="micro_pilot_baseline",
                     peer_id=peer_tag,
-                    runs=paired_base_runs,
+                    runs=new_base_runs,
                     attempt_num=attempt_idx,
                     run_id_prefix=f"g{registry.generation}_{peer_tag}_mp{attempt_idx}_base",
                 )

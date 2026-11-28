@@ -1187,3 +1187,242 @@ def test_g9_eligible_winner_outranks_tie_noise_stage1_attempts_and_monster_resea
     reg.query_monster("floating eye")
     _msg, st = reg.dry_run_policy(base_pol, seed=42, max_turns=15)
     assert st != "RESEARCH_REQUIRED"
+
+
+def test_stack_admission_floor_dominance_and_parent_fallback():
+    from lox.author.swarm_peer import PeerCandidate
+    from lox.engine.swarm_referee import SwarmReferee
+
+    base_pol = "from lox.env.actions import Action\nclass Policy:\n    def step(self, s):\n        return Action.WAIT\n"
+    pol_win = base_pol + "\ndef _win_fn(s):\n    return Action.SEARCH\n"
+    pol_noop = base_pol + "\ndef _noop_fn(s):\n    return Action.WAIT\n"
+    pol_noisy = base_pol + "\ndef _noisy_fn(s):\n    return Action.E\n"
+
+    def _run_row(batch_id: str, idx: int, seed: int, depth: int, score: int) -> dict:
+        return {
+            "run_id": f"{batch_id}_r{idx}",
+            "seed": seed,
+            "depth": depth,
+            "max_depth": depth,
+            "score": score,
+            "unique_tiles": 25,
+            "turns": 800,
+            "final_ac": 6,
+            "xp_level": 2,
+            "end_reason": "killed by newt",
+        }
+
+    # Case 1: Admission floor blocks 1W/0L (+0.000) no-op from forming stacks,
+    # and paired `stack vs top_a` dominance blocks a noisy stack from replacing `reactive_1`.
+    class _GuardPool:
+        def evaluate_batch(self, batch_id, policy_code, **kwargs):
+            s_list = list(kwargs.get("priority_seeds") or [])
+            is_select = "_sel_" in batch_id
+            runs = []
+            for idx, sd in enumerate(s_list):
+                if "_inc" in batch_id:
+                    runs.append(_run_row(batch_id, idx, sd, 1, 100))
+                elif "_win_fn" in policy_code and "_noisy_fn" in policy_code:
+                    # Stack degrades relative to clean `reactive_1` (+2 only on 9, -1 on 4)
+                    d, sc = (3, 150) if idx < 9 else ((1, 85) if idx < 13 else (1, 100))
+                    runs.append(_run_row(batch_id, idx, sd, d, sc))
+                elif "_win_fn" in policy_code:
+                    if is_select:
+                        d, sc = (3, 160) if idx < 12 else (1, 100)
+                    else:
+                        d, sc = (3, 160) if idx < 28 else (1, 100)
+                    runs.append(_run_row(batch_id, idx, sd, d, sc))
+                elif "_noop_fn" in policy_code:
+                    # Exact 1W/0L (+0.000 depth) micro-blip -> fails _meets_select_admission_floor
+                    sc = 101 if idx == 0 else 100
+                    runs.append(_run_row(batch_id, idx, sd, 1, sc))
+                elif "_noisy_fn" in policy_code:
+                    d, sc = (3, 130) if idx < 6 else ((1, 95) if idx < 8 else (1, 100))
+                    runs.append(_run_row(batch_id, idx, sd, d, sc))
+            return {"batch_id": batch_id, "runs": runs}
+
+    seeds_48 = [30000 + i for i in range(48)]
+    cands_c1 = [
+        PeerCandidate(
+            peer_id="reactive_1",
+            claimed_deficit_id="d_win",
+            claimed_label="clean winner",
+            policy_code=pol_win,
+            skills={},
+            sandbox_passed=True,
+            loc_total=4,
+        ),
+        PeerCandidate(
+            peer_id="reactive_2",
+            claimed_deficit_id="d_noop",
+            claimed_label="tiny blip",
+            policy_code=pol_noop,
+            skills={},
+            sandbox_passed=True,
+            loc_total=4,
+        ),
+        PeerCandidate(
+            peer_id="proactive_1",
+            claimed_deficit_id="d_noisy",
+            claimed_label="noisy",
+            policy_code=pol_noisy,
+            skills={},
+            sandbox_passed=True,
+            loc_total=4,
+        ),
+    ]
+    v1 = SwarmReferee().evaluate_tournament(
+        generation=158,
+        candidates=cands_c1,
+        base_policy=base_pol,
+        base_skills={},
+        eval_pool=_GuardPool(),
+        seeds=seeds_48,
+        race_seeds=16,
+    )
+    assert v1.promoted is True
+    assert v1.winner_id == "reactive_1"
+    attempt_ids = {a["peer_id"] for a in v1.attempts_summary}
+    assert "stack_reactive_1_reactive_2" not in attempt_ids
+    stk_row = next(
+        a for a in v1.attempts_summary if a["peer_id"] == "stack_reactive_1_proactive_1"
+    )
+    assert (
+        "stack_did_not_beat" in stk_row["reject_reason"]
+        or "stack_precision" in stk_row["reject_reason"]
+    )
+
+    # Case 2: Stack genuinely beats parent on S_select, then loses S_confirm;
+    # Bonferroni alpha=0.025 fallback rescues significant parent `reactive_1`.
+    class _FallbackPool:
+        def evaluate_batch(self, batch_id, policy_code, **kwargs):
+            s_list = list(kwargs.get("priority_seeds") or [])
+            is_select = "_sel_" in batch_id
+            runs = []
+            for idx, sd in enumerate(s_list):
+                if "_inc" in batch_id:
+                    runs.append(_run_row(batch_id, idx, sd, 1, 100))
+                elif "_win_fn" in policy_code and "_noisy_fn" in policy_code:
+                    if is_select:
+                        # Beats reactive_1 cleanly in select (16/16 vs 12/16 -> 4W/0L)
+                        d, sc = (3, 180)
+                    else:
+                        # Fades to noisy 50/50 on confirm (16W vs 16L)
+                        d, sc = (2, 120) if idx < 16 else (1, 80)
+                    runs.append(_run_row(batch_id, idx, sd, d, sc))
+                elif "_win_fn" in policy_code:
+                    if is_select:
+                        d, sc = (3, 160) if idx < 12 else (1, 100)
+                    else:
+                        d, sc = (3, 160) if idx < 28 else (1, 100)
+                    runs.append(_run_row(batch_id, idx, sd, d, sc))
+                else:
+                    # proactive_1 passes admission floor cleanly on select
+                    d, sc = (2, 130) if idx < 9 else (1, 100)
+                    runs.append(_run_row(batch_id, idx, sd, d, sc))
+            return {"batch_id": batch_id, "runs": runs}
+
+    v2 = SwarmReferee().evaluate_tournament(
+        generation=159,
+        candidates=[cands_c1[0], cands_c1[2]],
+        base_policy=base_pol,
+        base_skills={},
+        eval_pool=_FallbackPool(),
+        seeds=seeds_48,
+        race_seeds=16,
+    )
+    assert v2.promoted is True
+    assert v2.winner_id == "reactive_1"
+    assert "fallback" in v2.reason.lower()
+
+
+def test_stage3b_pure_depth_trigger_and_full_confirm_extension():
+    import numpy as np
+
+    from lox.author.swarm_peer import PeerCandidate
+    from lox.engine.hypothesis import exact_sign_permutation_p
+    from lox.engine.swarm_referee import SwarmReferee
+
+    base_pol = "from lox.env.actions import Action\nclass Policy:\n    def step(self, s):\n        return Action.WAIT\n"
+    cand_pol = base_pol + "\ndef _descend_well(s):\n    return Action.DOWN\n"
+
+    # Construct a 64-seed look1 pattern where composite sign_perm_p = 0.4518 >= 0.18
+    # (outside OBF band) and 20W/16L (outside sparse band), while pure depth signal
+    # is 4W/0L (depth_p = 0.0625 < 0.16), triggering Depth-Signal Stage-3b with ext_n == len(s_confirm) == 64.
+    class _DepthStage3bPool:
+        def __init__(self):
+            self.ext_len = 0
+
+        def evaluate_batch(self, batch_id, policy_code, **kwargs):
+            s_list = list(kwargs.get("priority_seeds") or [])
+            is_inc = "_inc" in batch_id
+            is_select = "_sel_" in batch_id
+            is_ext = any(s >= 20_000_000 for s in s_list)
+            if is_ext and not is_inc:
+                self.ext_len = len(s_list)
+            runs = []
+            for idx, sd in enumerate(s_list):
+                if is_inc:
+                    d, sc, ut, trn = (3, 300, 30, 1000)
+                elif is_select:
+                    d, sc, ut, trn = (
+                        (4, 340, 34, 1000) if idx < 18 else (3, 300, 30, 1000)
+                    )
+                elif is_ext:
+                    d, sc, ut, trn = (
+                        (4, 345, 34, 1000) if idx < 40 else (3, 300, 30, 1000)
+                    )
+                else:
+                    if idx < 4:
+                        d, sc, ut, trn = (4, 320, 32, 1000)
+                    elif idx < 20:
+                        d, sc, ut, trn = (3, 304, 30, 1000)
+                    elif idx < 36:
+                        d, sc, ut, trn = (3, 40, 4, 2000)
+                    else:
+                        d, sc, ut, trn = (3, 300, 30, 1000)
+                runs.append(
+                    {
+                        "run_id": f"{batch_id}_r{idx}",
+                        "seed": sd,
+                        "depth": d,
+                        "max_depth": d,
+                        "score": sc,
+                        "unique_tiles": ut,
+                        "turns": trn,
+                        "final_ac": 5,
+                        "xp_level": 3,
+                        "end_reason": "killed by orc",
+                    }
+                )
+            return {"batch_id": batch_id, "runs": runs}
+
+    # Verify our depth vector actually triggers depth_p < 0.16 while look1_p >= 0.18
+    depth_p, dw, dl, _ = exact_sign_permutation_p(
+        np.asarray([1.0] * 4 + [0.0] * 60, dtype=np.float64), seed=64 * 131 + 7
+    )
+    assert dw == 4 and dl == 0 and depth_p < 0.16
+
+    pool = _DepthStage3bPool()
+    verdict = SwarmReferee().evaluate_tournament(
+        generation=160,
+        candidates=[
+            PeerCandidate(
+                peer_id="proactive_1",
+                claimed_deficit_id="depth_descend",
+                claimed_label="pure depth signal",
+                policy_code=cand_pol,
+                skills={},
+                sandbox_passed=True,
+                loc_total=4,
+            )
+        ],
+        base_policy=base_pol,
+        base_skills={},
+        eval_pool=pool,
+        seeds=[40000 + i for i in range(96)],
+        race_seeds=32,
+    )
+    assert pool.ext_len == 64
+    assert verdict.promoted is True
+    assert verdict.winner_id == "proactive_1"

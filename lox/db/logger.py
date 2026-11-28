@@ -1055,6 +1055,30 @@ class BatchDatabaseLogger:
             in_tx = True
             t_before_row = con.execute("SELECT COUNT(*) FROM ticks").fetchone()
             t_before = int(t_before_row[0]) if t_before_row else 0
+            # 1. Prune old non-champion peer/tournament ticks (`select`, `micro_pilot`,
+            #    `incubate`, `confirm_challenger`, baselines) that lack `batches` rows,
+            #    while preserving 100% of `runs` metadata and active stepping-stone sources.
+            con.execute(
+                """
+                DELETE FROM ticks
+                WHERE run_id IN (
+                    SELECT r.run_id
+                    FROM runs r
+                    WHERE r.generation < ?
+                      AND COALESCE(r.run_kind, 'champion') != 'champion'
+                      AND COALESCE(r.is_outlier_good, FALSE) = FALSE
+                      AND NOT EXISTS (
+                          SELECT 1 FROM stepping_stones s
+                          WHERE s.status = 'active'
+                            AND s.source_batch_id != ''
+                            AND s.source_batch_id = r.batch_id
+                      )
+                )
+                """,
+                (cutoff_gen,),
+            )
+            # 2. Prune old non-promoted / retained champion batch ticks (keeping all
+            #    promoted champion ticks and statistical `is_outlier_good` exemplar traces).
             con.execute(
                 """
                 DELETE FROM ticks

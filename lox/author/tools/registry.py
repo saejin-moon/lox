@@ -72,6 +72,8 @@ class AuthorToolRegistry(DBToolsMixin, CodeToolsMixin):
         self._dead_patch_bonus_granted: bool = False
         self.best_peer_micro_pilot: dict[str, Any] | None = None
         self.last_peer_micro_pilot: dict[str, Any] | None = None
+        self.shared_baseline_map: dict[int, dict[str, Any]] | None = None
+        self.shared_baseline_lock: Any = None
 
     def _get_harness(self, max_steps: int) -> NetHackHarness:
         steps = max(10, int(max_steps))
@@ -131,10 +133,14 @@ class AuthorToolRegistry(DBToolsMixin, CodeToolsMixin):
         peer_probe_seeds: list[int] | None = None,
         max_peer_micro_pilots: int = 4,
         peer_id: str = "",
+        shared_baseline_map: dict[int, dict[str, Any]] | None = None,
+        shared_baseline_lock: Any = None,
     ) -> None:
         """Resets per-generation tool state and configures paired CRN micro-pilot context."""
         self.pool = pool
         self.baseline_runs = list(baseline_runs or [])
+        self.shared_baseline_map = shared_baseline_map
+        self.shared_baseline_lock = shared_baseline_lock
         self.last_dry_run_mode = "none"
         self.last_dry_run_passed = False
         self.last_dry_run_diag = ""

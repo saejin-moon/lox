@@ -13,10 +13,16 @@ from __future__ import annotations
 import time
 from typing import Any
 
+import numpy as np
+
 from lox.author.directives import prune_unused_skills
 from lox.author.swarm_peer import PeerCandidate
 from lox.core.contracts import BatchEvaluation
-from lox.engine.hypothesis import evaluate_tournament_pair
+from lox.engine.hypothesis import (
+    _run_pair_key,
+    evaluate_tournament_pair,
+    exact_sign_permutation_p,
+)
 from lox.engine.referee_gates import (
     _FIXABLE_GUARD_REASONS,
     TournamentVerdict,
@@ -690,12 +696,28 @@ class SwarmReferee:
                 if s_ok
                 and not c.peer_id.startswith("ortho_")
                 and not c.peer_id.startswith("stack_")
-                and (not has_base or _has_positive_dominance(pr))
+                and (
+                    not has_base
+                    or (
+                        _has_positive_dominance(pr)
+                        and _meets_select_admission_floor(pr, has_base=True)
+                        and (
+                            opt_float(pr, "sign_perm_p", 1.0) < 0.20
+                            or (
+                                opt_int(pr, "wins", 0) >= 2
+                                and opt_int(pr, "losses", 0) == 0
+                            )
+                        )
+                    )
+                )
             ]
             safe_indiv_winners.sort(
                 key=lambda item: _selection_rank_key(item[1], item[2]), reverse=True
             )
             stack_parent_p: dict[str, float] = {}
+            stack_top_parent: dict[
+                str, tuple[PeerCandidate, dict[str, Any], dict[str, Any], float]
+            ] = {}
             if has_base and len(safe_indiv_winners) >= 2:
                 stack_cands: list[PeerCandidate] = []
                 scan_safe = safe_indiv_winners[:4]
@@ -705,7 +727,7 @@ class SwarmReferee:
                     for idx_j in range(idx_i + 1, len(scan_safe)):
                         if len(stack_cands) >= 2:
                             break
-                        top_a, _st_a, pr_a = scan_safe[idx_i]
+                        top_a, st_a, pr_a = scan_safe[idx_i]
                         top_b, _st_b, pr_b = scan_safe[idx_j]
                         pa = opt_float(pr_a, "sign_perm_p", 1.0)
                         pb = opt_float(pr_b, "sign_perm_p", 1.0)
@@ -741,6 +763,7 @@ class SwarmReferee:
                         sel_seen_fps.add(stk_fp)
                         stack_cands.append(cand_stack)
                         stack_parent_p[cand_stack.peer_id] = min(pa, pb)
+                        stack_top_parent[cand_stack.peer_id] = (top_a, st_a, pr_a, pa)
                 if stack_cands:
                     stk_batches = _run_batch_slice(
                         [
@@ -783,6 +806,31 @@ class SwarmReferee:
                         if stk_ok and stk_p > p_cap:
                             stk_ok = False
                             stk_reason = "stack_precision_degraded"
+                        # Paired stack-vs-top-parent dominance guard: never let a noisy stack
+                        # hijack C* without demonstrating genuine gains over its stronger parent.
+                        top_info = stack_top_parent.get(cand_stack.peer_id)
+                        if stk_ok and top_info is not None:
+                            par_cand, _par_st, _par_pr, par_pa = top_info
+                            par_be = sel_batches.get(par_cand.peer_id)
+                            par_runs = list((par_be or {}).get("runs", []) or [])
+                            if par_runs:
+                                svp = evaluate_tournament_pair(
+                                    stk_be.get("runs", []) or [],
+                                    par_runs,
+                                    benchmark=bm_name,
+                                )
+                                sp_w = opt_int(svp, "wins", 0)
+                                sp_l = opt_int(svp, "losses", 0)
+                                sp_wd = opt_float(svp, "winsor_delta", 0.0)
+                                sp_p = opt_float(svp, "sign_perm_p", 1.0)
+                                if not (sp_w > sp_l and sp_wd >= 0.01):
+                                    stk_ok = False
+                                    stk_reason = "stack_did_not_beat_parent"
+                                elif par_pa < 0.05 and not (
+                                    (sp_l == 0 and sp_w >= 2) or sp_p < 0.05
+                                ):
+                                    stk_ok = False
+                                    stk_reason = "stack_did_not_beat_significant_parent"
                         sel_entries.append(
                             (cand_stack, stk_be, stk_st, stk_pr, stk_ok, stk_reason)
                         )
@@ -995,9 +1043,11 @@ class SwarmReferee:
                 }
             )
 
-            # O'Brien-Fleming 2-Look + Triggered Divergent-Seed Confirmation (max N=128)
+            # O'Brien-Fleming 2-Look + Pure-Depth & Sparse-Surgical Stage-3b Confirmation (`ext_n = len(s_confirm)`)
             base_conf_eval = best_eval
             base_conf_stats = best_stats
+            base_conf_inc_eval = inc_batch_eval
+            base_conf_inc_stats = inc_stats
             if has_base and len(s_confirm) >= 32:
                 beats_incumbent, guard_ok, best_rej_reason, eff_a1 = (
                     _evaluate_confirmation(
@@ -1012,17 +1062,45 @@ class SwarmReferee:
                 l1_wins = opt_int(best_pair, "wins", 0)
                 l1_losses = opt_int(best_pair, "losses", 0)
                 l1_dec = l1_wins + l1_losses
-                in_obf_band = eff_a1 <= look1_p < 0.16
+                in_obf_band = eff_a1 <= look1_p < 0.18
                 in_sparse_trigger_band = (
                     l1_wins >= 2 and l1_dec < 16 and (l1_wins / max(1, l1_dec)) >= 0.65
                 )
+                in_depth_trigger_band = False
+                if not in_obf_band and not in_sparse_trigger_band and inc_runs_conf:
+                    inc_conf_map = {
+                        _run_pair_key(r, idx_r): r
+                        for idx_r, r in enumerate(inc_runs_conf)
+                    }
+                    depth_deltas: list[float] = []
+                    for idx_r, c_r in enumerate(cand_runs_conf):
+                        i_r = inc_conf_map.get(_run_pair_key(c_r, idx_r))
+                        if i_r is None:
+                            continue
+                        cd = max(
+                            int(c_r.get("depth", 1) or 1),
+                            int(c_r.get("max_depth", 1) or 1),
+                        )
+                        id_val = max(
+                            int(i_r.get("depth", 1) or 1),
+                            int(i_r.get("max_depth", 1) or 1),
+                        )
+                        depth_deltas.append(float(cd - id_val))
+                    if depth_deltas:
+                        depth_p, dw, dl, _ = exact_sign_permutation_p(
+                            np.asarray(depth_deltas, dtype=np.float64),
+                            seed=len(depth_deltas) * 131 + 7,
+                        )
+                        in_depth_trigger_band = (
+                            (dw > dl) and ((dw + dl) >= 4) and (depth_p < 0.16)
+                        )
                 if (
                     not beats_incumbent
                     and guard_ok
                     and _has_positive_dominance(best_pair)
-                    and (in_obf_band or in_sparse_trigger_band)
+                    and (in_obf_band or in_depth_trigger_band or in_sparse_trigger_band)
                 ):
-                    ext_n = min(64, len(s_confirm))
+                    ext_n = len(s_confirm)
                     used_seeds = set(s_select) | set(s_confirm)
                     s_obf: list[int] = []
                     cand_sd = 20_000_000 + generation * 10_000
@@ -1034,7 +1112,11 @@ class SwarmReferee:
                     ext_lbl = (
                         "OBF Stage-3b"
                         if in_obf_band
-                        else "Triggered Sparse-Surgical Stage-3b"
+                        else (
+                            "Depth-Signal Stage-3b"
+                            if in_depth_trigger_band
+                            else "Triggered Sparse-Surgical Stage-3b"
+                        )
                     )
                     ui.info(
                         f"Gen {generation}: {ext_lbl} extension on `{best_cand.peer_id}` "
@@ -1109,6 +1191,82 @@ class SwarmReferee:
                 beats_incumbent = False
                 guard_ok = False
                 best_rej_reason = "scenario_gate_failed"
+
+            # Bonferroni-split parent fallback (`alpha = 0.025`, preserving `FWER <= 0.05`) if a stack loses S_confirm
+            fallback_promoted_note = ""
+            if (
+                not beats_incumbent
+                and has_base
+                and best_cand.peer_id in stack_top_parent
+                and base_conf_inc_eval is not None
+            ):
+                fb_cand, fb_sel_st, fb_sel_pr, fb_sel_p = stack_top_parent[
+                    best_cand.peer_id
+                ]
+                fb_sel_safe = _passes_safety_invariants(
+                    fb_sel_st,
+                    sel_inc_stats,
+                    has_base=True,
+                    pair_stats=fb_sel_pr,
+                    stage="confirm",
+                )[0]
+                if (
+                    fb_sel_safe
+                    and _has_positive_dominance(fb_sel_pr)
+                    and fb_sel_p < 0.10
+                ):
+                    fb_batches = _run_batch_slice(
+                        [
+                            (
+                                fb_cand.peer_id,
+                                fb_cand.policy_code,
+                                fb_cand.skills,
+                                fb_cand,
+                                True,
+                            )
+                        ],
+                        s_confirm,
+                        "conf_fb_",
+                    )
+                    fb_eval = fb_batches.get(fb_cand.peer_id)
+                    if fb_eval is not None:
+                        fb_st = _extract_stats(
+                            fb_eval,
+                            fb_cand.policy_code,
+                            fb_cand.skills,
+                            loc_override=fb_cand.loc_total,
+                        )
+                        fb_inc_runs = list(base_conf_inc_eval.get("runs", []) or [])
+                        fb_pr = evaluate_tournament_pair(
+                            fb_eval.get("runs", []) or [],
+                            fb_inc_runs,
+                            benchmark=bm_name,
+                        )
+                        fb_beats, _fb_gok, fb_rej, _ = _evaluate_confirmation(
+                            fb_st,
+                            fb_pr,
+                            base_conf_inc_stats,
+                            has_base=True,
+                            alpha_cutoff=0.025,
+                        )
+                        if fb_beats and _run_scenario_gate(fb_cand):
+                            orig_stack_id = best_cand.peer_id
+                            best_cand = fb_cand
+                            best_eval = fb_eval
+                            best_stats = fb_st
+                            base_conf_eval = fb_eval
+                            base_conf_stats = fb_st
+                            inc_batch_eval = base_conf_inc_eval
+                            inc_stats = base_conf_inc_stats
+                            best_pair = dict(fb_pr)
+                            beats_incumbent = True
+                            best_rej_reason = "promoted"
+                            fallback_promoted_note = f" (Bonferroni alpha=0.025 fallback after `{orig_stack_id}` failed S_confirm)"
+                        else:
+                            ui.info(
+                                f"Gen {generation}: Parent fallback `{fb_cand.peer_id}` rejected at alpha=0.025 "
+                                f"({fb_rej}, p={opt_float(fb_pr, 'sign_perm_p', 1.0):.4f})."
+                            )
 
             holdout_avg_depth: float | None = float(best_stats["avg_depth"])
             holdout_iqm_delta: float | None = opt_float(best_pair, "iqm_delta", 0.0)
@@ -1335,7 +1493,7 @@ class SwarmReferee:
                 holdout_rejected=False,
                 best_pair=dict(best_pair),
                 reason=(
-                    f"Promoted `{best_cand.peer_id}` on S_confirm targeting `{best_cand.claimed_deficit_id}` "
+                    f"Promoted `{best_cand.peer_id}`{fallback_promoted_note} on S_confirm targeting `{best_cand.claimed_deficit_id}` "
                     f"(Δdepth={d_delta:+.2f}, Δscore={s_delta:+.1f}, "
                     f"winsorΔ={opt_float(best_pair, 'winsor_delta', 0.0):+.3f}, "
                     f"p={opt_float(best_pair, 'sign_perm_p', 1.0):.4f})."

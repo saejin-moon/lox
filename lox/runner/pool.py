@@ -708,6 +708,7 @@ class PersistentEvalPool:
         self.benchmark = benchmark
         self._pool: Any = None
         self._pool_lock = threading.RLock()
+        self._pool_gen: int = 0
         self._cancel_epoch = mp.get_context("spawn").Value("i", 0)
 
     def _ensure_pool(self) -> Any:
@@ -726,7 +727,26 @@ class PersistentEvalPool:
                         self._cancel_epoch,
                     ),
                 )
+                self._pool_gen += 1
             return self._pool
+
+    def _acquire_pool(self) -> tuple[Any, int]:
+        if self.workers <= 1:
+            return None, self._pool_gen
+        with self._pool_lock:
+            pool = self._ensure_pool()
+            return pool, self._pool_gen
+
+    def _recover_pool(self, failed_gen: int) -> tuple[Any, int]:
+        if self.workers <= 1:
+            return None, self._pool_gen
+        with self._pool_lock:
+            if self._pool is not None and self._pool_gen != failed_gen:
+                return self._pool, self._pool_gen
+            self.close()
+            self._pool = None
+            pool = self._ensure_pool()
+            return pool, self._pool_gen
 
     def evaluate_batch(
         self,
@@ -749,28 +769,55 @@ class PersistentEvalPool:
         benchmark: str | None = None,
         max_steps: int | None = None,
     ) -> dict[str, Any]:
-        """Thread-safe entrypoint serializing concurrent pool access across peer threads."""
-        with self._pool_lock:
-            return self._evaluate_batch_unlocked(
-                batch_id=batch_id,
-                policy_code=policy_code,
-                macros_code=macros_code,
-                target_episodes=target_episodes,
-                target_functions=target_functions,
-                priority_seeds=priority_seeds,
-                unconditional_seeds=unconditional_seeds,
-                seed_start=seed_start,
-                max_raw_multiplier=max_raw_multiplier,
-                param_overrides=param_overrides,
-                record_ticks=record_ticks,
-                show_progress=show_progress,
-                early_stop_fn=early_stop_fn,
-                unreachable_abort_after=unreachable_abort_after,
-                shards=shards,
-                skills=skills,
-                benchmark=benchmark,
-                max_steps=max_steps,
-            )
+        """
+        Thread-safe batch entrypoint:
+        - Fixed-seed batches (`not target_functions` and `early_stop_fn is None`, e.g., peer
+          `micro_pilot` & `incubate`) run concurrently across worker processes without blocking on `_pool_lock`.
+        - Triggered / early-stop batches serialize under `_pool_lock` to isolate `_cancel_epoch`.
+        """
+        uses_cancel = bool(target_functions) or early_stop_fn is not None
+        if uses_cancel:
+            with self._pool_lock:
+                return self._evaluate_batch_unlocked(
+                    batch_id=batch_id,
+                    policy_code=policy_code,
+                    macros_code=macros_code,
+                    target_episodes=target_episodes,
+                    target_functions=target_functions,
+                    priority_seeds=priority_seeds,
+                    unconditional_seeds=unconditional_seeds,
+                    seed_start=seed_start,
+                    max_raw_multiplier=max_raw_multiplier,
+                    param_overrides=param_overrides,
+                    record_ticks=record_ticks,
+                    show_progress=show_progress,
+                    early_stop_fn=early_stop_fn,
+                    unreachable_abort_after=unreachable_abort_after,
+                    shards=shards,
+                    skills=skills,
+                    benchmark=benchmark,
+                    max_steps=max_steps,
+                )
+        return self._evaluate_batch_unlocked(
+            batch_id=batch_id,
+            policy_code=policy_code,
+            macros_code=macros_code,
+            target_episodes=target_episodes,
+            target_functions=target_functions,
+            priority_seeds=priority_seeds,
+            unconditional_seeds=unconditional_seeds,
+            seed_start=seed_start,
+            max_raw_multiplier=max_raw_multiplier,
+            param_overrides=param_overrides,
+            record_ticks=record_ticks,
+            show_progress=show_progress,
+            early_stop_fn=early_stop_fn,
+            unreachable_abort_after=unreachable_abort_after,
+            shards=shards,
+            skills=skills,
+            benchmark=benchmark,
+            max_steps=max_steps,
+        )
 
     def _evaluate_batch_unlocked(
         self,
@@ -866,7 +913,8 @@ class PersistentEvalPool:
         unreachable_abort = False
 
         t0 = time.perf_counter()
-        pool = self._ensure_pool()
+        uses_cancel = bool(target_fns) or early_stop_fn is not None
+        pool, pool_gen = self._acquire_pool()
 
         for attempt in range(2):
             try:
@@ -896,6 +944,7 @@ class PersistentEvalPool:
                     if batch_capacity <= 0:
                         break
 
+                    epoch_token = int(self._cancel_epoch.value) if uses_cancel else None
                     tasks: list[dict[str, Any]] = []
                     for _ in range(batch_capacity):
                         raw_idx = raw_done + len(tasks) + 1
@@ -925,7 +974,7 @@ class PersistentEvalPool:
                                     "enforce_trigger": False,
                                     "skills": skills,
                                     "benchmark": bench,
-                                    "_cancel_epoch": int(self._cancel_epoch.value),
+                                    "_cancel_epoch": epoch_token,
                                 }
                             )
                         else:
@@ -954,13 +1003,12 @@ class PersistentEvalPool:
                                     "enforce_trigger": not is_pri and bool(target_fns),
                                     "skills": skills,
                                     "benchmark": bench,
-                                    "_cancel_epoch": int(self._cancel_epoch.value),
+                                    "_cancel_epoch": epoch_token,
                                 }
                             )
 
                     # Use chunksize=1 so each episode is an independent work-stealing unit,
                     # eliminating tail-chunk serialization where 15 workers sit idle.
-                    cur_epoch = int(self._cancel_epoch.value)
                     chunksize = 1
                     if pool is not None:
                         results_iter = pool.imap_unordered(
@@ -1064,8 +1112,14 @@ class PersistentEvalPool:
                         or unreachable_abort
                         or early_stopped
                     ):
-                        if iter_consumed < len(tasks) and pool is not None:
-                            self._cancel_epoch.value = cur_epoch + 1
+                        if (
+                            uses_cancel
+                            and iter_consumed < len(tasks)
+                            and pool is not None
+                        ):
+                            self._cancel_epoch.value = (
+                                int(epoch_token or self._cancel_epoch.value) + 1
+                            )
                             for _ in results_iter:
                                 pass
                         break
@@ -1079,9 +1133,7 @@ class PersistentEvalPool:
                         f"Worker pool encountered transient error ({pool_exc}); "
                         "re-initializing pool and retrying batch..."
                     )
-                    self.close()
-                    self._pool = None
-                    pool = self._ensure_pool()
+                    pool, pool_gen = self._recover_pool(pool_gen)
                     triggered_runs.clear()
                     discarded_count = 0
                     raw_done = 0
@@ -1143,27 +1195,25 @@ class PersistentEvalPool:
         """
         if not tasks:
             return []
-        with self._pool_lock:
-            for attempt in range(2):
-                try:
-                    pool = self._ensure_pool()
-                    if pool is not None:
-                        return list(
-                            pool.imap_unordered(run_single_episode, tasks, chunksize=1)
-                        )
-                    return [run_single_episode(tk) for tk in tasks]
-                except (PolicyValidationError, SyntaxError):
-                    raise
-                except Exception as pool_exc:
-                    if attempt == 0 and self.workers > 1:
-                        ui.warn(
-                            f"Worker pool encountered transient error in evaluate_tasks ({pool_exc}); "
-                            "re-initializing pool and retrying..."
-                        )
-                        self.close()
-                        self._pool = None
-                        continue
-                    raise
+        for attempt in range(2):
+            pool, pool_gen = self._acquire_pool()
+            try:
+                if pool is not None:
+                    return list(
+                        pool.imap_unordered(run_single_episode, tasks, chunksize=1)
+                    )
+                return [run_single_episode(tk) for tk in tasks]
+            except (PolicyValidationError, SyntaxError):
+                raise
+            except Exception as pool_exc:
+                if attempt == 0 and self.workers > 1:
+                    ui.warn(
+                        f"Worker pool encountered transient error in evaluate_tasks ({pool_exc}); "
+                        "re-initializing pool and retrying..."
+                    )
+                    self._recover_pool(pool_gen)
+                    continue
+                raise
         return []
 
     def close(self) -> None:

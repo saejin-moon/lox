@@ -1096,3 +1096,52 @@ def test_sparse_expert_ticks_full_batch_stalled_and_cooldown(tmp_path):
     assert any("floating eye" in c.label.lower() for c in rep.fail_clusters)
     # 4. Cooldown flags slice_high_search_or_horizon_burn (failed 3x since Gen 76 promotion)
     assert rep.cooled_down_deficits.get("slice_high_search_or_horizon_burn") == 3
+
+
+def test_structural_tick_hotspots_surface_dominant_function(tmp_path):
+    from lox.author.swarm_deficits import DeficitAnalyzer
+    from lox.db.schema import connect_db, init_db
+
+    dbp = str(tmp_path / "hotspots.duckdb")
+    init_db(dbp).close()
+    con = connect_db(dbp, read_only=False)
+    try:
+        con.execute(
+            """
+            INSERT INTO batches (batch_id, generation, mode, hypothesis_passed)
+            VALUES ('batch_swarm_g150_inc_retained_1', 150, 'SWARM', FALSE)
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO runs (
+                run_id, batch_id, generation, seed, depth, max_depth, score, turns,
+                end_reason, run_kind
+            )
+            VALUES ('r150_0', 'batch_swarm_g150_inc_retained_1', 150, 1001, 3, 3, 400, 800, 'killed by orc', 'champion')
+            """
+        )
+        # 120/200 ticks (60%) in `explore_loop` with 96 (80%) `'SEARCH'` actions
+        for step in range(1, 201):
+            if step <= 120:
+                fn = "explore_loop"
+                act = "SEARCH" if step <= 96 else "E"
+            else:
+                fn = "combat_step"
+                act = ("N", "S", "W", "WAIT")[step % 4]
+            con.execute(
+                """
+                INSERT INTO ticks (run_id, step_idx, turn, depth, hp, max_hp, ac, xp_level, action_name, active_function)
+                VALUES ('r150_0', ?, ?, 2, 16, 16, 5, 3, ?, ?)
+                """,
+                [step, step, act, fn],
+            )
+    finally:
+        con.close()
+
+    rep = DeficitAnalyzer(dbp).analyze(
+        generation=151, current_policy="class Policy: pass"
+    )
+    assert "Structural Tick Hotspots" in rep.expert_parity_gaps
+    assert "explore_loop" in rep.expert_parity_gaps
+    assert "SEARCH" in rep.expert_parity_gaps

@@ -14,6 +14,7 @@ from __future__ import annotations
 import concurrent.futures
 import datetime
 import os
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -78,6 +79,8 @@ class SwarmCampaignOrchestrator:
         expert_model: str | None = None,
         race_seeds: int | None = None,
         scenario_gate: str = "off",
+        prune_ticks: bool = True,
+        keep_tick_generations: int = 10,
     ) -> None:
         self.db_path = db_path
         self.workspace_dir = Path(workspace_dir)
@@ -120,7 +123,10 @@ class SwarmCampaignOrchestrator:
             _init_con.close()
         except Exception as exc:
             ui.warn(f"Initial DB close warning: {exc}")
-        self.db_logger = BatchDatabaseLogger(db_path=self.db_path)
+        self.db_logger = BatchDatabaseLogger(
+            db_path=self.db_path, prune_ticks=bool(prune_ticks)
+        )
+        self.keep_tick_generations = max(1, int(keep_tick_generations))
 
         # Initialize Unified DuckDB Theory Store & Frontier Archive
         self.theories = TheoryDocumentStore(db_path=self.db_path)
@@ -349,8 +355,8 @@ class SwarmCampaignOrchestrator:
         ]
         if self.race_seeds is not None and int(self.seeds_per_batch) >= 8:
             n_select = max(4, min(int(self.race_seeds), int(self.seeds_per_batch)))
-        elif self.race_seeds is None and int(self.seeds_per_batch) >= 16:
-            n_select = max(4, min(32, int(self.seeds_per_batch) // 2))
+        elif self.race_seeds is None and int(self.seeds_per_batch) >= 8:
+            n_select = int(self.seeds_per_batch)
         else:
             n_select = 0
         select_seeds: list[int] | None = (
@@ -519,6 +525,9 @@ class SwarmCampaignOrchestrator:
                 f"Gen {generation}: Routing sheltered branch `proactive_2` to `--expert-model` `{self.expert_model}`."
             )
 
+        shared_mp_baselines: dict[int, dict[str, Any]] = dict(incumbent_shard_runs)
+        shared_mp_lock = threading.Lock()
+
         def _run_peer(
             peer_id: str,
             cluster: Any,
@@ -562,6 +571,8 @@ class SwarmCampaignOrchestrator:
                 incumbent_skills=initial_skills,
                 track=p_track,
                 proactive_branch=p_branch,
+                shared_baseline_map=shared_mp_baselines,
+                shared_baseline_lock=shared_mp_lock,
             )
 
         peer_errors: list[tuple[str, BaseException]] = []
@@ -945,7 +956,8 @@ class SwarmCampaignOrchestrator:
         if self.db_logger.prune_ticks and generation % 5 == 0:
             try:
                 self.db_logger.prune_old_telemetry(
-                    current_generation=generation, keep_generations=20
+                    current_generation=generation,
+                    keep_generations=self.keep_tick_generations,
                 )
             except Exception as exc:
                 ui.warn(f"Gen {generation}: telemetry prune warning ({exc})")

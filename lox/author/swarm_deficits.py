@@ -549,156 +549,207 @@ class DeficitAnalyzer:
             tier_max = min(10, max(3, int(round(p90_d)) + 2))
 
             exp_cnt_row = con.execute("SELECT COUNT(*) FROM expert_ticks").fetchone()
-            if not exp_cnt_row or int(exp_cnt_row[0] or 0) == 0:
-                return
+            has_expert_ticks = bool(exp_cnt_row and int(exp_cnt_row[0] or 0) > 0)
 
-            dens_row = con.execute(
-                """
-                SELECT AVG(cnt * 1.0 / NULLIF(max_t - min_t + 1, 0))
-                FROM (
-                    SELECT run_id, COUNT(*) AS cnt, MIN(turn) AS min_t, MAX(turn) AS max_t
-                    FROM expert_ticks
-                    GROUP BY run_id
-                )
-                """
-            ).fetchone()
-            exp_density = (
-                float(dens_row[0])
-                if (dens_row is not None and dens_row[0] is not None)
-                else 1.0
-            )
-            is_sparse_milestones = exp_density < 0.25
-
-            _norm_act_expr = (
-                "CASE WHEN action_name LIKE 'seq(%' "
-                "THEN RTRIM(SPLIT_PART(SUBSTR(action_name, 5), ',', 1), ')') "
-                "ELSE COALESCE(action_name, '') END"
-            )
-            exp_acts = con.execute(
-                f"""
-                WITH filtered AS (
-                    SELECT {_norm_act_expr} AS act
-                    FROM expert_ticks
-                    WHERE depth BETWEEN 1 AND ?
-                      AND COALESCE(action_name, '') != ''
-                ),
-                tot AS (SELECT COUNT(*) AS n FROM filtered)
-                SELECT f.act, 100.0 * COUNT(*) / NULLIF(t.n, 0) AS pct
-                FROM filtered f, tot t
-                GROUP BY f.act, t.n
-                HAVING COUNT(*) >= 5
-                ORDER BY pct DESC
-                """,
-                [tier_max],
-            ).fetchall()
+            exp_density = 1.0
+            is_sparse_milestones = False
+            missing_gaps: list[str] = []
+            excess_gaps: list[str] = []
+            unused_verbs: list[str] = []
+            exp_st_row = None
+            exp_pace_row = None
+            champ_pace_row = None
 
             _norm_t_act_expr = (
                 "CASE WHEN t.action_name LIKE 'seq(%' "
                 "THEN RTRIM(SPLIT_PART(SUBSTR(t.action_name, 5), ',', 1), ')') "
                 "ELSE COALESCE(t.action_name, '') END"
             )
-            champ_acts = con.execute(
-                f"""
-                WITH gen_runs AS (
-                    SELECT run_id FROM runs WHERE {where_sql} AND generation = ?
-                ),
-                filtered AS (
-                    SELECT {_norm_t_act_expr} AS act
-                    FROM ticks t
-                    JOIN gen_runs r ON t.run_id = r.run_id
-                    WHERE t.depth BETWEEN 1 AND ?
-                      AND COALESCE(t.action_name, '') != ''
-                ),
-                tot AS (SELECT COUNT(*) AS n FROM filtered)
-                SELECT f.act, 100.0 * COUNT(*) / NULLIF(t.n, 0) AS pct
-                FROM filtered f, tot t
-                GROUP BY f.act, t.n
-                ORDER BY pct DESC
-                """,
-                [lat_gen, tier_max],
-            ).fetchall()
-
-            exp_map = {str(a): float(p or 0.0) for a, p in exp_acts}
-            champ_map = {str(a): float(p or 0.0) for a, p in champ_acts}
-
-            missing_gaps: list[str] = []
-            excess_gaps: list[str] = []
-            unused_verbs: list[str] = []
-            if is_sparse_milestones:
-                _cardinal = {"N", "S", "E", "W", "NE", "NW", "SE", "SW"}
-                for act in sorted(exp_map.keys()):
-                    if act in _cardinal:
-                        continue
-                    cpct = champ_map.get(act, 0.0)
-                    if cpct < 0.005:
-                        unused_verbs.append(f"`{act}` (champ {cpct:.4f}%)")
-            else:
-                for act, epct in sorted(
-                    exp_map.items(), key=lambda kv: kv[1], reverse=True
-                ):
-                    if epct < 0.5:
-                        continue
-                    cpct = champ_map.get(act, 0.0)
-                    if cpct <= 0.01 or cpct < 0.2 * epct:
-                        missing_gaps.append(
-                            f"`{act}` (expert {epct:.1f}% vs champ {cpct:.2f}%)"
-                        )
-                    if len(missing_gaps) >= 8:
-                        break
-
-                for act, cpct in sorted(
-                    champ_map.items(), key=lambda kv: kv[1], reverse=True
-                ):
-                    if cpct < 5.0:
-                        continue
-                    epct = exp_map.get(act, 0.0)
-                    if cpct > max(5.0, 3.0 * epct):
-                        excess_gaps.append(
-                            f"`{act}` (champ {cpct:.1f}% vs expert {epct:.1f}%)"
-                        )
-                    if len(excess_gaps) >= 4:
-                        break
-
-            exp_st_row = con.execute(
-                """
-                SELECT ROUND(AVG(ac), 2), ROUND(AVG(xp_level), 2)
-                FROM expert_ticks
-                WHERE depth BETWEEN 1 AND ?
-                """,
-                [tier_max],
-            ).fetchone()
-            exp_pace_row = (
-                None
-                if is_sparse_milestones
-                else con.execute(
+            if has_expert_ticks:
+                dens_row = con.execute(
                     """
-                    SELECT ROUND(AVG(span_t), 0)
+                    SELECT AVG(cnt * 1.0 / NULLIF(max_t - min_t + 1, 0))
                     FROM (
-                        SELECT run_id, depth, MAX(turn) - MIN(turn) + 1 AS span_t
+                        SELECT run_id, COUNT(*) AS cnt, MIN(turn) AS min_t, MAX(turn) AS max_t
+                        FROM expert_ticks
+                        GROUP BY run_id
+                    )
+                    """
+                ).fetchone()
+                exp_density = (
+                    float(dens_row[0])
+                    if (dens_row is not None and dens_row[0] is not None)
+                    else 1.0
+                )
+                is_sparse_milestones = exp_density < 0.25
+
+                _norm_act_expr = (
+                    "CASE WHEN action_name LIKE 'seq(%' "
+                    "THEN RTRIM(SPLIT_PART(SUBSTR(action_name, 5), ',', 1), ')') "
+                    "ELSE COALESCE(action_name, '') END"
+                )
+                exp_acts = con.execute(
+                    f"""
+                    WITH filtered AS (
+                        SELECT {_norm_act_expr} AS act
                         FROM expert_ticks
                         WHERE depth BETWEEN 1 AND ?
-                        GROUP BY run_id, depth
-                    )
+                          AND COALESCE(action_name, '') != ''
+                    ),
+                    tot AS (SELECT COUNT(*) AS n FROM filtered)
+                    SELECT f.act, 100.0 * COUNT(*) / NULLIF(t.n, 0) AS pct
+                    FROM filtered f, tot t
+                    GROUP BY f.act, t.n
+                    HAVING COUNT(*) >= 5
+                    ORDER BY pct DESC
+                    """,
+                    [tier_max],
+                ).fetchall()
+
+                champ_acts = con.execute(
+                    f"""
+                    WITH gen_runs AS (
+                        SELECT run_id FROM runs WHERE {where_sql} AND generation = ?
+                    ),
+                    filtered AS (
+                        SELECT {_norm_t_act_expr} AS act
+                        FROM ticks t
+                        JOIN gen_runs r ON t.run_id = r.run_id
+                        WHERE t.depth BETWEEN 1 AND ?
+                          AND COALESCE(t.action_name, '') != ''
+                    ),
+                    tot AS (SELECT COUNT(*) AS n FROM filtered)
+                    SELECT f.act, 100.0 * COUNT(*) / NULLIF(t.n, 0) AS pct
+                    FROM filtered f, tot t
+                    GROUP BY f.act, t.n
+                    ORDER BY pct DESC
+                    """,
+                    [lat_gen, tier_max],
+                ).fetchall()
+
+                exp_map = {str(a): float(p or 0.0) for a, p in exp_acts}
+                champ_map = {str(a): float(p or 0.0) for a, p in champ_acts}
+
+                if is_sparse_milestones:
+                    _cardinal = {"N", "S", "E", "W", "NE", "NW", "SE", "SW"}
+                    for act in sorted(exp_map.keys()):
+                        if act in _cardinal:
+                            continue
+                        cpct = champ_map.get(act, 0.0)
+                        if cpct < 0.005:
+                            unused_verbs.append(f"`{act}` (champ {cpct:.4f}%)")
+                else:
+                    for act, epct in sorted(
+                        exp_map.items(), key=lambda kv: kv[1], reverse=True
+                    ):
+                        if epct < 0.5:
+                            continue
+                        cpct = champ_map.get(act, 0.0)
+                        if cpct <= 0.01 or cpct < 0.2 * epct:
+                            missing_gaps.append(
+                                f"`{act}` (expert {epct:.1f}% vs champ {cpct:.2f}%)"
+                            )
+                        if len(missing_gaps) >= 8:
+                            break
+
+                    for act, cpct in sorted(
+                        champ_map.items(), key=lambda kv: kv[1], reverse=True
+                    ):
+                        if cpct < 5.0:
+                            continue
+                        epct = exp_map.get(act, 0.0)
+                        if cpct > max(5.0, 3.0 * epct):
+                            excess_gaps.append(
+                                f"`{act}` (champ {cpct:.1f}% vs expert {epct:.1f}%)"
+                            )
+                        if len(excess_gaps) >= 4:
+                            break
+
+                exp_st_row = con.execute(
+                    """
+                    SELECT ROUND(AVG(ac), 2), ROUND(AVG(xp_level), 2)
+                    FROM expert_ticks
+                    WHERE depth BETWEEN 1 AND ?
                     """,
                     [tier_max],
                 ).fetchone()
-            )
-            champ_pace_row = con.execute(
-                f"""
-                WITH gen_runs AS (
-                    SELECT run_id FROM runs WHERE {where_sql} AND generation = ?
+                exp_pace_row = (
+                    None
+                    if is_sparse_milestones
+                    else con.execute(
+                        """
+                        SELECT ROUND(AVG(span_t), 0)
+                        FROM (
+                            SELECT run_id, depth, MAX(turn) - MIN(turn) + 1 AS span_t
+                            FROM expert_ticks
+                            WHERE depth BETWEEN 1 AND ?
+                            GROUP BY run_id, depth
+                        )
+                        """,
+                        [tier_max],
+                    ).fetchone()
                 )
-                SELECT ROUND(AVG(span_t), 0)
-                FROM (
-                    SELECT t.run_id, t.depth, MAX(t.turn) - MIN(t.turn) + 1 AS span_t
-                    FROM ticks t
-                    JOIN gen_runs r ON t.run_id = r.run_id
-                    WHERE t.depth BETWEEN 1 AND ?
-                    GROUP BY t.run_id, t.depth
+                champ_pace_row = con.execute(
+                    f"""
+                    WITH gen_runs AS (
+                        SELECT run_id FROM runs WHERE {where_sql} AND generation = ?
+                    )
+                    SELECT ROUND(AVG(span_t), 0)
+                    FROM (
+                        SELECT t.run_id, t.depth, MAX(t.turn) - MIN(t.turn) + 1 AS span_t
+                        FROM ticks t
+                        JOIN gen_runs r ON t.run_id = r.run_id
+                        WHERE t.depth BETWEEN 1 AND ?
+                        GROUP BY t.run_id, t.depth
+                    )
+                    """,
+                    [lat_gen, tier_max],
+                ).fetchone()
+            hotspots: list[str] = []
+            try:
+                fn_rows = con.execute(
+                    f"""
+                    WITH gen_runs AS (
+                        SELECT run_id FROM runs WHERE {where_sql} AND generation = ?
+                    ),
+                    fn_tot AS (
+                        SELECT COALESCE(NULLIF(t.active_function, ''), 'unknown') AS fn,
+                               {_norm_t_act_expr} AS act
+                        FROM ticks t
+                        JOIN gen_runs r ON t.run_id = r.run_id
+                        WHERE t.depth BETWEEN 1 AND ?
+                    ),
+                    all_cnt AS (SELECT COUNT(*) AS n FROM fn_tot),
+                    fn_cnt AS (
+                        SELECT fn,
+                               COUNT(*) AS cnt,
+                               100.0 * COUNT(*) / NULLIF((SELECT n FROM all_cnt), 0) AS share_pct
+                        FROM fn_tot
+                        GROUP BY fn
+                        HAVING 100.0 * COUNT(*) / NULLIF((SELECT n FROM all_cnt), 0) >= 15.0
+                        ORDER BY cnt DESC
+                        LIMIT 3
+                    )
+                    SELECT f.fn, ROUND(f.share_pct, 1), t.act,
+                           ROUND(100.0 * COUNT(*) / NULLIF(f.cnt, 0), 1) AS act_pct
+                    FROM fn_cnt f
+                    JOIN fn_tot t ON t.fn = f.fn
+                    GROUP BY f.fn, f.share_pct, f.cnt, t.act
+                    QUALIFY ROW_NUMBER() OVER (PARTITION BY f.fn ORDER BY COUNT(*) DESC) = 1
+                    ORDER BY f.share_pct DESC
+                    """,
+                    [lat_gen, tier_max],
+                ).fetchall()
+                for fn_nm, share_p, dom_act, dom_pct in fn_rows:
+                    if float(dom_pct or 0.0) >= 50.0 or float(share_p or 0.0) >= 25.0:
+                        hotspots.append(
+                            f"`{fn_nm}` ({float(share_p or 0.0):.1f}% of ticks; top action `{dom_act}` {float(dom_pct or 0.0):.1f}%)"
+                        )
+            except Exception as hs_exc:
+                _LOG.warning(
+                    "Failed querying function hotspot concentration: %s", hs_exc
                 )
-                """,
-                [lat_gen, tier_max],
-            ).fetchone()
+
             parts: list[str] = [
                 f"Scope: Dlvl 1..{tier_max} (p90_depth={p90_d:.1f} + 2)"
             ]
@@ -713,27 +764,35 @@ class DeficitAnalyzer:
                     f"State Parity: champ(AC={c_ac:.1f}, XL={c_xl:.1f}, branches={c_br:.2f}{pace_s}) "
                     f"vs expert@D1..{tier_max}(AC={float(exp_st_row[0]):.1f}, XL={float(exp_st_row[1] or 1.0):.1f})"
                 )
-            if is_sparse_milestones:
-                if unused_verbs:
-                    parts.append(
-                        "Near-Zero Champion Action Verbs: "
-                        + ", ".join(unused_verbs[:8])
-                    )
+            if hotspots:
                 parts.append(
-                    f"Expert Data Note: `expert_ticks` are sparse progression milestones (density={exp_density * 100:.1f}%), "
-                    "NOT per-turn action frequencies—do NOT chase action-share % or synthetic turns/floor ratios; "
-                    "diagnose real gaps from `champion_runs`/`champion_ticks` and NetHack Wiki rules."
+                    "Structural Tick Hotspots (high-leverage refactor/upgrade targets): "
+                    + "; ".join(hotspots)
                 )
-            else:
-                if missing_gaps:
+            if has_expert_ticks or hotspots:
+                if is_sparse_milestones:
+                    if unused_verbs:
+                        parts.append(
+                            "Near-Zero Champion Action Verbs: "
+                            + ", ".join(unused_verbs[:8])
+                        )
                     parts.append(
-                        "Under-Used/Missing Expert Actions: " + ", ".join(missing_gaps)
+                        f"Expert Data Note: `expert_ticks` are sparse progression milestones (density={exp_density * 100:.1f}%), "
+                        "NOT per-turn action frequencies—do NOT chase action-share % or synthetic turns/floor ratios; "
+                        "diagnose real gaps from `champion_runs`/`champion_ticks` and NetHack Wiki rules."
                     )
-                if excess_gaps:
-                    parts.append(
-                        "Over-Concentrated Champion Actions: " + ", ".join(excess_gaps)
-                    )
-            report.expert_parity_gaps = "\n- ".join(parts)
+                elif has_expert_ticks:
+                    if missing_gaps:
+                        parts.append(
+                            "Under-Used/Missing Expert Actions: "
+                            + ", ".join(missing_gaps)
+                        )
+                    if excess_gaps:
+                        parts.append(
+                            "Over-Concentrated Champion Actions: "
+                            + ", ".join(excess_gaps)
+                        )
+                report.expert_parity_gaps = "\n- ".join(parts)
         except Exception as exc:
             _LOG.warning("Failed computing expert_parity_gaps: %s", exc)
 

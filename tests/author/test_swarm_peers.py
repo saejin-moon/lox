@@ -566,3 +566,185 @@ def test_prune_empty_skills_unlinks_disk_and_deficit_pct_scale(tmp_path):
     assert "slice_frontier_failures" in cids or "slice_early_terminations" in cids
     stalled = next(c for c in rep.fail_clusters if c.cluster_id == "slice_stalled")
     assert stalled.run_count == 2
+
+
+def test_proactive_incubation_allows_moderate_drift_and_blocks_catastrophe(tmp_path):
+    from lox.author.swarm_deficits import DeficitCluster, DeficitReport
+    from lox.author.swarm_peer import PeerCandidate, incubate_candidate
+    from lox.db.schema import init_db
+
+    db_p = str(tmp_path / "proactive_inc.duckdb")
+    init_db(db_p).close()
+
+    cand_pol = (
+        "from lox.env.actions import Action\n"
+        "class Policy:\n"
+        "    def step(self, state):\n"
+        "        return Action.SEARCH\n"
+    )
+
+    shard_sds = [101, 102, 201, 202, 301, 302]
+    inc_shards = {
+        sd: {
+            "seed": sd,
+            "depth": 3,
+            "max_depth": 3,
+            "score": 200,
+            "turns": 500,
+            "action_bytes": b"......",
+        }
+        for sd in shard_sds
+    }
+
+    class _ExactDriftPool:
+        benchmark = "nethack"
+
+        def __init__(self, deltas: list[int], diverged: bool = True):
+            self.deltas = deltas
+            self.diverged = diverged
+
+        def evaluate_batch(self, batch_id, policy_code, **kwargs):
+            s_list = list(kwargs.get("priority_seeds") or shard_sds)
+            return {
+                "batch_id": batch_id,
+                "runs": [
+                    {
+                        "run_id": f"{batch_id}_r{i}",
+                        "seed": sd,
+                        "depth": max(1, 3 + self.deltas[i % len(self.deltas)]),
+                        "max_depth": max(1, 3 + self.deltas[i % len(self.deltas)]),
+                        "score": 170,
+                        "turns": 500,
+                        "policy_exceptions": 0,
+                        "action_bytes": b"ssssss" if self.diverged else b"......",
+                    }
+                    for i, sd in enumerate(s_list)
+                ],
+            }
+
+    rep = DeficitReport(generation=10, regime="PLATEAU", d_succ_seeds=[101, 102])
+    cl = DeficitCluster(
+        cluster_id="d_test",
+        kind="proactive",
+        label="test",
+        sample_seeds=[301, 302],
+    )
+
+    def _mk_cand(pid: str, track: str) -> PeerCandidate:
+        return PeerCandidate(
+            peer_id=pid,
+            claimed_deficit_id="d_test",
+            claimed_label="test",
+            policy_code=cand_pol,
+            skills={},
+            track=track,
+        )
+
+    # [-1, -1, -1, -1, 0, 0] -> mean delta = -0.6667 (passes -0.85 proactive, fails -0.50 reactive)
+    res_pro = incubate_candidate(
+        _mk_cand("proactive_1", "proactive_capability"),
+        rep,
+        cl,
+        eval_pool=_ExactDriftPool([-1, -1, -1, -1, 0, 0], diverged=True),
+        incumbent_shard_runs=inc_shards,
+        shard_seeds=shard_sds,
+        probe_seeds=[201, 202],
+        db_path=db_p,
+    )
+    assert res_pro.sandbox_passed is True, res_pro.error
+
+    res_reac = incubate_candidate(
+        _mk_cand("reactive_1", "reactive_fix"),
+        rep,
+        cl,
+        eval_pool=_ExactDriftPool([-1, -1, -1, -1, 0, 0], diverged=True),
+        incumbent_shard_runs=inc_shards,
+        shard_seeds=shard_sds,
+        probe_seeds=[201, 202],
+        db_path=db_p,
+    )
+    assert res_reac.sandbox_passed is False
+    assert "regression" in res_reac.error.lower()
+
+    # [-1, -1, -1, -1, -1, -1] -> mean delta = -1.00 <= -0.85 -> fails proactive catastrophic gate
+    res_cat = incubate_candidate(
+        _mk_cand("proactive_2", "proactive_branch"),
+        rep,
+        cl,
+        eval_pool=_ExactDriftPool([-1, -1, -1, -1, -1, -1], diverged=True),
+        incumbent_shard_runs=inc_shards,
+        shard_seeds=shard_sds,
+        probe_seeds=[201, 202],
+        db_path=db_p,
+    )
+    assert res_cat.sandbox_passed is False
+    assert "regression" in res_cat.error.lower()
+
+    # Zero divergence across all shards/probes blocks proactive no-op
+    res_noop = incubate_candidate(
+        _mk_cand("proactive_1", "proactive_capability"),
+        rep,
+        cl,
+        eval_pool=_ExactDriftPool([0, 0, 0, 0, 0, 0], diverged=False),
+        incumbent_shard_runs=inc_shards,
+        shard_seeds=shard_sds,
+        probe_seeds=[201, 202],
+        db_path=db_p,
+    )
+    assert res_noop.sandbox_passed is False
+    assert (
+        "divergence" in res_noop.error.lower() or "unchanged" in res_noop.error.lower()
+    )
+
+
+def test_persistent_eval_pool_concurrent_fixed_seed_threads_interleave():
+    import concurrent.futures
+    import threading
+    from unittest.mock import patch
+
+    from lox.runner.pool import PersistentEvalPool
+
+    ep = PersistentEvalPool(workers=4, max_steps=100)
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    class _MockMpPool:
+        def imap_unordered(self, _fn, tasks, chunksize=1):
+            barrier.wait()
+            return [
+                {
+                    "seed": int(t["seed"]),
+                    "run_id": str(t["run_id"]),
+                    "depth": 2,
+                    "max_depth": 2,
+                    "score": 150,
+                    "turns": 200,
+                    "steps": 250,
+                    "final_ac": 6,
+                    "xp_level": 2,
+                    "end_reason": "killed",
+                    "policy_exceptions": 0,
+                    "triggered": True,
+                }
+                for t in tasks
+            ]
+
+    with patch.object(ep, "_acquire_pool", return_value=(_MockMpPool(), 1)):
+
+        def _run_peer(tag: str):
+            return ep.evaluate_batch(
+                batch_id=f"conc_{tag}",
+                policy_code="class Policy:\n    pass\n",
+                target_episodes=2,
+                priority_seeds=[10, 11],
+                record_ticks=False,
+                show_progress=False,
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as tex:
+            f1 = tex.submit(_run_peer, "p1")
+            f2 = tex.submit(_run_peer, "p2")
+            r1 = f1.result(timeout=3.0)
+            r2 = f2.result(timeout=3.0)
+
+    assert len(r1["runs"]) == 2
+    assert len(r2["runs"]) == 2

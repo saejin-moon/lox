@@ -300,6 +300,14 @@ def update_proactive_branch_lifecycle(
     )
     max_steps_b = opt_int(active_branch or {}, "max_steps", 4)
     next_steps = opt_int(active_branch or {}, "steps_taken", 0) + 1
+    # Productive climbing branches (`p2_wd >= 0.03` or higher avg depth at step 4) earn 1 extra step (`max 5`).
+    if (
+        branch_gate_ok
+        and (p2_wd >= 0.03 or p2_avg_d > inc_sel_d)
+        and next_steps == max_steps_b
+        and max_steps_b < 5
+    ):
+        max_steps_b = 5
     next_status = "reset" if next_steps >= max_steps_b else "active"
     if branch_gate_ok:
         prev_caps = list((active_branch or {}).get("capabilities_added") or [])

@@ -63,8 +63,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--race-seeds",
         type=int,
-        default=32,
-        help="Stage-1 CRN racing seed count before extending finalists to --seeds (default: 32).",
+        default=None,
+        help=(
+            "Stage-2 S_select CRN seed count (default: matches --seeds so S_select "
+            "and S_confirm evaluate identical sample sizes)."
+        ),
     )
     parser.add_argument(
         "--provider",
@@ -131,12 +134,27 @@ def build_parser() -> argparse.ArgumentParser:
             "to Generation 0 clean state before running, while preserving expert_runs and wiki."
         ),
     )
+    parser.add_argument(
+        "--no-prune-ticks",
+        dest="prune_ticks",
+        action="store_false",
+        default=True,
+        help="Disable automatic pruning of old non-champion ticks (default: prunes non-champion ticks older than --keep-tick-generations).",
+    )
+    parser.add_argument(
+        "--keep-tick-generations",
+        type=int,
+        default=10,
+        help="Number of recent generations of non-champion ticks to retain when pruning (default: 10).",
+    )
 
     return parser
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = build_parser().parse_args(argv)
+    if args.race_seeds is None:
+        args.race_seeds = args.seeds
     if not getattr(args, "expert_model", None):
         args.expert_model = (
             DEFAULT_EXPERT_MODEL
@@ -190,6 +208,8 @@ def main() -> None:
         expert_model=args.expert_model,
         race_seeds=args.race_seeds,
         scenario_gate=args.scenario_gate,
+        prune_ticks=args.prune_ticks,
+        keep_tick_generations=args.keep_tick_generations,
     )
 
     try:
