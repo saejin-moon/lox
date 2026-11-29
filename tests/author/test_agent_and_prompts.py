@@ -641,3 +641,298 @@ def test_openrouter_cost_tool_arg_compaction_and_budget_bypass_fix(tmp_path):
     finally:
         con.close()
     assert any(abs(float(r[0] or 0.0) - 0.00777) < 1e-9 for r in rows)
+
+
+def test_chief_diagnostician_tools_meta_model_and_kv_block_compaction(tmp_path):
+    """Verifies Chief Diagnostician read-only toolset, meta_model inheritance, branch retirement before inc_shard, blockwise KV compaction, and <submit_verified/>."""
+    import json
+
+    from lox.author.agent import AuthorAgent
+    from lox.author.directives import (
+        _CHIEF_DIAGNOSTICIAN_READ_ONLY_TOOLS,
+        SwarmDirectivePlanner,
+    )
+    from lox.author.llm_client import call_llm_api, compact_messages_blockwise
+    from lox.db.logger import BatchDatabaseLogger
+    from lox.db.schema import connect_db, init_db
+    from lox.engine.swarm_orchestrator import SwarmCampaignOrchestrator
+
+    assert "dry_run_policy" not in _CHIEF_DIAGNOSTICIAN_READ_ONLY_TOOLS
+    assert "inspect_run_state" in _CHIEF_DIAGNOSTICIAN_READ_ONLY_TOOLS
+    assert "query_db" in _CHIEF_DIAGNOSTICIAN_READ_ONLY_TOOLS
+
+    planner = SwarmDirectivePlanner(
+        provider="mock",
+        model="z-ai/glm-5.3-flash:nitro",
+        db_path=str(tmp_path / "dir.duckdb"),
+        max_turns=4,
+    )
+    assert planner.max_turns == 4
+
+    # SwarmCampaignOrchestrator inherits --model into meta_model and defaults meta_turns=6
+    dbp = str(tmp_path / "orch_meta.duckdb")
+    init_db(dbp).close()
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    fr_dir = tmp_path / "frontier"
+    fr_dir.mkdir(parents=True, exist_ok=True)
+    orch = SwarmCampaignOrchestrator(
+        db_path=dbp,
+        workspace_dir=str(ws_dir),
+        frontier_dir=str(fr_dir),
+        provider="mock",
+        model="m-primary",
+        num_workers=4,
+        turns_per_worker=1,
+        seeds_per_batch=4,
+    )
+    try:
+        assert orch.meta_model == "m-primary"
+        assert orch.meta_turns == 6
+
+        from lox.engine.referee_gates import _package_fingerprint
+        from lox.lang.bundle import write_skills_dir
+        from lox.lang.starter import build_clean_option_a_starter
+
+        cur_pol, cur_skills = build_clean_option_a_starter()
+        (ws_dir / "policy.py").write_text(cur_pol, encoding="utf-8")
+        write_skills_dir(
+            ws_dir / "skills", cur_skills, sync=False, ensure_trailing_newline=False
+        )
+        cur_fp = _package_fingerprint(cur_pol, cur_skills)
+        BatchDatabaseLogger(db_path=dbp).save_proactive_branch(
+            {
+                "branch_id": "pb_meta_retire_test",
+                "base_champion_fp": cur_fp,
+                "generation_started": 1,
+                "last_generation": 1,
+                "steps_taken": 2,
+                "max_steps": 4,
+                "status": "active",
+                "policy_code": cur_pol,
+                "skills": {},
+                "last_winsor_delta": 0.0,
+            }
+        )
+
+        observed_shard_seeds: list[list[int]] = []
+        orig_eval_batch = orch.eval_pool.evaluate_batch
+
+        def _spy_eval_batch(**kwargs):
+            if str(kwargs.get("batch_id", "")).startswith("incubate_inc_"):
+                observed_shard_seeds.append(list(kwargs.get("priority_seeds") or []))
+            return orig_eval_batch(**kwargs)
+
+        def _fake_plan(
+            generation,
+            fresh_peer_ids,
+            deficit_report,
+            architecture_map="",
+            active_stepping_stone=None,
+            peer_roles=None,
+            active_proactive_branch=None,
+        ):
+            return [
+                {
+                    "peer_id": pid,
+                    "target_cluster_id": "slice_stalled",
+                    "focus_subsystem": "explore",
+                    "investigative_question": "Inspect stall?",
+                    "target_seeds": [911] if pid == "reactive_1" else [],
+                    "retire_active_branch": (pid == "proactive_2"),
+                }
+                for pid in fresh_peer_ids
+            ]
+
+        with (
+            patch.object(orch.eval_pool, "evaluate_batch", side_effect=_spy_eval_batch),
+            patch.object(
+                orch.directive_planner, "plan_peer_directives", side_effect=_fake_plan
+            ),
+        ):
+            orch.run_generation(1)
+
+        assert observed_shard_seeds and 911 in observed_shard_seeds[0]
+        con = connect_db(dbp, read_only=True)
+        try:
+            st_row = con.execute(
+                "SELECT status FROM proactive_branches WHERE branch_id = 'pb_meta_retire_test'"
+            ).fetchone()
+            assert st_row is not None and st_row[0] == "meta_retired"
+        finally:
+            con.close()
+    finally:
+        orch.close()
+
+    # Blockwise KV compaction freezes prefix within a 6-turn block and compacts on boundary
+    msgs: list[dict] = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "U0"},
+    ]
+    for t in range(1, 5):
+        msgs.append(
+            {
+                "role": "assistant",
+                "content": f"think {t}",
+                "tool_calls": [
+                    {
+                        "id": f"tc_{t}",
+                        "type": "function",
+                        "function": {
+                            "name": "query_db",
+                            "arguments": json.dumps(
+                                {"sql": f"SELECT {t};" + "x" * 1200}
+                            ),
+                        },
+                    }
+                ],
+            }
+        )
+        msgs.append(
+            {
+                "role": "tool",
+                "tool_call_id": f"tc_{t}",
+                "content": "result_" + "y" * 800,
+            }
+        )
+    m_mid, idx_mid = compact_messages_blockwise(
+        msgs, block_turns=6, keep_recent_turns=2, prev_compact_asst_idx=0
+    )
+    assert idx_mid == 0
+    assert (
+        len(json.loads(m_mid[2]["tool_calls"][0]["function"]["arguments"])["sql"])
+        > 1000
+    )
+
+    for t in range(5, 8):
+        msgs.append(
+            {
+                "role": "assistant",
+                "content": f"think {t}",
+                "tool_calls": [
+                    {
+                        "id": f"tc_{t}",
+                        "type": "function",
+                        "function": {
+                            "name": "query_db",
+                            "arguments": json.dumps(
+                                {"sql": f"SELECT {t};" + "x" * 1200}
+                            ),
+                        },
+                    }
+                ],
+            }
+        )
+        msgs.append(
+            {
+                "role": "tool",
+                "tool_call_id": f"tc_{t}",
+                "content": "result_" + "y" * 800,
+            }
+        )
+    m_blk, idx_blk = compact_messages_blockwise(
+        msgs, block_turns=6, keep_recent_turns=2, prev_compact_asst_idx=0
+    )
+    assert idx_blk > 0
+    assert "_compacted" in m_blk[2]["tool_calls"][0]["function"]["arguments"]
+
+    # <submit_verified/> returns the already-verified workspace code without re-emission
+    agent = AuthorAgent(provider="openrouter", db_path=dbp)
+    pol_v = "from lox.env.actions import Action\nclass Policy:\n    def step(self, s):\n        return Action.WAIT\n"
+    turn_seq = {"n": 0}
+
+    def _fake_submit_verified(messages, allow_tools=True, **kwargs):
+        turn_seq["n"] += 1
+        if turn_seq["n"] == 1:
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "dr_1",
+                        "type": "function",
+                        "function": {
+                            "name": "dry_run_policy",
+                            "arguments": json.dumps({"code": pol_v, "max_turns": 15}),
+                        },
+                    }
+                ],
+            }
+        return {
+            "role": "assistant",
+            "content": "```yaml\nobservation_from_db: verified\nhypothesis: H-submit-verified\n```\n<submit_verified/>",
+            "tool_calls": [],
+        }
+
+    with patch.object(agent, "_call_llm_api", side_effect=_fake_submit_verified):
+        agent.tools.enforce_peer_research_gate = False
+        out = agent.synthesize(
+            mode="SWARM_PEER",
+            generation=2,
+            current_policy="from lox.env.actions import Action\nclass Policy:\n    def step(self, s):\n        return Action.N\n",
+            max_tool_turns=4,
+        )
+    assert out.aborted is False
+    assert "Action.WAIT" in out.full_policy_code
+
+    # Provider cache breakpoint splitting on OpenRouter Anthropic models vs plain strings on OpenAI
+    captured_payloads: list[dict] = []
+
+    class _FakeResp:
+        status_code = 200
+        text = '{"choices": [{"message": {"role": "assistant", "content": "ok"}}], "usage": {}}'
+
+        def json(self):
+            return {
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {},
+            }
+
+        def raise_for_status(self):
+            return None
+
+    def _fake_post(self_client, url, headers=None, json=None):
+        captured_payloads.append(dict(json or {}))
+        return _FakeResp()
+
+    msg_bp = [
+        {"role": "system", "content": "SYS"},
+        {
+            "role": "user",
+            "content": "SHARED PREFIX\n<!-- LOX_CACHE_BREAKPOINT -->\nPEER SUFFIX",
+        },
+    ]
+    with patch("httpx.Client.post", new=_fake_post):
+        call_llm_api(
+            provider="openrouter",
+            model="anthropic/claude-3.7-sonnet",
+            api_key="test-key",
+            base_url=None,
+            max_tokens=100,
+            reasoning_effort="low",
+            routing="default",
+            agent_role="peer",
+            messages=msg_bp,
+            allow_tools=False,
+        )
+        call_llm_api(
+            provider="openai",
+            model="gpt-4o",
+            api_key="test-key",
+            base_url=None,
+            max_tokens=100,
+            reasoning_effort="low",
+            routing="default",
+            agent_role="peer",
+            messages=msg_bp,
+            allow_tools=False,
+        )
+    assert isinstance(captured_payloads[0]["messages"][1]["content"], list)
+    assert captured_payloads[0]["messages"][1]["content"][0]["cache_control"] == {
+        "type": "ephemeral"
+    }
+    assert isinstance(captured_payloads[1]["messages"][1]["content"], str)
+    assert (
+        "<!-- LOX_CACHE_BREAKPOINT -->"
+        not in captured_payloads[1]["messages"][1]["content"]
+    )

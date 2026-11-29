@@ -554,19 +554,32 @@ def incubate_candidate(
                         g_delta = sum(guard_d_diffs) / len(guard_d_diffs)
                         metrics["guard_depth_delta"] = round(g_delta, 4)
 
-                    # Catastrophe-only depth regression guard:
-                    # reactive tracks keep tight -0.50/-0.75 gate; proactive structural tracks
-                    # allow -0.85/-1.00 on 32 shards so high-variance upgrades reach full S_select.
+                    # SE-aware catastrophe-only depth regression guard:
+                    # reactive tracks keep tight -0.50/-0.75 bar; proactive structural tracks
+                    # allow -0.85/-1.00 on 32 shards; requires statistical excess over shard noise (SE)
+                    # unless drop is extreme (<= -1.25).
                     if is_proactive_track:
                         reg_thresh = -0.85 if len(paired_d_diffs) >= 6 else -1.00
                     else:
                         reg_thresh = -0.50 if len(paired_d_diffs) >= 6 else -0.75
-                    if len(paired_d_diffs) >= 4 and avg_d_delta <= reg_thresh:
+                    d_se = 0.0
+                    if len(paired_d_diffs) >= 2:
+                        mean_dd = sum(paired_d_diffs) / len(paired_d_diffs)
+                        var_dd = sum(
+                            (x - mean_dd) ** 2 for x in paired_d_diffs
+                        ) / float(len(paired_d_diffs) - 1)
+                        d_se = (var_dd / float(len(paired_d_diffs))) ** 0.5
+                    metrics["depth_delta_se"] = round(d_se, 4)
+                    if (
+                        len(paired_d_diffs) >= 4
+                        and avg_d_delta <= reg_thresh
+                        and (avg_d_delta < -1.5 * d_se or avg_d_delta <= -1.25)
+                    ):
                         candidate.sandbox_metrics = metrics
                         candidate.sandbox_passed = False
                         candidate.error = (
                             f"Incubation paired depth regression across {len(paired_d_diffs)} shards "
-                            f"(depth_delta={avg_d_delta:+.2f}, score_delta={avg_s_delta:+.1f})"
+                            f"(depth_delta={avg_d_delta:+.2f}, se={d_se:.2f}, score_delta={avg_s_delta:+.1f})"
                         )
                         return candidate
 
@@ -736,6 +749,23 @@ class SwarmPeerAgent:
             self._record_peer_theory(generation, claimed_deficit, cand)
             return cand
 
+        dir_target_seeds: list[int] = []
+        if isinstance(directive, dict) and isinstance(
+            directive.get("target_seeds"), list
+        ):
+            for ts in directive["target_seeds"]:
+                try:
+                    dir_target_seeds.append(int(ts))
+                except (TypeError, ValueError):
+                    pass
+        eff_target_seeds = list(
+            dict.fromkeys(dir_target_seeds + list(claimed_deficit.sample_seeds or []))
+        )[:2]
+
+        # Stagger non-leader peers on Turn 1 so `reactive_1` warms the shared provider prompt KV cache first.
+        if str(self.provider or "").lower() != "mock" and self.peer_id != "reactive_1":
+            time.sleep(1.5)
+
         # Configure isolated AuthorToolRegistry context with paired CRN micro-pilot seeds
         self.author.tools.configure_generation(
             pool=eval_pool,
@@ -748,9 +778,9 @@ class SwarmPeerAgent:
             claimed_deficit=claimed_deficit,
             scenario_gate=getattr(self, "scenario_gate", "off"),
             peer_guard_seeds=list(deficit_report.d_succ_seeds[:2]),
-            peer_target_seeds=list(claimed_deficit.sample_seeds[:2]),
+            peer_target_seeds=eff_target_seeds,
             peer_probe_seeds=list((probe_seeds or [])[:12]),
-            max_peer_micro_pilots=4,
+            max_peer_micro_pilots=3,
             peer_id=self.peer_id,
             shared_baseline_map=shared_baseline_map,
             shared_baseline_lock=shared_baseline_lock,
@@ -874,9 +904,9 @@ class SwarmPeerAgent:
                 "- **Two-Tier Gate Advantage**: Your branch advances safely on a non-catastrophic branch-internal `S_select` gate "
                 "(0 exceptions, non-catastrophic depth) without polluting the Champion, and **graduates to Champion** as soon as it "
                 f"beats the Champion on strict `S_confirm` (resets to Champion after {br_max} steps if ungraduated).\n"
-                "- **Mission**: Inspect `champion_runs` / `champion_ticks` + Wiki rules + `expert_runs` milestones + codebase architecture (`architecture_map`) "
-                "to build multi-step proactive capabilities (inventory/resource/consumable management, tactical prep, branch/dungeon progression) "
-                "that single-step reactive patches cannot reach in one generation. Do NOT chase synthetic `expert_ticks` action-share percentages.\n"
+                "- **Unrestricted Clean Redesigns**: Unlike reactive single-patch tracks, you may architecturally redesign a subsystem across multiple helper functions or use `# full replace` on a skill module (cleanly wired via `register_goal`) to build proactive capabilities (inventory/resource/consumable management, tactical prep, branch/dungeon progression).\n"
+                "- **Mission**: Inspect `champion_runs` / `champion_ticks`, `inspect_run_state(run_id)`, Wiki rules, `expert_runs` milestones, and `architecture_map()` "
+                "to eliminate root bottlenecks single-step reactive patches cannot reach in one generation. Do NOT chase synthetic `expert_ticks` action-share percentages.\n"
                 + (f"\n{expert_gaps_txt}\n" if expert_gaps_txt else "")
             )
 
@@ -887,19 +917,22 @@ class SwarmPeerAgent:
             else ""
         )
 
-        extra_context = (
-            f"{deficit_report.format_brief()}{arch_block}{plateau_directive}{directive_block}{revision_block}{proactive_block}\n\n"
+        # Shared prefix BEFORE `<!-- LOX_CACHE_BREAKPOINT -->` stays identical across all concurrent peers!
+        shared_prefix = f"{deficit_report.format_brief()}{arch_block}"
+        peer_suffix = (
+            f"{plateau_directive}{directive_block}{revision_block}{proactive_block}\n\n"
             f"### Your Claimed Target Scope (`{self.peer_id}`, track=`{peer_track}`):\n"
             f"- Cluster ID: `{claimed_deficit.cluster_id}` ({claimed_deficit.kind})\n"
             f"- Description: {claimed_deficit.label}\n"
             f"- Evidence: {claimed_deficit.evidence}\n"
-            f"- Target Sample Seeds: {claimed_deficit.sample_seeds}\n"
+            f"- Target Sample Seeds: {eff_target_seeds}\n"
             f"- Guard Seeds (preserve non-regression; do NOT over-tighten on neutral drift): {list(deficit_report.d_succ_seeds[:2])}\n"
             f"- Unseen Probe Seeds (generalization check in `dry_run_policy`): {list((probe_seeds or [])[:12])}\n"
-            f"- Diagnosis Note: Inspect `champion_ticks`, `peer_ticks`, `all_ticks`, and workspace `skills/` directly via `query_db` to locate the true root cause across module boundaries."
+            f"- Diagnosis Note: Inspect `champion_ticks`, `inspect_run_state(run_id)`, `peer_ticks`, `all_ticks`, and workspace `skills/` to locate the true root cause across module boundaries."
             f"{situational_expert_note}"
             f"{frontier_block}\n"
         )
+        extra_context = f"{shared_prefix}\n<!-- LOX_CACHE_BREAKPOINT -->\n{peer_suffix}"
 
         try:
             proposal = self.author.synthesize(

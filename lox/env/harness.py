@@ -134,6 +134,7 @@ class NetHackHarness:
         self._prog_state_idx = self._idx_map["program_state"]
         self._msg_idx = self._idx_map["message"]
         self._internal_idx = self._idx_map["internal"]
+        self._blstats_idx = self._idx_map.get("blstats")
 
         self.nh: Any = (
             nh.Nethack(
@@ -179,8 +180,11 @@ class NetHackHarness:
         return bool(obs_tuple[self._prog_state_idx][0] == 1)
 
     def _extract_raw_message(self, obs_tuple: tuple[np.ndarray, ...]) -> str:
+        msg_arr = obs_tuple[self._msg_idx]
+        if len(msg_arr) == 0 or int(msg_arr[0]) == 0:
+            return ""
         return (
-            bytes(obs_tuple[self._msg_idx])
+            bytes(msg_arr)
             .split(b"\x00", 1)[0]
             .decode("latin1", errors="ignore")
             .strip()
@@ -355,9 +359,10 @@ class NetHackHarness:
         return state
 
     def _extract_turn(self, obs_tuple: tuple[np.ndarray, ...]) -> int:
+        bl_idx = self._blstats_idx
         blstats_arr = (
-            obs_tuple[self._idx_map["blstats"]]
-            if "blstats" in self._idx_map
+            obs_tuple[bl_idx]
+            if bl_idx is not None
             else (obs_tuple[4] if len(obs_tuple) > 4 else None)
         )
         if blstats_arr is not None and len(blstats_arr) > nh.NLE_BL_TIME:
@@ -487,9 +492,10 @@ class NetHackHarness:
 
         # Check in-game turn advancement (zero-turn action awareness)
         stalled_zero_turn = False
+        bl_idx = self._blstats_idx
         blstats_arr = (
-            obs_tuple[self._idx_map["blstats"]]
-            if "blstats" in self._idx_map
+            obs_tuple[bl_idx]
+            if bl_idx is not None
             else (obs_tuple[4] if len(obs_tuple) > 4 else None)
         )
         curr_turn = (

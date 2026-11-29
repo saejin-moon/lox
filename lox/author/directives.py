@@ -169,11 +169,33 @@ def _parse_directives_json(raw_txt: str) -> list[dict[str, Any]]:
     return []
 
 
+_CHIEF_DIAGNOSTICIAN_READ_ONLY_TOOLS: frozenset[str] = frozenset(
+    {
+        "query_db",
+        "inspect_run_state",
+        "benchmark_expert_parity",
+        "query_wiki",
+        "read_wiki_article",
+        "query_monster",
+        "query_item",
+        "query_theories",
+        "read_policy",
+        "read_skill",
+        "read_symbol",
+        "find_references",
+        "grep_skills",
+        "architecture_map",
+        "diff_policies",
+    }
+)
+
+
 class SwarmDirectivePlanner:
     """
-    Lightweight 1-shot Directive Planner running on `self.model` (`--model`).
-    Partitions parallel Layout A peers onto mutually exclusive investigative questions
-    and subsystem scopes without prescribing hardcoded game strategies.
+    Multi-turn read-only Chief Diagnostician (running on `--meta-model`, default inheriting `--model`).
+    Runs empirical SQL, replay inspection (`inspect_run_state`), and AST diagnosis BEFORE
+    launching peers to partition orthogonal root-cause investigations, concrete `target_seeds`,
+    and optional `retire_active_branch` decisions under strict "Hard Code Nothing".
     """
 
     prune_unused_skills = staticmethod(prune_unused_skills)
@@ -186,6 +208,7 @@ class SwarmDirectivePlanner:
         theories_store: Any = None,
         reasoning_effort: str = "medium",
         routing: str = "nitro",
+        max_turns: int = 6,
     ) -> None:
         from lox.author.agent import AuthorAgent
 
@@ -193,11 +216,13 @@ class SwarmDirectivePlanner:
         self.model = str(model)
         self.db_path = db_path
         self.theories = theories_store
+        self.max_turns = max(1, int(max_turns))
         self.author = AuthorAgent(
             provider=self.provider,
             model=self.model,
+            max_repair_turns=0,
             db_path=db_path,
-            agent_role="meta_directive_planner",
+            agent_role="chief_diagnostician",
             reasoning_effort=reasoning_effort,
             routing=routing,
         )
@@ -350,8 +375,14 @@ class SwarmDirectivePlanner:
             deficit_report.format_brief()
             if hasattr(deficit_report, "format_brief")
             else str(deficit_report or "")
-        )[:3200]
-        arch_txt = str(architecture_map or "")[:2000]
+        )
+        arch_txt = str(architecture_map or "")
+        try:
+            from lox.db.schema import get_schema_markdown
+
+            schema_txt = get_schema_markdown(self.db_path, is_swarm=True)
+        except Exception:
+            schema_txt = ""
         stone_txt = "None (no active reactive stepping stone this generation)."
         if active_stepping_stone:
             stone_txt = (
@@ -360,7 +391,7 @@ class SwarmDirectivePlanner:
                 f"(targets={active_stepping_stone.get('target_functions')}, "
                 f"W/L={active_stepping_stone.get('wins')}/{active_stepping_stone.get('losses')}, "
                 f"reject_reason={active_stepping_stone.get('reject_reason')}, "
-                f"mechanism={str(active_stepping_stone.get('mechanism', ''))[:200]}). "
+                f"mechanism={str(active_stepping_stone.get('mechanism', ''))[:240]}). "
                 "Keep all other peers on ORTHOGONAL subsystems/questions."
             )
         branch_txt = "None (starting a fresh 4-generation sheltered proactive branch)."
@@ -369,16 +400,18 @@ class SwarmDirectivePlanner:
                 f"Active `proactive_2` branch `{active_proactive_branch.get('branch_id')}` "
                 f"(step {int(active_proactive_branch.get('steps_taken', 0)) + 1}/"
                 f"{int(active_proactive_branch.get('max_steps', 4))}, "
+                f"inc_skips={int(active_proactive_branch.get('inc_skips', 0) or 0)}, "
                 f"last_avg_depth={float(active_proactive_branch.get('last_avg_depth', 0.0)):.2f}, "
-                f"last_winsor_delta={float(active_proactive_branch.get('last_winsor_delta', 0.0)):+.3f}): "
-                f"goal=`{str(active_proactive_branch.get('goal_summary', ''))[:200]}`, "
+                f"last_winsor_delta={float(active_proactive_branch.get('last_winsor_delta', 0.0)):+.3f}, "
+                f"best_winsor_delta={float(active_proactive_branch.get('best_winsor_delta', 0.0)):+.3f}): "
+                f"goal=`{str(active_proactive_branch.get('goal_summary', ''))[:240]}`, "
                 f"capabilities_added={active_proactive_branch.get('capabilities_added', [])}."
             )
         roles_desc = "\n".join(
             f"- `{pid}`: track=`{roles_map.get(pid, 'reactive')}`" for pid in peer_ids
         )
         parity_section = (
-            f"\n### Champion-vs-Expert State Milestones & Unused Verbs:\n{expert_gaps_txt[:1500]}\n"
+            f"\n### Champion-vs-Expert State Milestones & Unused Verbs:\n{expert_gaps_txt}\n"
             if expert_gaps_txt
             else ""
         )
@@ -394,8 +427,9 @@ class SwarmDirectivePlanner:
             if cooled_down
             else ""
         )
+        schema_section = f"\n{schema_txt}\n" if schema_txt else ""
 
-        prompt = f"""Assign {len(peer_ids)} ORTHOGONAL investigative directives for Generation {generation} peers:
+        prompt = f"""Act as the Chief Diagnostician for Generation {generation}. Spend up to {self.max_turns} read-only turns using `query_db`, `inspect_run_state`, `read_symbol`, `read_skill`, `benchmark_expert_parity`, `query_theories`, and `query_wiki` to empirically diagnose WHY the current champion plateaus or loses runs at stagnation onset/key inflections, then assign {len(peer_ids)} ORTHOGONAL directives for:
 {roles_desc}
 
 ### Active Reactive Stepping Stone (`reactive_1` when present):
@@ -403,41 +437,52 @@ class SwarmDirectivePlanner:
 
 ### Active Sheltered Proactive Branch (`proactive_2`):
 {branch_txt}
-{parity_section}{cooldown_section}
-### Empirical Deficit Report:
+{parity_section}{cooldown_section}{schema_section}
+### Full Empirical Deficit & Telemetry Report:
 {brief_txt}
 
-### Current Codebase Architecture Map:
+### Full Codebase Architecture Map (Call Graph, Preempt, Domain R/W):
 {arch_txt}
 
-### Strict Rules ("Hard Code Nothing"):
-1. Assign each peer in {peer_ids} a **distinct `focus_subsystem` and neutral `investigative_question`** so NO two peers investigate or patch the same mechanism/subsystem (and none duplicate recently rejected mechanisms in Rejection Memory).
-2. **Stagnation Rotation**: Prefer fresh, non-cooled-down, high-signal failure clusters (`slice_stalled`, `slice_recurring_outcome_*`, `slice_max_steps_confinement`, `slice_frontier_failures`, etc.) over clusters listed in `Recently Cooled-Down Clusters`. Do NOT keep re-assigning the same subsystem after 2+ rejections.
-3. Respect each peer's track:
-   - `reactive` / `revision` peers target concrete empirical failure clusters from `champion_runs` / `champion_ticks` (prefer valid `target_cluster_id` from {cluster_ids or ["general"]}).
-   - `proactive_capability` (`proactive_1`) targets a clean, self-contained missing capability or state-progression gap grounded in `champion_runs`/`champion_ticks` + Wiki rules + `expert_runs` milestones across Dlvl 1..p90+2 (use `target_cluster_id: "proactive_expert_capability"`). Never tell peers to chase synthetic `expert_ticks` action-share percentages.
-   - `proactive_branch` (`proactive_2`) advances the multi-step sheltered proactive architecture branch over its 4-generation horizon (use `target_cluster_id: "proactive_sheltered_branch"`).
-4. Do NOT prescribe code changes, thresholds, or hardcoded game tactics — only specify WHICH empirical failure mode / capability gap / subsystem to investigate and WHAT other peers are covering (`exclude_overlap`).
+### Strict Chief Diagnostician Rules ("Hard Code Nothing"):
+1. **SQL Prevalence Floor & Stagnation-Onset Diagnosis**:
+   - Inspect concrete failing trajectories in `champion_runs` / `champion_ticks` (and call `inspect_run_state(run_id, at_event="stagnation_onset")` on high-prevalence stall/death exemplars) plus their owning code (`read_symbol` / `read_skill`).
+   - Enforce a **prevalence floor**: do NOT point peers at 1-2 freak seed anecdotes; verify via SQL that any reactive target represents `>= 3%` (`>= 4` runs) of recent cohort attrition, or for proactive peers a genuine capability missing across failing states!
+2. **Orthogonal Partition & Stagnation Rotation**:
+   - Assign each peer in {peer_ids} a distinct `focus_subsystem` and causal `investigative_question` with explicit `exclude_overlap`. Rotate away from `Recently Cooled-Down Clusters` unless SQL proves a new unhandled sub-mechanism.
+   - Populate `target_seeds` (list of 2-4 concrete integer seeds from `champion_runs` / `runs` directly exhibiting the diagnosed issue) so each peer's micro-pilot immediately tests the exact failure cohort!
+3. **Branch Health Review (`proactive_2`)**:
+   - If `Active Sheltered Proactive Branch` exists AND shows persistent stagnation (`inc_skips >= 1` or negative/flat `last_winsor_delta` with little capability lift or colliding with reactive goals), you MAY set `"retire_active_branch": true` on `proactive_2` so it restarts cleanly from Champion on a better architectural objective.
+4. **Track Discipline**:
+   - `reactive` / `revision` -> valid `target_cluster_id` from {cluster_ids or ["general"]}.
+   - `proactive_capability` (`proactive_1`) -> `"proactive_expert_capability"` (missing capability across `Dlvl 1..p90+2`, grounded in `champion_ticks` + Wiki + `expert_runs` milestones; never chase synthetic `expert_ticks` action-share percentages).
+   - `proactive_branch` (`proactive_2`) -> `"proactive_sheltered_branch"` (multi-generation architectural capability/redesign).
+5. Do NOT hardcode NetHack item/monster heuristics or exact threshold literals — formulate causal, testable architectural hypotheses backed by exact `run_id`s, `Dlvl` tiers, symbols, and Wiki rules.
 
 Return ONLY a valid JSON array of {len(peer_ids)} objects, each with keys:
 - "peer_id": one of {peer_ids}
 - "target_cluster_id": cluster_id string
-- "focus_subsystem": short module/subsystem scope (e.g. "skills/goals/explore.py" or "skills/survival/...")
-- "investigative_question": 1-2 sentence neutral empirical question for the peer to answer via `query_db` / `query_wiki`
-- "exclude_overlap": explicit 1-sentence boundary naming what other peers are covering so this peer does not collide with them
+- "focus_subsystem": concrete module/symbol scope (e.g. "skills/goals/explore.py:explore_step")
+- "investigative_question": 2-3 sentence empirically grounded causal diagnosis + question citing observed prevalence, `run_id`s, and stagnation onset or Wiki/C mechanism
+- "target_seeds": array of 2-4 integer seeds from DB illustrating the issue (or `[]`)
+- "retire_active_branch": boolean (ONLY true on `proactive_2` to retire a stagnant active branch; otherwise false)
+- "exclude_overlap": explicit 1-sentence boundary naming what other peers are covering
 """
+        diag_turns = 0 if str(self.provider or "").lower() == "mock" else self.max_turns
         try:
             raw_txt = self.author.run_tool_session(
                 system_prompt=(
-                    "You are the LOX Swarm Directive Planner. Your ONLY job is to partition "
-                    "parallel reactive and proactive peer agents onto non-overlapping empirical "
-                    "questions and subsystems without prescribing hardcoded strategies. Output strict JSON only."
+                    "You are the LOX Chief Diagnostician. You have read-only access to DuckDB, "
+                    "NLE state replay (`inspect_run_state`), workspace AST/code symbols, and NetHack Wiki/C tables. "
+                    "Investigate root causes across module boundaries and stagnation onsets, verify prevalence via SQL, "
+                    "never hardcode game heuristics, and return strictly valid JSON array matching the schema."
                 ),
                 user_prompt=prompt,
-                max_tool_turns=0,
+                max_tool_turns=diag_turns,
+                allowed_tools=set(_CHIEF_DIAGNOSTICIAN_READ_ONLY_TOOLS),
                 generation=generation,
-                session_mode="META_DIRECTIVES",
-                agent_role_override="meta_directive_planner",
+                session_mode="META_DIAGNOSIS",
+                agent_role_override="chief_diagnostician",
                 require_json=True,
                 expected_json_type="array",
             )
@@ -459,20 +504,61 @@ Return ONLY a valid JSON array of {len(peer_ids)} objects, each with keys:
                     cid = "proactive_sheltered_branch"
                 elif cluster_ids and cid not in cluster_ids:
                     cid = cluster_ids[idx % len(cluster_ids)]
+                raw_tseeds = item.get("target_seeds")
+                t_seeds: list[int] = []
+                if isinstance(raw_tseeds, list):
+                    for ts in raw_tseeds[:6]:
+                        try:
+                            t_seeds.append(int(ts))
+                        except (TypeError, ValueError):
+                            pass
                 by_pid[pid] = {
                     "peer_id": pid,
                     "track": role,
                     "target_cluster_id": cid or "general",
                     "focus_subsystem": str(
                         item.get("focus_subsystem") or cid or "general"
-                    )[:120],
+                    )[:140],
                     "investigative_question": str(
                         item.get("investigative_question") or ""
-                    )[:400],
-                    "exclude_overlap": str(item.get("exclude_overlap") or "")[:300],
+                    )[:600],
+                    "target_seeds": t_seeds,
+                    "retire_active_branch": bool(
+                        role == "proactive_branch"
+                        and item.get("retire_active_branch") is True
+                    ),
+                    "exclude_overlap": str(item.get("exclude_overlap") or "")[:350],
                 }
             fallback = {d["peer_id"]: d for d in _fallback_directives()}
-            return [by_pid.get(pid, fallback[pid]) for pid in peer_ids]
+            final_dirs = [by_pid.get(pid, fallback[pid]) for pid in peer_ids]
+            if (
+                self.theories is not None
+                and hasattr(self.theories, "save_document")
+                and str(self.provider or "").lower() != "mock"
+            ):
+                try:
+                    summary_lines = [
+                        f"- `{d['peer_id']}` [{d['target_cluster_id']}] `{d['focus_subsystem']}`: {d['investigative_question']}"
+                        + (
+                            " [retire_active_branch=True]"
+                            if d.get("retire_active_branch")
+                            else ""
+                        )
+                        for d in final_dirs
+                    ]
+                    self.theories.save_document(
+                        generation=generation,
+                        agent_role="chief_diagnostician",
+                        doc_type="META_DIAGNOSIS",
+                        title=f"Gen {generation} Chief Diagnostician Partition",
+                        content="\n".join(summary_lines),
+                        tags=[str(d["target_cluster_id"]) for d in final_dirs],
+                    )
+                except Exception as th_exc:
+                    ui.warn(
+                        f"Gen {generation}: META_DIAGNOSIS persistence warning: {th_exc}"
+                    )
+            return final_dirs
         except Exception as exc:
-            ui.warn(f"Swarm Directive Planner fallback ({exc})")
+            ui.warn(f"Chief Diagnostician fallback ({exc})")
             return _fallback_directives()

@@ -454,3 +454,30 @@ def test_more_yn_collision_opt_in_menu_linger_and_hypothesis_summary(tmp_path):
     reg.query_theories("armor equip")
     _msg_r2, st_r2 = reg.dry_run_policy(pol_code, seed=42, max_turns=15)
     assert st_r2 != "RESEARCH_REQUIRED"
+
+
+def test_world_memory_inv_sig_cache_and_terrain_sentinel_caches():
+    """Verifies WorldMemory._inv_sig isolation against caller list mutation and GameState False-sentinel terrain caches."""
+    h = NetHackHarness(role="val-hum-law-fem", max_steps=20)
+    try:
+        st0 = h.reset(42)
+        inv0 = st0.inventory()
+        orig_len = len(inv0)
+        assert orig_len >= 1
+        # Mutating returned _CallableList must NOT corrupt cached WorldMemory._inv_items_cache
+        inv0.clear()
+        st1, _d, _ = h.step(Action.SEARCH)
+        assert len(st1.inventory()) == orig_len
+
+        # False-sentinel terrain properties consistently return tuple|None or tuple[tuple[int,int],...]
+        assert st0.stairs_down_pos is None or len(st0.stairs_down_pos) == 2
+        assert st0.stairs_up_pos is None or len(st0.stairs_up_pos) == 2
+        assert isinstance(st0.boulder_positions, list)
+        assert isinstance(st0.altar_positions, list)
+        assert isinstance(st0.fountain_positions, list)
+        assert isinstance(st0.portal_positions, list)
+        # Re-read exercises cached sentinel path
+        _ = st0.stairs_down_pos
+        _ = st0.boulder_positions
+    finally:
+        h.close()

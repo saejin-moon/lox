@@ -109,6 +109,7 @@ class ExecutionTracer:
     )
 
     _ROOT_FNS = frozenset({"run", "step", "act", "root", "dispatch", "step_dispatch"})
+    _ACTION_TYPE_NAMES = frozenset(("Action", "RawAction", "ActionSequence"))
 
     def __init__(
         self,
@@ -120,7 +121,7 @@ class ExecutionTracer:
         self.total_turns: int = 0
         self.fn_calls: dict[str, int] = {}
         self.fn_turns: dict[str, int] = {}
-        # Stack frame: [frame_id, fn_name, enter_turn, returned_action_like, is_gen]
+        # Stack frame: [frame_id, fn_name, returned_action_like, is_gen]
         self.call_stack: list[list[Any]] = []
         self._next_frame_id: int = 0
         self.active_fn: str = "root"
@@ -150,7 +151,7 @@ class ExecutionTracer:
     ) -> int:
         self._next_frame_id += 1
         fid = self._next_frame_id
-        self.call_stack.append([fid, fn_name, self.total_turns, False, bool(is_gen)])
+        self.call_stack.append([fid, fn_name, False, bool(is_gen)])
         if not has_value_return:
             self.fn_calls[fn_name] = self.fn_calls.get(fn_name, 0) + 1
             if is_gen:
@@ -175,8 +176,7 @@ class ExecutionTracer:
 
         is_action_like = False
         is_direct_action = False
-        val_type_name = val_type.__name__
-        if val_type_name in ("Action", "RawAction", "ActionSequence"):
+        if val_type.__name__ in self._ACTION_TYPE_NAMES:
             is_action_like = True
             is_direct_action = True
         elif val_type is str and len(val) == 1:
@@ -186,7 +186,7 @@ class ExecutionTracer:
             is_action_like = True
         if is_action_like:
             if self.call_stack:
-                self.call_stack[-1][3] = True
+                self.call_stack[-1][2] = True
             if (
                 is_direct_action
                 and not self._leaf_action_fn
@@ -207,24 +207,30 @@ class ExecutionTracer:
     def exit_fn(self, frame_or_name: int | str, fn_name: str | None = None) -> None:
         returned_non_noop = False
         resolved_name: str
-        if isinstance(frame_or_name, int):
+        if type(frame_or_name) is int:
             fid = frame_or_name
             resolved_name = fn_name or ""
-            # Search from top for this exact frame_id; never wipe unrelated frames if already popped/suspended.
-            match_idx = -1
-            for i in range(len(self.call_stack) - 1, -1, -1):
-                if self.call_stack[i][0] == fid:
-                    match_idx = i
-                    break
-            if match_idx < 0:
-                return
-            frame = self.call_stack.pop(match_idx)
-            resolved_name = resolved_name or str(frame[1])
-            returned_non_noop = bool(frame[3])
-            # If the popped frame was NOT the top frame (e.g. a suspended generator closing beneath an active call),
-            # leave the active call stack and active_fn undisturbed.
-            if match_idx != len(self.call_stack):
-                return
+            cs = self.call_stack
+            if cs and cs[-1][0] == fid:
+                frame = cs.pop()
+                resolved_name = resolved_name or str(frame[1])
+                returned_non_noop = bool(frame[2])
+            else:
+                # Search from top for this exact frame_id; never wipe unrelated frames if already popped/suspended.
+                match_idx = -1
+                for i in range(len(cs) - 1, -1, -1):
+                    if cs[i][0] == fid:
+                        match_idx = i
+                        break
+                if match_idx < 0:
+                    return
+                frame = cs.pop(match_idx)
+                resolved_name = resolved_name or str(frame[1])
+                returned_non_noop = bool(frame[2])
+                # If the popped frame was NOT the top frame (e.g. a suspended generator closing beneath an active call),
+                # leave the active call stack and active_fn undisturbed.
+                if match_idx != len(cs):
+                    return
         else:
             resolved_name = str(frame_or_name)
             if self.call_stack:
@@ -236,7 +242,7 @@ class ExecutionTracer:
                 if match_idx < 0:
                     return
                 frame = self.call_stack.pop(match_idx)
-                returned_non_noop = bool(frame[3])
+                returned_non_noop = bool(frame[2])
                 if match_idx != len(self.call_stack):
                     return
 
@@ -296,10 +302,10 @@ class ExecutionTracer:
             )
 
     def guarded_range(self, r: range) -> Any:
-        """Watchdog guard for `range(...)` loops: fast path for small ranges (<=64), chunked charging otherwise."""
-        if isinstance(r, range):
+        """Watchdog guard for `range(...)` loops: fast path for small ranges (<=256), chunked charging otherwise."""
+        if type(r) is range:
             n = len(r)
-            if n <= 64:
+            if n <= 256:
                 self.loop_ticks += n
                 if self.loop_ticks > self.max_loop_ticks:
                     raise PolicyLoopError(

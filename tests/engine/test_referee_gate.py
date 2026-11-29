@@ -1470,3 +1470,134 @@ def test_v3_promotion_gate_ranker_triggered_extension_and_paired_guards():
     )
     assert picked is not None
     assert picked["source_peer_id"] == "reactive_1"
+
+
+def test_v5_gate_outlier_winsorization_auto_esc_rank_tier_and_branch_persistence(
+    tmp_path,
+):
+    """Verifies 95% symmetric magnitude winsorization in sign_perm, sparse winsorization at n_z=10, per-episode auto_esc guard, cred_tier winsor_d>=0.03 floor, and proactive_branches keep-best/inc_skips persistence."""
+    import numpy as np
+
+    from lox.db.logger import BatchDatabaseLogger
+    from lox.db.schema import init_db
+    from lox.engine.hypothesis import (
+        evaluate_tournament_pair,
+        exact_sign_permutation_p,
+        sparse_winsorized_stats,
+    )
+    from lox.engine.referee_gates import (
+        _passes_safety_invariants,
+        _selection_rank_key,
+    )
+
+    # 1. One giant +12 outlier in 20 non-zero deltas must be winsorized to second-largest magnitude (0.5)
+    deltas = np.array([-0.5] * 19 + [12.0], dtype=np.float64)
+    p_winsor, wins_d, losses_d, ties_d = exact_sign_permutation_p(deltas, seed=0)
+    assert wins_d == 1 and losses_d == 19 and ties_d == 0
+    assert p_winsor > 0.50
+
+    # Sparse winsorized stats at n_z == 10 clips single 50.0 outlier down to 0.5 -> mean = 5.0 / 64.0
+    sparse_arr = np.array([0.0] * 54 + [0.5] * 9 + [50.0], dtype=np.float64)
+    w_mean, w_se = sparse_winsorized_stats(sparse_arr, pct=0.05)
+    assert abs(w_mean - (10 * 0.5) / 64.0) < 1e-6
+    assert w_se >= 0.0
+
+    # 2. evaluate_tournament_pair + _passes_safety_invariants catches single-episode auto_esc burst (>3)
+    inc_runs = [
+        {
+            "seed": i,
+            "depth": 3,
+            "max_depth": 3,
+            "score": 300,
+            "turns": 500,
+            "auto_esc_count": 0,
+        }
+        for i in range(16)
+    ]
+    cand_runs = [
+        {
+            "seed": i,
+            "depth": 4 if i < 6 else 3,
+            "max_depth": 4 if i < 6 else 3,
+            "score": 400,
+            "turns": 500,
+            "auto_esc_count": 5 if i == 0 else 0,
+        }
+        for i in range(16)
+    ]
+    pair = evaluate_tournament_pair(cand_runs, inc_runs)
+    assert pair["max_cand_ep_esc"] == 5 and pair["max_inc_ep_esc"] == 0
+    ok_esc, reason_esc = _passes_safety_invariants(
+        {
+            "policy_exceptions": 0,
+            "auto_esc_total": 5,
+            "max_ep_auto_esc": 5,
+            "horizon_waste_rate": 0.0,
+            "cvar25_prog": 3.0,
+            "run_count": 16,
+        },
+        {
+            "policy_exceptions": 0,
+            "auto_esc_total": 0,
+            "max_ep_auto_esc": 0,
+            "horizon_waste_rate": 0.0,
+            "cvar25_prog": 3.0,
+            "run_count": 16,
+        },
+        has_base=True,
+        pair_stats=pair,
+        stage="confirm",
+    )
+    assert ok_esc is False and "auto_esc" in reason_esc
+
+    # 3. _selection_rank_key requires winsor_d >= 0.03 to unlock speculative margin boost
+    rk_tiny = _selection_rank_key(
+        {"ast_nodes": 50},
+        {
+            "wins": 4,
+            "losses": 0,
+            "winsor_delta": 0.015,
+            "sign_perm_p": 0.25,
+            "lcb_score": 0.002,
+        },
+    )
+    rk_real = _selection_rank_key(
+        {"ast_nodes": 50},
+        {
+            "wins": 3,
+            "losses": 0,
+            "winsor_delta": 0.035,
+            "sign_perm_p": 0.25,
+            "lcb_score": 0.010,
+        },
+    )
+    assert rk_real > rk_tiny
+
+    # 4. proactive_branches keep-best & inc_skips persistence
+    dbp = str(tmp_path / "pb_v5.duckdb")
+    init_db(dbp).close()
+    lg = BatchDatabaseLogger(db_path=dbp)
+    lg.save_proactive_branch(
+        {
+            "branch_id": "pb_keep_best",
+            "base_champion_fp": "fp0",
+            "generation_started": 10,
+            "last_generation": 10,
+            "steps_taken": 2,
+            "max_steps": 4,
+            "status": "active",
+            "policy_code": "class Policy_v1: pass",
+            "skills": {"goals/explore": "X = 1"},
+            "last_winsor_delta": 0.22,
+            "best_policy_code": "class Policy_best: pass",
+            "best_skills": {"goals/explore": "X = 99"},
+            "best_winsor_delta": 0.35,
+            "inc_skips": 1,
+        }
+    )
+    loaded = lg.load_active_proactive_branch("fp0")
+    assert loaded is not None
+    assert loaded["best_policy_code"] == "class Policy_best: pass"
+    assert loaded["best_skills"] == {"goals/explore": "X = 99"}
+    assert abs(float(loaded["best_winsor_delta"]) - 0.35) < 1e-6
+    assert loaded["inc_skips"] == 1

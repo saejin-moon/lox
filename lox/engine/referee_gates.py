@@ -298,6 +298,7 @@ def _extract_eval_stats(
             "horizon_waste_rate": 0.0,
             "stall_rate": 0.0,
             "auto_esc_total": 0,
+            "max_ep_auto_esc": 0,
             "policy_exceptions": 0,
             "exc_runs": 0,
             "run_count": 0,
@@ -330,6 +331,9 @@ def _extract_eval_stats(
         1 for r in runs if "stalled" in str(r.get("end_reason", "")).lower()
     )
     auto_esc_total = sum(int(r.get("auto_esc_count", 0) or 0) for r in runs)
+    max_ep_auto_esc = max(
+        (int(r.get("auto_esc_count", 0) or 0) for r in runs), default=0
+    )
     exc_total = sum(int(r.get("policy_exceptions", 0) or 0) for r in runs)
     exc_runs = sum(1 for r in runs if int(r.get("policy_exceptions", 0) or 0) > 0)
     tbs: list[str] = []
@@ -370,6 +374,7 @@ def _extract_eval_stats(
         "horizon_waste_rate": horizon_waste_cnt / n,
         "stall_rate": horizon_waste_cnt / n,
         "auto_esc_total": auto_esc_total,
+        "max_ep_auto_esc": max_ep_auto_esc,
         "policy_exceptions": exc_total,
         "exc_runs": exc_runs,
         "run_count": len(runs),
@@ -407,10 +412,24 @@ def _passes_safety_invariants(
 
     cand_auto_esc = opt_int(cand_stats, "auto_esc_total", 0)
     inc_auto_esc = opt_int(inc_stats, "auto_esc_total", 0)
-    if cand_auto_esc > max(inc_auto_esc, 2):
-        return False, "auto_esc_regression"
-
     cand_n = max(1, opt_int(cand_stats, "run_count", 1))
+    cand_max_ep_esc = opt_int(cand_stats, "max_ep_auto_esc", 0)
+    inc_max_ep_esc = opt_int(inc_stats, "max_ep_auto_esc", 0)
+    if pair_stats is not None and "max_cand_ep_esc" in pair_stats:
+        cand_max_ep_esc = max(
+            cand_max_ep_esc, opt_int(pair_stats, "max_cand_ep_esc", 0)
+        )
+        inc_max_ep_esc = max(inc_max_ep_esc, opt_int(pair_stats, "max_inc_ep_esc", 0))
+    if cand_max_ep_esc > max(inc_max_ep_esc, 3):
+        return False, "auto_esc_regression"
+    if pair_stats is not None and "esc_mcnemar_p" in pair_stats:
+        esc_w = opt_int(pair_stats, "esc_worsened", 0)
+        esc_i = opt_int(pair_stats, "esc_improved", 0)
+        esc_p = opt_float(pair_stats, "esc_mcnemar_p", 1.0)
+        if (esc_w - esc_i) >= 3 and esc_p < 0.05:
+            return False, "auto_esc_regression"
+    elif cand_auto_esc > max(inc_auto_esc, max(3, int(round(0.08 * cand_n)))):
+        return False, "auto_esc_regression"
     is_sel = str(stage or "confirm").lower() == "select"
 
     if pair_stats is not None and "hw_mcnemar_p" in pair_stats:
@@ -567,7 +586,7 @@ def _selection_rank_key(
         )
     return (
         0,
-        1 if (wins - losses) >= 2 else 0,
+        1 if ((wins - losses) >= 2 and winsor_d >= 0.03) else 0,
         round(winsor_d, 4),
         round(-sign_p, 4),
         round(lcb, 4),

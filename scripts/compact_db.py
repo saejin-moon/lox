@@ -163,6 +163,7 @@ def compact_database(
                 WHERE b.generation < ?
                   AND (b.hypothesis_passed = FALSE OR b.hypothesis_passed IS NULL)
                   AND (r.is_outlier_good = FALSE OR r.is_outlier_good IS NULL)
+                  AND r.run_id NOT IN (SELECT run_id FROM champion_runs)
             )
             """,
             (cutoff_gen,),

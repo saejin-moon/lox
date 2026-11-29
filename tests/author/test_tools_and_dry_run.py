@@ -276,9 +276,9 @@ def test_author_tools_symbol_queries(tmp_path):
     assert i_stat == "found"
 
     # Test query_db does NOT rewrite SELECT MAX(batch_id)
-    # The literal query string should be executed as-is
+    # The literal query string should be executed as-is (formatted as compact TSV)
     res, _ = tools.query_db("SELECT 1 AS num WHERE 1 = (SELECT 1)")
-    assert "num: 1" in res
+    assert "num\n1" in res
 
 
 def test_extract_module_outline_and_read_skill_tool(tmp_path):
@@ -1399,3 +1399,195 @@ def test_micro_pilot_updates_shared_baselines_on_horizon_mismatch(tmp_path):
         assert cnt is not None and cnt[0] == 2
     finally:
         con.close()
+
+
+def test_v5_sql_comments_tsv_inspect_run_state_call_graph_and_pilot_traces(tmp_path):
+    """Verifies trailing SQL comments before auto-LIMIT, TSV format, live NLE inspect_run_state, AST call-graph/blackboard map, prose replace safety, and micro-pilot ±3 divergence traces."""
+    import json
+
+    from lox.author.tools.code_tools import merge_skill_module_update
+    from lox.author.tools.micro_pilot import run_peer_paired_micro_pilot
+    from lox.author.tools.registry import AuthorToolRegistry
+    from lox.db.logger import BatchDatabaseLogger
+    from lox.db.schema import init_db
+    from lox.env.actions import Action
+    from lox.env.harness import NetHackHarness
+
+    dbp = str(tmp_path / "tools_v5.duckdb")
+    init_db(dbp).close()
+
+    # Record a real short NLE rollout into DuckDB so inspect_run_state replays real action_bytes
+    h = NetHackHarness(role="val-hum-law-fem", max_steps=15)
+    acts: list[int] = []
+    try:
+        h.reset(42)
+        for i in range(6):
+            act = int(Action.SEARCH if i % 2 == 0 else Action.E)
+            acts.append(act)
+            _st, done, _ = h.step(act)
+            if done:
+                break
+    finally:
+        h.close()
+
+    logger = BatchDatabaseLogger(db_path=dbp)
+    logger.save_runs_and_ticks(
+        batch_id="b_insp_1",
+        generation=3,
+        run_kind="champion",
+        peer_id="incumbent",
+        runs=[
+            {
+                "seed": 42,
+                "role": "val-hum-law-fem",
+                "depth": 1,
+                "max_depth": 1,
+                "score": 10,
+                "turns": 4,
+                "end_reason": "horizon",
+                "action_bytes": bytes(acts),
+                "milestones_json": json.dumps({"last_progress_turn": 2}),
+                "ticks": [
+                    {
+                        "step_idx": idx + 1,
+                        "turn": min(4, idx + 1),
+                        "depth": 1,
+                        "hp": 14,
+                        "max_hp": 14,
+                        "ac": 2,
+                        "xp_level": 1,
+                        "action_name": "SEARCH" if idx % 2 == 0 else "E",
+                        "active_function": "explore._scan",
+                    }
+                    for idx in range(len(acts))
+                ],
+            }
+        ],
+        run_id_prefix="g3_insp",
+    )
+
+    reg = AuthorToolRegistry(db_path=dbp)
+    # 1. Trailing ; /* */ -- SQL comment must NOT cause syntax error when auto-LIMIT is appended
+    sql_out, sql_st = reg.query_db(
+        "SELECT seed FROM runs; /* done */ -- trailing comment\n"
+    )
+    assert "seed\n42" in sql_out, (sql_out, sql_st)
+    empty_out, _ = reg.query_db("SELECT seed FROM runs WHERE seed = 999999")
+    assert empty_out.strip() == "results: []"
+
+    # 2. inspect_run_state replays real NLE state at stagnation_onset
+    from lox.db.schema import connect_db
+
+    con = connect_db(dbp, read_only=True)
+    try:
+        row = con.execute("SELECT run_id FROM runs WHERE seed = 42 LIMIT 1").fetchone()
+        assert row is not None
+        rid = str(row[0])
+    finally:
+        con.close()
+
+    insp_out, insp_st = reg.inspect_run_state(run_id=rid, at_event="stagnation_onset")
+    assert "error" not in insp_st.lower(), (insp_out, insp_st)
+    assert f"Run State Snapshot: `{rid}`" in insp_out
+    assert "TTY Screen:" in insp_out
+    assert "Visible Monsters" in insp_out
+    assert "Inventory" in insp_out
+
+    # 3. architecture_map exposes AST call graph, preempt edges, and blackboard read/write footprints
+    pol_ast = (
+        "from lox.env.actions import Action\n"
+        "import skills.goals.explore as g_exp\n"
+        "class Policy:\n"
+        "    def step(self, s):\n"
+        "        return g_exp.choose(s)\n"
+    )
+    sk_ast = (
+        "from lox.env.actions import Action\n"
+        "def _helper(s, ws):\n"
+        "    _ = ws.get('stairs_seen')\n"
+        "    d = ws.domain('explore', dict)\n"
+        "    d.explore_mode = 1\n"
+        "    return Action.SEARCH\n"
+        "def choose(s, ws=None):\n"
+        "    return _helper(s, ws)\n"
+    )
+    reg.current_policy_code = pol_ast
+    reg.skills = {"goals/explore": sk_ast}
+    amap, _ = reg.architecture_map()
+    assert "Execution Call Graph" in amap
+    assert "reads={stairs_seen}" in amap
+    assert "writes={explore_mode}" in amap
+
+    # 4. Prose `# Replace old logic` inside module must NOT wipe untouched sibling helpers
+    mod_orig = (
+        "from lox.env.actions import Action\n"
+        "def keep_me():\n"
+        "    return Action.WAIT\n\n"
+        "def update_me():\n"
+        "    return Action.N\n"
+    )
+    mod_edit = (
+        "# Replace old directional logic carefully\n"
+        "def update_me():\n"
+        "    return Action.S\n"
+    )
+    merged_mod = merge_skill_module_update(mod_orig, mod_edit)
+    assert "def keep_me" in merged_mod
+    assert "Action.S" in merged_mod
+
+    # 5. Micro-pilot ±3 tick divergence trace & horizon matching + non-smoke stale summary clear
+    reg.last_peer_micro_pilot = {"wins": 9, "losses": 0}
+    reg.dry_run_policy(pol_ast, smoke_only=False)
+    assert reg.last_peer_micro_pilot is None
+
+    class _RegressPool:
+        max_steps = 2000
+
+        def evaluate_batch(self, batch_id, policy_code, **kwargs):
+            seeds = list(kwargs.get("priority_seeds") or [])
+            is_cand = "Action.WAIT" in policy_code
+            runs = []
+            for sd in seeds:
+                ticks = [
+                    {
+                        "step_idx": idx,
+                        "turn": idx,
+                        "depth": 3 if (not is_cand and idx >= 4) else 1,
+                        "hp": 10 if (is_cand and idx == 5) else 16,
+                        "max_hp": 16,
+                        "action_name": "WAIT" if is_cand else "E",
+                        "active_function": "cand_fn" if is_cand else "base_fn",
+                    }
+                    for idx in range(1, 7)
+                ]
+                runs.append(
+                    {
+                        "seed": sd,
+                        "depth": 1 if is_cand else 3,
+                        "max_depth": 1 if is_cand else 3,
+                        "score": 10 if is_cand else 300,
+                        "turns": 6,
+                        "steps": 6,
+                        "end_reason": "killed" if is_cand else "horizon",
+                        "action_bytes": b"eee..." if is_cand else b"eeeeee",
+                        "ticks": ticks,
+                    }
+                )
+            return {"runs": runs}
+
+    base_pol = "from lox.env.actions import Action\nclass Policy:\n    def step(self, s):\n        return Action.E\n"
+    cand_pol = "from lox.env.actions import Action\nclass Policy:\n    def step(self, s):\n        return Action.WAIT\n"
+    reg_mp = AuthorToolRegistry(db_path=dbp)
+    reg_mp.configure_generation(
+        generation=4,
+        mode="SWARM_PEER",
+        peer_id="reactive_1",
+        pool=_RegressPool(),
+        peer_target_seeds=[201],
+        peer_guard_seeds=[202],
+        peer_probe_seeds=[203],
+    )
+    reg_mp.current_policy_code = base_pol
+    mp_report = run_peer_paired_micro_pilot(reg_mp, cand_pol, {})
+    assert "cand_div[±3]:" in mp_report and "base_div[±3]:" in mp_report
+    assert "cand_fn:WAIT" in mp_report

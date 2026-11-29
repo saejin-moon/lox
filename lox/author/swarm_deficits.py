@@ -66,6 +66,9 @@ class DeficitReport:
     skill_bloat_notes: list[str] = field(default_factory=list)
     vital_summary: str = ""
     efficiency_summary: str = ""
+    depth_tier_loss_table: str = ""
+    function_action_matrix: str = ""
+    cohort_contrast_summary: str = ""
     expert_parity_gaps: str = ""
     plateau_streak: int = 0
     recent_attempts: list[str] = field(default_factory=list)
@@ -80,7 +83,7 @@ class DeficitReport:
             f"- Code Footprint: policy={self.policy_loc} LOC, skills={self.skill_count} module(s) ({self.skill_loc} LOC)"
             + (
                 " [DITCH MONOLITH: extract the subsystem you touch into `skills/<domain>.py` so `policy.py` stays <= 250 LOC]"
-                if self.bloat_warning
+                if (self.bloat_warning and self.policy_loc >= 220)
                 else ""
             ),
         ]
@@ -96,6 +99,12 @@ class DeficitReport:
             lines.append(
                 f"- Floor Residence & Action Concentration Telemetry: {self.efficiency_summary}"
             )
+        if self.depth_tier_loss_table:
+            lines.append(self.depth_tier_loss_table)
+        if self.function_action_matrix:
+            lines.append(self.function_action_matrix)
+        if self.cohort_contrast_summary:
+            lines.append(self.cohort_contrast_summary)
         if self.latest_completed_gen > 0:
             ticks_note = (
                 f", ticks stored for gen >= {self.ticks_min_gen}"
@@ -177,7 +186,6 @@ class DeficitAnalyzer:
             (policy_loc >= 220 and skill_count == 0)
             or (policy_loc >= 250)
             or (max_skill_loc >= 300)
-            or (policy_loc + skill_loc >= 800)
         )
         skill_bloat_notes = [
             f"{k} ({len(v.splitlines())} LOC)"
@@ -210,8 +218,12 @@ class DeficitAnalyzer:
             con = connect_db(self.db_path, read_only=True)
             self._populate_telemetry_window(con, report)
             self._populate_plateau_signal(con, report)
+            self._init_champ_temp_tables(con)
             self._populate_vital_summary(con, report)
             self._populate_efficiency_telemetry(con, report)
+            self._populate_depth_tier_loss_table(con, report)
+            self._populate_function_action_matrix(con, report)
+            self._populate_cohort_contrast_summary(con, report)
             self._populate_expert_parity_gaps(con, report)
             self._populate_recent_attempts(con, report)
             self._populate_d_succ_and_branches(con, report, raw_branches)
@@ -303,16 +315,71 @@ class DeficitAnalyzer:
             _LOG.warning("Failed querying latest_completed_gen: %s", exc)
         try:
             t_row = con.execute(
-                "SELECT COALESCE(MIN(r.generation), 0) "
-                "FROM ticks t JOIN runs r ON t.run_id = r.run_id "
+                "SELECT r.generation "
+                "FROM runs r "
                 "WHERE COALESCE(r.is_shard, FALSE) = FALSE "
                 "AND COALESCE(r.run_id, '') NOT LIKE 'shard_%' "
-                "AND COALESCE(r.run_kind, 'champion') = 'champion'"
+                "AND COALESCE(r.run_kind, 'champion') = 'champion' "
+                "AND EXISTS (SELECT 1 FROM ticks t WHERE t.run_id = r.run_id) "
+                "ORDER BY r.generation ASC LIMIT 1"
             ).fetchone()
             if t_row and t_row[0] is not None:
                 report.ticks_min_gen = int(t_row[0])
         except Exception as exc:
             _LOG.warning("Failed querying ticks_min_gen: %s", exc)
+
+    @classmethod
+    def _init_champ_temp_tables(cls, con: Any) -> int:
+        """Materializes `_champ_rids` and `_champ_ticks` ONCE per analysis session to avoid re-scanning `ticks`."""
+        where_sql = cls._valid_runs_clause(con)
+        latest_row = con.execute(
+            f"SELECT MAX(generation) FROM runs WHERE {where_sql}"
+        ).fetchone()
+        lat_gen = int(latest_row[0] or 0) if latest_row else 0
+        if lat_gen <= 0:
+            con.execute(
+                "CREATE OR REPLACE TEMP TABLE _champ_rids AS SELECT * FROM runs WHERE FALSE"
+            )
+            con.execute(
+                "CREATE OR REPLACE TEMP TABLE _champ_ticks AS "
+                "SELECT run_id, step_idx, turn, depth, hp, max_hp, action_name, active_function, message "
+                "FROM ticks WHERE FALSE"
+            )
+            return 0
+        con.execute(
+            f"""
+            CREATE OR REPLACE TEMP TABLE _champ_rids AS
+            SELECT * FROM runs
+            WHERE {where_sql} AND generation = ?
+            """,
+            [lat_gen],
+        )
+        con.execute(
+            """
+            CREATE OR REPLACE TEMP TABLE _champ_ticks AS
+            SELECT t.run_id, t.step_idx, t.turn, t.depth, t.hp, t.max_hp,
+                   t.action_name, t.active_function, t.message
+            FROM ticks t
+            JOIN _champ_rids r ON t.run_id = r.run_id
+            """
+        )
+        return lat_gen
+
+    @classmethod
+    def _ensure_champ_temp_tables(cls, con: Any) -> int:
+        """Idempotently initializes `_champ_rids`/`_champ_ticks` even when helpers are invoked directly in tests."""
+        try:
+            row = con.execute(
+                "SELECT COUNT(*) FROM duckdb_tables() WHERE temporary = TRUE AND table_name = '_champ_ticks'"
+            ).fetchone()
+            if row and int(row[0] or 0) > 0:
+                g_row = con.execute(
+                    "SELECT COALESCE(MAX(generation), 0) FROM _champ_rids"
+                ).fetchone()
+                return int(g_row[0] or 0) if g_row else 0
+        except Exception:
+            pass
+        return cls._init_champ_temp_tables(con)
 
     @staticmethod
     def _has_verified_batches(con: Any) -> bool:
@@ -340,15 +407,11 @@ class DeficitAnalyzer:
     @classmethod
     def _populate_vital_summary(cls, con: Any, report: DeficitReport) -> None:
         try:
-            where_sql = cls._valid_runs_clause(con)
-            latest_row = con.execute(
-                f"SELECT MAX(generation) FROM runs WHERE {where_sql}"
-            ).fetchone()
-            lat_gen = int(latest_row[0] or 0) if latest_row else 0
+            lat_gen = cls._ensure_champ_temp_tables(con)
             if lat_gen <= 0:
                 return
             row = con.execute(
-                f"""
+                """
                 SELECT COUNT(*),
                        ROUND(AVG(COALESCE(final_ac, 10)), 2),
                        ROUND(AVG(COALESCE(xp_level, 1)), 2),
@@ -359,10 +422,8 @@ class DeficitAnalyzer:
                        SUM(CASE WHEN COALESCE(died_unarmored, FALSE) OR LOWER(COALESCE(milestones_json, '')) LIKE '%\"unworn_armor_in_pack\": true%' THEN 1 ELSE 0 END),
                        SUM(COALESCE(auto_esc_count, 0)),
                        SUM(COALESCE(policy_exceptions, 0))
-                FROM runs
-                WHERE {where_sql} AND generation = ?
-                """,
-                [lat_gen],
+                FROM _champ_rids
+                """
             ).fetchone()
             if row and int(row[0] or 0) > 0:
                 n_r = int(row[0])
@@ -382,24 +443,15 @@ class DeficitAnalyzer:
         (and optional `expert_ticks` residence parity when available). Zero hardcoded action names.
         """
         try:
-            where_sql = cls._valid_runs_clause(con)
-            latest_row = con.execute(
-                f"SELECT MAX(generation) FROM runs WHERE {where_sql}"
-            ).fetchone()
-            lat_gen = int(latest_row[0] or 0) if latest_row else 0
+            lat_gen = cls._ensure_champ_temp_tables(con)
             if lat_gen <= 0:
                 return
 
             depth_rows = con.execute(
-                f"""
-                WITH gen_runs AS (
-                    SELECT run_id FROM runs
-                    WHERE {where_sql} AND generation = ?
-                ),
-                per_run_depth AS (
+                """
+                WITH per_run_depth AS (
                     SELECT t.run_id, t.depth, COUNT(*) AS n_ticks
-                    FROM ticks t
-                    JOIN gen_runs r ON t.run_id = r.run_id
+                    FROM _champ_ticks t
                     WHERE t.depth IS NOT NULL AND t.depth BETWEEN 1 AND 5
                     GROUP BY t.run_id, t.depth
                 )
@@ -408,22 +460,16 @@ class DeficitAnalyzer:
                 GROUP BY depth
                 ORDER BY depth ASC
                 LIMIT 4
-                """,
-                [lat_gen],
+                """
             ).fetchall()
             if not depth_rows:
                 return
 
             act_rows = con.execute(
-                f"""
-                WITH gen_runs AS (
-                    SELECT run_id FROM runs
-                    WHERE {where_sql} AND generation = ?
-                ),
-                counts AS (
+                """
+                WITH counts AS (
                     SELECT t.depth, COALESCE(t.action_name, 'UNKNOWN') AS act, COUNT(*) AS cnt
-                    FROM ticks t
-                    JOIN gen_runs r ON t.run_id = r.run_id
+                    FROM _champ_ticks t
                     WHERE t.depth IS NOT NULL AND t.depth BETWEEN 1 AND 5
                     GROUP BY t.depth, act
                 ),
@@ -440,8 +486,7 @@ class DeficitAnalyzer:
                 FROM ranked
                 WHERE rn <= 2
                 ORDER BY depth ASC, rn ASC
-                """,
-                [lat_gen],
+                """
             ).fetchall()
             top_acts: dict[int, list[str]] = {}
             for d_val, act_nm, pct_val in act_rows:
@@ -523,24 +568,18 @@ class DeficitAnalyzer:
         Zero hardcoded game actions or strategies.
         """
         try:
-            where_sql = cls._valid_runs_clause(con)
-            latest_row = con.execute(
-                f"SELECT MAX(generation) FROM runs WHERE {where_sql}"
-            ).fetchone()
-            lat_gen = int(latest_row[0] or 0) if latest_row else 0
+            lat_gen = cls._ensure_champ_temp_tables(con)
             if lat_gen <= 0:
                 return
 
             p90_row = con.execute(
-                f"""
+                """
                 SELECT QUANTILE_CONT(max_depth, 0.90),
                        ROUND(AVG(COALESCE(final_ac, 10)), 2),
                        ROUND(AVG(COALESCE(xp_level, 1)), 2),
                        ROUND(AVG(COALESCE(dungeons_visited, 1)), 2)
-                FROM runs
-                WHERE {where_sql} AND generation = ?
-                """,
-                [lat_gen],
+                FROM _champ_rids
+                """
             ).fetchone()
             p90_d = float(p90_row[0]) if (p90_row and p90_row[0] is not None) else 2.0
             c_ac = float(p90_row[1]) if (p90_row and p90_row[1] is not None) else 10.0
@@ -608,13 +647,9 @@ class DeficitAnalyzer:
 
                 champ_acts = con.execute(
                     f"""
-                    WITH gen_runs AS (
-                        SELECT run_id FROM runs WHERE {where_sql} AND generation = ?
-                    ),
-                    filtered AS (
+                    WITH filtered AS (
                         SELECT {_norm_t_act_expr} AS act
-                        FROM ticks t
-                        JOIN gen_runs r ON t.run_id = r.run_id
+                        FROM _champ_ticks t
                         WHERE t.depth BETWEEN 1 AND ?
                           AND COALESCE(t.action_name, '') != ''
                     ),
@@ -624,7 +659,7 @@ class DeficitAnalyzer:
                     GROUP BY f.act, t.n
                     ORDER BY pct DESC
                     """,
-                    [lat_gen, tier_max],
+                    [tier_max],
                 ).fetchall()
 
                 exp_map = {str(a): float(p or 0.0) for a, p in exp_acts}
@@ -690,33 +725,25 @@ class DeficitAnalyzer:
                     ).fetchone()
                 )
                 champ_pace_row = con.execute(
-                    f"""
-                    WITH gen_runs AS (
-                        SELECT run_id FROM runs WHERE {where_sql} AND generation = ?
-                    )
+                    """
                     SELECT ROUND(AVG(span_t), 0)
                     FROM (
                         SELECT t.run_id, t.depth, MAX(t.turn) - MIN(t.turn) + 1 AS span_t
-                        FROM ticks t
-                        JOIN gen_runs r ON t.run_id = r.run_id
+                        FROM _champ_ticks t
                         WHERE t.depth BETWEEN 1 AND ?
                         GROUP BY t.run_id, t.depth
                     )
                     """,
-                    [lat_gen, tier_max],
+                    [tier_max],
                 ).fetchone()
             hotspots: list[str] = []
             try:
                 fn_rows = con.execute(
                     f"""
-                    WITH gen_runs AS (
-                        SELECT run_id FROM runs WHERE {where_sql} AND generation = ?
-                    ),
-                    fn_tot AS (
+                    WITH fn_tot AS (
                         SELECT COALESCE(NULLIF(t.active_function, ''), 'unknown') AS fn,
                                {_norm_t_act_expr} AS act
-                        FROM ticks t
-                        JOIN gen_runs r ON t.run_id = r.run_id
+                        FROM _champ_ticks t
                         WHERE t.depth BETWEEN 1 AND ?
                     ),
                     all_cnt AS (SELECT COUNT(*) AS n FROM fn_tot),
@@ -738,7 +765,7 @@ class DeficitAnalyzer:
                     QUALIFY ROW_NUMBER() OVER (PARTITION BY f.fn ORDER BY COUNT(*) DESC) = 1
                     ORDER BY f.share_pct DESC
                     """,
-                    [lat_gen, tier_max],
+                    [tier_max],
                 ).fetchall()
                 for fn_nm, share_p, dom_act, dom_pct in fn_rows:
                     if float(dom_pct or 0.0) >= 50.0 or float(share_p or 0.0) >= 25.0:
@@ -795,6 +822,197 @@ class DeficitAnalyzer:
                 report.expert_parity_gaps = "\n- ".join(parts)
         except Exception as exc:
             _LOG.warning("Failed computing expert_parity_gaps: %s", exc)
+
+    @classmethod
+    def _populate_depth_tier_loss_table(cls, con: Any, report: DeficitReport) -> None:
+        """Computes domain-agnostic attrition by depth tier (`Dlvl 1`, `2-3`, `4-6`, `7+`) from `_champ_rids`."""
+        try:
+            lat_gen = cls._ensure_champ_temp_tables(con)
+            if lat_gen <= 0:
+                return
+            rows = con.execute(
+                """
+                WITH tiered AS (
+                    SELECT
+                        CASE
+                            WHEN COALESCE(max_depth, 1) <= 1 THEN 'Dlvl 1'
+                            WHEN max_depth <= 3 THEN 'Dlvl 2-3'
+                            WHEN max_depth <= 6 THEN 'Dlvl 4-6'
+                            ELSE 'Dlvl 7+'
+                        END AS tier,
+                        CASE
+                            WHEN COALESCE(max_depth, 1) <= 1 THEN 1
+                            WHEN max_depth <= 3 THEN 2
+                            WHEN max_depth <= 6 THEN 3
+                            ELSE 4
+                        END AS t_ord,
+                        turns, unique_tiles, COALESCE(final_ac, 10) AS final_ac,
+                        COALESCE(xp_level, 1) AS xp_level,
+                        LOWER(COALESCE(end_reason, 'unknown')) AS er_low,
+                        COALESCE(end_reason, 'unknown') AS er
+                    FROM _champ_rids
+                ),
+                tot AS (SELECT COUNT(*) AS total_n FROM tiered),
+                end_top AS (
+                    SELECT tier, er, COUNT(*) AS cnt,
+                           ROW_NUMBER() OVER (PARTITION BY tier ORDER BY COUNT(*) DESC) AS rn
+                    FROM tiered
+                    GROUP BY tier, er
+                )
+                SELECT t.tier,
+                       COUNT(*) AS n_r,
+                       ROUND(100.0 * COUNT(*) / NULLIF((SELECT total_n FROM tot), 0), 1) AS pct_r,
+                       ROUND(AVG(COALESCE(t.turns, 0)), 0) AS avg_t,
+                       ROUND(100.0 * SUM(CASE WHEN t.er_low = 'max_steps' OR t.er_low LIKE '%stall%' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 0) AS hw_pct,
+                       ROUND(AVG(COALESCE(t.final_ac, 10)), 1) AS avg_ac,
+                       ROUND(AVG(COALESCE(t.xp_level, 1)), 1) AS avg_xl,
+                       MEDIAN(COALESCE(t.unique_tiles, 0)) AS med_tiles,
+                       COALESCE((SELECT STRING_AGG(e.er || ' x' || CAST(e.cnt AS VARCHAR), ', ') FROM end_top e WHERE e.tier = t.tier AND e.rn <= 2), '') AS top_er
+                FROM tiered t
+                GROUP BY t.tier, t.t_ord
+                ORDER BY t.t_ord ASC
+                """
+            ).fetchall()
+            if not rows:
+                return
+            lines = ["- Depth-Tier Attrition Table (`champion_runs`):"]
+            for tier, n_r, pct_r, avg_t, hw_p, avg_ac, avg_xl, med_tl, top_er in rows:
+                lines.append(
+                    f"  * {tier}: N={int(n_r)} ({pct_r}%) | avgT={int(avg_t or 0)} | "
+                    f"horizon_waste={int(hw_p or 0)}% | AC={avg_ac} XL={avg_xl} medTiles={int(med_tl or 0)} | top=[{str(top_er)[:90]}]"
+                )
+            report.depth_tier_loss_table = "\n".join(lines)
+        except Exception as exc:
+            _LOG.warning("Failed computing depth_tier_loss_table: %s", exc)
+
+    @classmethod
+    def _populate_function_action_matrix(cls, con: Any, report: DeficitReport) -> None:
+        """Builds compact function x action matrix across `_champ_ticks` and `function_stats` (zero heuristics)."""
+        try:
+            lat_gen = cls._ensure_champ_temp_tables(con)
+            if lat_gen <= 0:
+                return
+            rows = con.execute(
+                """
+                WITH fn_counts AS (
+                    SELECT COALESCE(NULLIF(active_function, ''), 'root') AS fn,
+                           COUNT(*) AS ticks
+                    FROM _champ_ticks
+                    GROUP BY fn
+                ),
+                tot AS (SELECT SUM(ticks) AS total_t FROM fn_counts),
+                top_fns AS (
+                    SELECT fn, ticks, 100.0 * ticks / NULLIF((SELECT total_t FROM tot), 0) AS share_pct
+                    FROM fn_counts
+                    ORDER BY ticks DESC
+                    LIMIT 8
+                ),
+                fn_acts AS (
+                    SELECT COALESCE(NULLIF(t.active_function, ''), 'root') AS fn,
+                           COALESCE(t.action_name, 'UNK') AS act,
+                           COUNT(*) AS cnt
+                    FROM _champ_ticks t
+                    JOIN top_fns tf ON COALESCE(NULLIF(t.active_function, ''), 'root') = tf.fn
+                    GROUP BY COALESCE(NULLIF(t.active_function, ''), 'root'), COALESCE(t.action_name, 'UNK')
+                ),
+                fn_acts_ranked AS (
+                    SELECT fn, act, cnt,
+                           ROW_NUMBER() OVER (PARTITION BY fn ORDER BY cnt DESC) AS rn
+                    FROM fn_acts
+                )
+                SELECT tf.fn, tf.ticks, ROUND(tf.share_pct, 1),
+                       COALESCE((
+                           SELECT STRING_AGG(fa.act || ':' || CAST(ROUND(100.0 * fa.cnt / NULLIF(tf.ticks, 0), 0) AS INTEGER) || '%', ', ')
+                           FROM fn_acts_ranked fa
+                           WHERE fa.fn = tf.fn AND fa.rn <= 3
+                       ), '') AS top_acts
+                FROM top_fns tf
+                ORDER BY tf.ticks DESC
+                """
+            ).fetchall()
+            if not rows:
+                return
+            stag_map: dict[str, float] = {}
+            try:
+                for fn_s, stag_s in con.execute(
+                    """
+                    SELECT function_name, AVG(COALESCE(stagnation_share, 0.0))
+                    FROM champion_function_stats
+                    GROUP BY function_name
+                    """
+                ).fetchall():
+                    stag_map[str(fn_s)] = float(stag_s or 0.0)
+            except Exception:
+                pass
+            lines = ["- Function x Action Footprint (`champion_ticks`, top 8):"]
+            for fn, ticks_cnt, share_pct, top_acts in rows:
+                stag_pct = int(round(stag_map.get(str(fn), 0.0) * 100.0))
+                stag_s = f", stag={stag_pct}%" if stag_pct > 0 else ""
+                lines.append(
+                    f"  * `{fn}` ({share_pct}% turns, {int(ticks_cnt)}t{stag_s}): [{top_acts}]"
+                )
+            report.function_action_matrix = "\n".join(lines)
+        except Exception as exc:
+            _LOG.warning("Failed computing function_action_matrix: %s", exc)
+
+    @classmethod
+    def _populate_cohort_contrast_summary(cls, con: Any, report: DeficitReport) -> None:
+        """Contrasts shallow failures vs deepest champion quartile across objective vitals."""
+        try:
+            lat_gen = cls._ensure_champ_temp_tables(con)
+            if lat_gen <= 0:
+                return
+            q_row = con.execute(
+                """
+                SELECT COUNT(*),
+                       QUANTILE_CONT(max_depth, 0.25),
+                       QUANTILE_CONT(max_depth, 0.75)
+                FROM _champ_rids
+                """
+            ).fetchone()
+            if not q_row or int(q_row[0] or 0) < 4:
+                return
+            p25 = float(q_row[1] or 1.0)
+            p75 = float(q_row[2] or 2.0)
+            low_cut = max(1, int(round(p25)))
+            high_cut = max(low_cut + 1, int(round(p75)))
+            cohorts = con.execute(
+                """
+                WITH tagged AS (
+                    SELECT CASE
+                               WHEN COALESCE(max_depth, 1) <= ? THEN 'Shallow'
+                               WHEN COALESCE(max_depth, 1) >= ? THEN 'Deepest'
+                               ELSE 'Mid'
+                           END AS cohort,
+                           *
+                    FROM _champ_rids
+                )
+                SELECT cohort, COUNT(*) AS n,
+                       ROUND(AVG(max_depth), 2), ROUND(AVG(turns), 0),
+                       ROUND(AVG(unique_tiles), 0), ROUND(AVG(COALESCE(final_ac, 10)), 1),
+                       ROUND(AVG(COALESCE(xp_level, 1)), 1),
+                       ROUND(AVG(COALESCE(pct_wait, 0.0)), 1),
+                       ROUND(AVG(COALESCE(pct_search, 0.0)), 1),
+                       ROUND(AVG(COALESCE(worn_oprop_count, 0)), 2),
+                       ROUND(AVG(COALESCE(dungeons_visited, 1)), 2)
+                FROM tagged
+                WHERE cohort IN ('Shallow', 'Deepest')
+                GROUP BY cohort
+                ORDER BY cohort DESC
+                """,
+                [low_cut, high_cut],
+            ).fetchall()
+            if not cohorts or len(cohorts) < 2:
+                return
+            parts = [
+                f"{coh}(N={int(n)}: D={ad}, T={int(at or 0)}, tiles={int(tl or 0)}, AC={ac}, XL={xl}, wait={wt}%, srch={sr}%, oprop={op}, br={br})"
+                for coh, n, ad, at, tl, ac, xl, wt, sr, op, br in cohorts
+            ]
+            report.cohort_contrast_summary = (
+                "- Cohort Contrast (Shallow vs Deepest): " + " | ".join(parts)
+            )
+        except Exception as exc:
+            _LOG.warning("Failed computing cohort_contrast_summary: %s", exc)
 
     @staticmethod
     def _populate_recent_attempts(con: Any, report: DeficitReport) -> None:
@@ -1099,23 +1317,40 @@ class DeficitAnalyzer:
         )
 
         fn_rows = []
-        # Scope Ochiai/turns to latest 1-3 promoted SWARM champion batches & exclude chronically stagnating functions
+        all_fn_rows = []
+        # Scope protected-branch Ochiai to latest promoted SWARM batches / champion_function_stats,
+        # while querying ALL champion/recent function_stats WITHOUT stagnation filtering for dormant detection.
+        try:
+            all_fn_rows = con.execute(
+                """
+                SELECT function_name,
+                       SUM(COALESCE(total_calls, 0)) AS sum_calls,
+                       SUM(COALESCE(total_turns_active, 0)) AS sum_turns
+                FROM champion_function_stats
+                GROUP BY function_name
+                """
+            ).fetchall()
+        except Exception:
+            all_fn_rows = []
         try:
             fn_rows = con.execute(
                 """
                 WITH recent_champs AS (
                     SELECT batch_id FROM batches
-                    WHERE UPPER(mode) = 'SWARM' AND hypothesis_passed = TRUE
+                    WHERE UPPER(mode) = 'SWARM' AND (hypothesis_passed = TRUE OR batch_id LIKE '%_inc_%')
                     ORDER BY generation DESC, created_at DESC
                     LIMIT 3
                 )
                 SELECT fs.function_name,
                        MAX(COALESCE(fs.ochiai_good_run_score, 0.0) * (1.0 - LEAST(0.85, COALESCE(fs.stagnation_share, 0.0)))) AS net_ochiai,
-                       SUM(COALESCE(fs.total_turns_active, 0)) AS sum_turns
+                       SUM(COALESCE(fs.total_turns_active, 0)) AS sum_turns,
+                       AVG(COALESCE(fs.avg_depth_when_triggered, 1.0)) AS avg_d_trig,
+                       SUM(COALESCE(fs.episodes_triggered, 0)) AS ep_trig,
+                       AVG(COALESCE(fs.stagnation_share, 0.0)) AS avg_stag,
+                       SUM(COALESCE(fs.total_calls, 0)) AS sum_calls
                 FROM function_stats fs
                 JOIN recent_champs rc ON fs.batch_id = rc.batch_id
                 GROUP BY fs.function_name
-                HAVING AVG(COALESCE(fs.stagnation_share, 0.0)) < 0.35
                 ORDER BY net_ochiai DESC, sum_turns DESC
                 """
             ).fetchall()
@@ -1126,70 +1361,113 @@ class DeficitAnalyzer:
                 """
                 SELECT function_name,
                        MAX(COALESCE(ochiai_good_run_score, 0.0) * (1.0 - LEAST(0.85, COALESCE(stagnation_share, 0.0)))) AS max_ochiai,
-                       SUM(COALESCE(total_turns_active, 0)) AS sum_turns
+                       SUM(COALESCE(total_turns_active, 0)) AS sum_turns,
+                       AVG(COALESCE(avg_depth_when_triggered, 1.0)) AS avg_d_trig,
+                       SUM(COALESCE(episodes_triggered, 0)) AS ep_trig,
+                       AVG(COALESCE(stagnation_share, 0.0)) AS avg_stag,
+                       SUM(COALESCE(total_calls, 0)) AS sum_calls
                 FROM function_stats
                 GROUP BY function_name
                 ORDER BY max_ochiai DESC, sum_turns DESC
                 """
             ).fetchall()
         active_turns_by_fn = {str(r[0]): int(r[2] or 0) for r in fn_rows}
+        active_calls_by_fn = {str(r[0]): int(r[6] or 0) for r in fn_rows}
+        for r_all in all_fn_rows:
+            fn_all = str(r_all[0] or "")
+            if fn_all:
+                active_calls_by_fn[fn_all] = max(
+                    active_calls_by_fn.get(fn_all, 0), int(r_all[1] or 0)
+                )
+                active_turns_by_fn[fn_all] = max(
+                    active_turns_by_fn.get(fn_all, 0), int(r_all[2] or 0)
+                )
         protected: list[dict[str, Any]] = []
-        for fn_name, max_och, sum_turns in fn_rows:
+        for (
+            fn_name,
+            max_och,
+            sum_turns,
+            avg_d_trig,
+            ep_trig,
+            avg_stag,
+            _sum_calls,
+        ) in fn_rows:
             fn_s = str(fn_name or "")
             if not fn_s or fn_s in ("root", "wrapped", "_osc_gate"):
                 continue
-            if float(max_och or 0.0) >= 0.40 and int(sum_turns or 0) > 0:
+            och_v = float(max_och or 0.0)
+            stag_v = float(avg_stag or 0.0)
+            turns_v = int(sum_turns or 0)
+            high_och = och_v >= 0.30 and stag_v < 0.45 and turns_v > 0
+            deep_lift = (
+                float(avg_d_trig or 1.0) >= max(2.0, report.incumbent_avg_depth + 0.35)
+                and int(ep_trig or 0) >= 5
+                and stag_v < 0.40
+                and turns_v > 0
+            )
+            if high_och or deep_lift:
                 protected.append(
                     {
                         "fn": fn_s,
-                        "ochiai": round(float(max_och), 3),
-                        "turns": int(sum_turns),
+                        "ochiai": round(och_v, 3),
+                        "turns": turns_v,
                     }
                 )
         report.protected_branches = protected[:8]
 
-        if bt_branches:
+        if bt_branches and (fn_rows or all_fn_rows):
             dormant: list[str] = []
             for br in bt_branches:
                 if isinstance(br, dict):
                     l_name = str(br.get("leaf_name", "") or "").strip()
                     f_name = str(br.get("fn_name", "") or "").strip()
                     turns_l = active_turns_by_fn.get(l_name, 0) if l_name else 0
+                    calls_l = active_calls_by_fn.get(l_name, 0) if l_name else 0
                     turns_f = active_turns_by_fn.get(f_name, 0) if f_name else 0
+                    calls_f = active_calls_by_fn.get(f_name, 0) if f_name else 0
                     label = l_name or f_name
-                    if label and turns_l == 0 and turns_f == 0:
+                    if (
+                        label
+                        and turns_l == 0
+                        and calls_l == 0
+                        and turns_f == 0
+                        and calls_f == 0
+                    ):
                         dormant.append(label)
                 else:
                     s_br = str(br or "").strip()
-                    if s_br and active_turns_by_fn.get(s_br, 0) == 0:
+                    if (
+                        s_br
+                        and active_turns_by_fn.get(s_br, 0) == 0
+                        and active_calls_by_fn.get(s_br, 0) == 0
+                    ):
                         dormant.append(s_br)
             report.dormant_branches = dormant
 
     @classmethod
     def _populate_d_fail_clusters(cls, con: Any, report: DeficitReport) -> None:
         where_runs = cls._valid_runs_clause(con)
-        # Prefer the complete latest generation batch (0 dropped max_steps / high-turn runs!).
-        # Fall back to the latest 64 runs across recent generations only when the latest batch is tiny (<16 runs).
-        raw_rows = con.execute(
-            f"""
-            SELECT run_id, seed, depth, max_depth, turns, end_reason,
-                   unique_tiles, pct_wait, pct_search,
-                   COALESCE(starved_with_food, FALSE) AS starved_with_food,
-                   COALESCE(died_unarmored, FALSE) AS died_unarmored,
-                   COALESCE(auto_esc_count, 0) AS auto_esc_count,
-                   COALESCE(policy_exceptions, 0) AS policy_exceptions,
-                   COALESCE(last_active_function, '') AS last_active_fn,
-                   COALESCE(summary_digest, '') AS summary_digest,
-                   action_bytes,
-                   milestones_json,
-                   COALESCE(RIGHT(game_log, 600), '') AS game_log_tail,
-                   COALESCE(final_ac, 10) AS final_ac
-            FROM runs
-            WHERE {where_runs}
-              AND generation = (SELECT MAX(generation) FROM runs WHERE {where_runs})
-            ORDER BY run_id ASC
-            """
-        ).fetchall()
+        lat_gen = cls._ensure_champ_temp_tables(con)
+        raw_rows: list[tuple[Any, ...]] = []
+        if lat_gen > 0:
+            raw_rows = con.execute(
+                """
+                SELECT run_id, seed, depth, max_depth, turns, end_reason,
+                       unique_tiles, pct_wait, pct_search,
+                       COALESCE(starved_with_food, FALSE) AS starved_with_food,
+                       COALESCE(died_unarmored, FALSE) AS died_unarmored,
+                       COALESCE(auto_esc_count, 0) AS auto_esc_count,
+                       COALESCE(policy_exceptions, 0) AS policy_exceptions,
+                       COALESCE(last_active_function, '') AS last_active_fn,
+                       COALESCE(summary_digest, '') AS summary_digest,
+                       action_bytes,
+                       milestones_json,
+                       COALESCE(RIGHT(game_log, 600), '') AS game_log_tail,
+                       COALESCE(final_ac, 10) AS final_ac
+                FROM _champ_rids
+                ORDER BY run_id ASC
+                """
+            ).fetchall()
         if len(raw_rows) < 16:
             raw_rows = con.execute(
                 f"""
@@ -1552,6 +1830,15 @@ class DeficitAnalyzer:
             for r in c_rows[:2]:
                 ab = bytes(r[15] or b"") if r[15] is not None else b""
                 if len(ab) > 8:
+                    lpt_val = 0
+                    ms_raw = r[16]
+                    if isinstance(ms_raw, str) and ms_raw.strip():
+                        try:
+                            ms_d = json.loads(ms_raw)
+                            if isinstance(ms_d, dict):
+                                lpt_val = int(ms_d.get("last_progress_turn", 0) or 0)
+                        except Exception:
+                            lpt_val = 0
                     stop_idx = (
                         max(1, len(ab) - 35) if len(ab) > 45 else max(1, len(ab) - 10)
                     )
@@ -1563,6 +1850,9 @@ class DeficitAnalyzer:
                             "end_reason": str(r[5] or ""),
                             "action_bytes": ab,
                             "stop_at_byte_idx": stop_idx,
+                            "stagnation_onset_turn": lpt_val,
+                            "summary_digest": str(r[14] or ""),
+                            "milestones_json": str(ms_raw or ""),
                         }
                     )
             return DeficitCluster(
@@ -1713,17 +2003,79 @@ class DeficitAnalyzer:
             extras: list[str] = []
             if cl.sample_run_ids:
                 rid = str(cl.sample_run_ids[0])
+                # Anchor fixture replay stop_at_byte_idx to stagnation onset when available,
+                # and extract Stalls / Key Inflections from summary_digest/milestones_json.
+                try:
+                    fix0 = (cl.replay_fixtures or [None])[0]
+                    if isinstance(fix0, dict):
+                        lpt_turn = int(fix0.get("stagnation_onset_turn", 0) or 0)
+                        ms_s = str(fix0.get("milestones_json", "") or "")
+                        dig_s = str(fix0.get("summary_digest", "") or "")
+                        if lpt_turn > 0:
+                            onset_row = con.execute(
+                                "SELECT step_idx FROM _champ_ticks WHERE run_id = ? AND turn >= ? ORDER BY step_idx ASC LIMIT 1",
+                                [rid, lpt_turn],
+                            ).fetchone()
+                            if onset_row is None:
+                                onset_row = con.execute(
+                                    "SELECT step_idx FROM ticks WHERE run_id = ? AND turn >= ? ORDER BY step_idx ASC LIMIT 1",
+                                    [rid, lpt_turn],
+                                ).fetchone()
+                            if onset_row and onset_row[0] is not None:
+                                ab_len = len(bytes(fix0.get("action_bytes") or b""))
+                                if ab_len > 12:
+                                    onset_step = max(
+                                        1, min(ab_len - 10, int(onset_row[0]))
+                                    )
+                                    fix0["stop_at_byte_idx"] = onset_step
+                        if ms_s:
+                            try:
+                                ms_obj = json.loads(ms_s)
+                                if isinstance(ms_obj, dict):
+                                    st_turns = int(
+                                        ms_obj.get("stagnation_turns", 0) or 0
+                                    )
+                                    top_sfn = str(
+                                        ms_obj.get("top_stagnation_fn", "") or ""
+                                    )
+                                    if lpt_turn > 0 and st_turns >= 20:
+                                        extras.append(
+                                            f"stagnation_onset=T{lpt_turn} (stagnant={st_turns}t, top_fn={top_sfn or 'unknown'})"
+                                        )
+                            except Exception:
+                                pass
+                        for dig_line in dig_s.splitlines():
+                            dl_s = dig_line.strip()
+                            if dl_s.startswith(
+                                ("Stalls:", "CONFINEMENT_STALL", "Key Inflections:")
+                            ):
+                                extras.append(dl_s[:140])
+                except Exception as exc:
+                    _LOG.warning(
+                        "Failed extracting stagnation onset/digest context: %s", exc
+                    )
                 try:
                     t_rows = con.execute(
                         """
                         SELECT step_idx, depth, hp, max_hp, action_name, active_function, message
-                        FROM ticks
+                        FROM _champ_ticks
                         WHERE run_id = ?
                         ORDER BY step_idx DESC
                         LIMIT 3
                         """,
                         [rid],
                     ).fetchall()
+                    if not t_rows:
+                        t_rows = con.execute(
+                            """
+                            SELECT step_idx, depth, hp, max_hp, action_name, active_function, message
+                            FROM ticks
+                            WHERE run_id = ?
+                            ORDER BY step_idx DESC
+                            LIMIT 3
+                            """,
+                            [rid],
+                        ).fetchall()
                     if t_rows:
                         rev = list(reversed(t_rows))
                         seq_str = " -> ".join(

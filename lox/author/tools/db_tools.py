@@ -171,6 +171,88 @@ def strip_sql_comments_and_literals(sql: str) -> str:
     return "".join(out)
 
 
+def _trim_trailing_sql_comments_and_semicolon(sql: str) -> str:
+    """Strips trailing SQL comments/whitespace and a trailing `;` safely so appending `LIMIT` never lands inside a comment."""
+    n = len(sql)
+    i = 0
+    last_code_end = 0
+    last_semi_pos = -1
+    in_stmt = False
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if i + 1 < n and sql[i] == "/" and sql[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif i + 1 < n and sql[i] == "*" and sql[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            in_stmt = True
+            last_code_end = i
+            last_semi_pos = -1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if sql[i] == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            in_stmt = True
+            last_code_end = i
+            last_semi_pos = -1
+            continue
+        if ch == "$":
+            m_tag = re.match(r"\$[A-Za-z_0-9]*\$", sql[i:])
+            if m_tag:
+                tag = m_tag.group(0)
+                end_idx = sql.find(tag, i + len(tag))
+                i = n if end_idx == -1 else end_idx + len(tag)
+                in_stmt = True
+                last_code_end = i
+                last_semi_pos = -1
+                continue
+        if ch == ";":
+            last_semi_pos = i
+            i += 1
+            continue
+        in_stmt = True
+        last_semi_pos = -1
+        i += 1
+        last_code_end = i
+    if last_semi_pos >= 0 and last_semi_pos >= last_code_end:
+        return sql[:last_code_end].rstrip()
+    return sql[:last_code_end].rstrip() if in_stmt else sql.strip()
+
+
 def validate_readonly_sql(sql: str) -> tuple[str | None, str, str]:
     """
     Validates that `sql` is a single read-only query.
@@ -226,57 +308,70 @@ def validate_readonly_sql(sql: str) -> tuple[str | None, str, str]:
                 "",
             )
 
-    # Trim trailing whitespace/semicolon safely from raw query
-    clean_exec = raw.rstrip().rstrip(";").rstrip()
+    # Trim trailing comments and trailing semicolon safely so auto-LIMIT never lands in `--` or after `;`.
+    clean_exec = _trim_trailing_sql_comments_and_semicolon(raw)
     return None, clean_exec, lead_kw
 
 
-def format_cursor_yaml(cur: Any, max_rows: int = 40) -> tuple[str, int]:
+def format_cursor_tsv(
+    cur: Any, max_rows: int = 50, max_total_chars: int = 4500
+) -> tuple[str, int]:
+    """Formats DuckDB query results as token-compact TSV with per-field & total budget caps."""
     if not cur.description:
         return "status: ok", 0
-    headers = [d[0] for d in cur.description]
+    headers = [str(d[0]) for d in cur.description]
     all_rows = cur.fetchall()
     rows_truncated = len(all_rows) > max_rows
     rows = all_rows[:max_rows]
     if not rows:
         return "results: []", 0
-    max_chars = (
-        16000
+    max_field_chars = (
+        6000
         if len(rows) <= 3
-        else (6000 if len(rows) <= 8 else (2500 if len(rows) <= 15 else 900))
+        else (800 if len(rows) <= 10 else (320 if len(rows) <= 20 else 180))
     )
+    eff_total_chars = max(max_total_chars, 8000) if len(rows) <= 3 else max_total_chars
     truncated_fields = 0
-    lines = ["results:"]
+    lines = ["\t".join(headers)]
+    total_chars = len(lines[0]) + 1
+    shown_rows = 0
+    total_truncated = False
     for r in rows:
-        parts = []
-        for h, v in zip(headers, r):
+        cells: list[str] = []
+        for v in r:
             if v is None:
-                parts.append(f"{h}: null")
+                cells.append("null")
             elif isinstance(v, (int, float, bool)):
-                parts.append(f"{h}: {v}")
+                cells.append(str(v))
             elif isinstance(v, (bytes, bytearray)):
-                parts.append(f'{h}: "<{len(v)} bytes>"')
+                cells.append(f"<{len(v)}B>")
             else:
-                s = str(v)
-                if len(s) > max_chars:
+                s = " ".join(str(v).replace("\t", " ").splitlines())
+                if len(s) > max_field_chars:
                     truncated_fields += 1
-                    s = (
-                        s[: max_chars // 2]
-                        + f" ... [TRUNCATED {len(s) - max_chars} chars; query single row for more] ... "
-                        + s[-max_chars // 2 :]
-                    )
-                s_esc = s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-                parts.append(f'{h}: "{s_esc}"')
-        lines.append("  - {" + ", ".join(parts) + "}")
+                    half = max(40, max_field_chars // 2 - 12)
+                    s = f"{s[:half]}...[+{len(s) - 2 * half}c]...{s[-half:]}"
+                cells.append(s)
+        line = "\t".join(cells)
+        if shown_rows >= 1 and total_chars + len(line) + 1 > eff_total_chars:
+            total_truncated = True
+            break
+        lines.append(line)
+        total_chars += len(line) + 1
+        shown_rows += 1
     note = ""
-    if rows_truncated:
-        note += f"\n# NOTE: Showing {len(rows)} of {len(all_rows)} rows (cap={max_rows}). Use LIMIT/OFFSET or narrower WHERE."
+    if rows_truncated or total_truncated:
+        note += f"\n# NOTE: Showing {shown_rows} of {len(all_rows)} rows (cap={max_rows}, char_cap={eff_total_chars}). Use narrower SELECT / WHERE / LIMIT."
     if truncated_fields:
         note += (
-            f"\n# NOTE: {truncated_fields} long field(s) middle-truncated at {max_chars} chars "
-            f"(select 1-3 rows for up to 16000 chars, or use SUBSTR(col, offset, 8000) to paginate)."
+            f"\n# NOTE: {truncated_fields} long field(s) trimmed at {max_field_chars} chars "
+            f"(select 1-3 rows or SUBSTR(col, offset, 2000) for full text)."
         )
-    return "```yaml\n" + "\n".join(lines) + "\n```" + note, len(rows)
+    return "\n".join(lines) + note, shown_rows
+
+
+# Backwards-compatible alias for external/test imports
+format_cursor_yaml = format_cursor_tsv
 
 
 class DBToolsMixin:
@@ -332,13 +427,13 @@ class DBToolsMixin:
         auto_limited = lead_kw in ("select", "with") and not re.search(
             r"\blimit\b", low_no_literals
         )
-        max_rows_cap = 40
+        max_rows_cap = 50
         if auto_limited:
-            clean += " LIMIT 30"
+            clean += " LIMIT 15"
         else:
             m_lim = re.search(r"\blimit\s+(\d+)\b", low_no_literals)
             if m_lim:
-                max_rows_cap = max(40, min(200, int(m_lim.group(1))))
+                max_rows_cap = max(1, min(50, int(m_lim.group(1))))
 
         con = connect_db(self.db_path, read_only=True)
         try:
@@ -352,13 +447,28 @@ class DBToolsMixin:
                 )
             cur = con.execute(clean)
             self.db_queries_run += 1
-            text, count = format_cursor_yaml(cur, max_rows=max_rows_cap)
+            text, count = format_cursor_tsv(
+                cur, max_rows=max_rows_cap, max_total_chars=4500
+            )
             if count == 0:
                 hint = self._build_zero_row_hint(con, clean, low_no_literals)
                 if hint:
                     text += f"\n# NOTE: {hint}"
-            elif auto_limited and count >= 30:
-                text += "\n# NOTE: Implicit LIMIT 30 applied; specify explicit LIMIT/OFFSET to paginate."
+            else:
+                if auto_limited and count >= 15:
+                    text += "\n# NOTE: Implicit LIMIT 15 applied; specify explicit LIMIT/OFFSET to paginate."
+                if (
+                    re.search(
+                        r"\b(?:from|join)\s+(?:champion_ticks|peer_ticks|expert_ticks|all_ticks|ticks)\b",
+                        low_no_literals,
+                    )
+                    and not re.search(
+                        r"\b(?:group\s+by|count\s*\(|avg\s*\(|sum\s*\(|min\s*\(|max\s*\()",
+                        low_no_literals,
+                    )
+                    and "run_id" not in low_no_literals
+                ):
+                    text += "\n# HINT: Use GROUP BY/AVG/COUNT on *ticks for cohort patterns, or `inspect_run_state(run_id)` for exact dungeon map + state!"
             return text, f"{count} rows"
         except Exception as exc:
             err_msg = f"SQL Error: {exc}"
@@ -432,10 +542,10 @@ class DBToolsMixin:
             pass
         return ""
 
-    def query_wiki(self, query: str, top_k: int = 3) -> tuple[str, str]:
-        """Searches the offline NetHack 3.6.6 Wiki."""
+    def query_wiki(self, query: str, top_k: int = 2) -> tuple[str, str]:
+        """Searches the offline NetHack 3.6.6 Wiki (trimmed to keep prompt context concise)."""
         self.wiki_queries_run += 1
-        k = max(1, min(6, int(top_k or 3)))
+        k = max(1, min(4, int(top_k or 2)))
         hits = self.wiki.search_wiki(query, top_k=k)
         return self.wiki.query(query, top_k=k), f"{len(hits)} articles"
 
@@ -500,14 +610,14 @@ class DBToolsMixin:
         )
 
     def query_theories(
-        self, query: str = "", doc_type: str = "", limit: int = 6
+        self, query: str = "", doc_type: str = "", limit: int = 4
     ) -> tuple[str, str]:
         """Searches DuckDB `theories` knowledge store."""
         self.theories_queries_run += 1
         if self.theories_store is None:
             return "Theories store not attached in this session.", "unavailable"
         try:
-            lim = max(1, min(15, int(limit or 6)))
+            lim = max(1, min(10, int(limit or 4)))
             dt = str(doc_type or "").strip() or None
             q = str(query or "").strip() or "failure stall depth"
             docs = self.theories_store.search_theories(q, limit=lim, doc_type=dt)
@@ -515,11 +625,17 @@ class DBToolsMixin:
                 return "No matching theory documents found.", "0 docs"
             blocks = []
             for d in docs:
+                body = str(d.get("content", "")).strip()
+                if len(body) > 900:
+                    body = body[:900] + "..."
                 blocks.append(
                     f"### [Gen {d.get('generation', '?')} | {d.get('doc_type', 'DOC')} | {d.get('agent_role', '')}] "
-                    f"{d.get('title', '')}\n{str(d.get('content', '')).strip()}"
+                    f"{d.get('title', '')}\n{body}"
                 )
-            return "\n\n---\n\n".join(blocks), f"{len(docs)} docs"
+            out = "\n\n---\n\n".join(blocks)
+            if len(out) > 4500:
+                out = out[:4500] + "\n... (trimmed at 4500c)"
+            return out, f"{len(docs)} docs"
         except Exception as exc:
             return f"Theories query error: {exc}", "error"
 
@@ -598,3 +714,187 @@ class DBToolsMixin:
                     f"  * `{row[0]}` ({row[1]}, Dlvl {row[2]}, turns={row[3]}, score={row[4]}): {digest_line}"
                 )
         return "\n".join(out_parts), "parity ok"
+
+    def inspect_run_state(
+        self,
+        run_id: str,
+        step_idx: int = 0,
+        at_event: str = "stagnation_onset",
+    ) -> tuple[str, str]:
+        """
+        Replays `run_id`'s recorded `action_bytes` in NLE (~15ms) and inspects the rendered
+        dungeon map, blstats, visible monsters/items, inventory, exits, and recent messages.
+        """
+        import json
+
+        rid = str(run_id or "").strip()
+        if not rid:
+            return "Error: `run_id` is required.", "error"
+        if not os.path.exists(self.db_path):
+            return "Database not found.", "error"
+
+        con = connect_db(self.db_path, read_only=True)
+        try:
+            row = con.execute(
+                """
+                SELECT seed, role, action_bytes, end_reason, max_depth, turns, milestones_json
+                FROM runs
+                WHERE run_id = ?
+                LIMIT 1
+                """,
+                [rid],
+            ).fetchone()
+            if not row:
+                return f"Run `{rid}` not found in `runs`.", "not_found"
+            seed_val = int(row[0] or 0)
+            role_val = str(row[1] or "Val-Hum-Fem-Law")
+            act_bytes = bytes(row[2] or b"")
+            end_reason = str(row[3] or "unknown")
+            max_depth = int(row[4] or 1)
+            total_turns = int(row[5] or 0)
+            ms_json = str(row[6] or "")
+            if not act_bytes:
+                return (
+                    f"Run `{rid}` has no recorded `action_bytes` to replay.",
+                    "no_bytes",
+                )
+
+            n_bytes = len(act_bytes)
+            ev_norm = str(at_event or "stagnation_onset").strip().lower()
+            target_step = 0
+            resolved_label = ""
+            if int(step_idx or 0) > 0:
+                target_step = max(1, min(n_bytes, int(step_idx)))
+                resolved_label = f"step={target_step}"
+            elif ev_norm in ("death", "end", "last", "final"):
+                target_step = max(1, n_bytes - 1)
+                resolved_label = f"death/end (step={target_step})"
+            elif ev_norm == "inflection":
+                try:
+                    t_rows = con.execute(
+                        "SELECT step_idx, hp, depth FROM ticks WHERE run_id = ? ORDER BY step_idx ASC",
+                        [rid],
+                    ).fetchall()
+                    best_drop = 0
+                    best_s = 0
+                    for idx_r in range(max(0, len(t_rows) - 5)):
+                        s0, hp0, d0 = t_rows[idx_r]
+                        s1, hp1, d1 = t_rows[min(len(t_rows) - 1, idx_r + 5)]
+                        drop = (
+                            int(hp0 or 0)
+                            - int(hp1 or 0)
+                            + (25 if int(d1 or 1) != int(d0 or 1) else 0)
+                        )
+                        if drop > best_drop:
+                            best_drop = drop
+                            best_s = int(s0 or 1)
+                    if best_s > 0:
+                        target_step = max(1, min(n_bytes, best_s))
+                        resolved_label = f"inflection (step={target_step})"
+                except Exception:
+                    target_step = 0
+            if target_step <= 0:
+                # Default: stagnation_onset via milestones_json["last_progress_turn"]
+                lpt = 0
+                if ms_json:
+                    try:
+                        ms_obj = json.loads(ms_json)
+                        if isinstance(ms_obj, dict):
+                            lpt = int(ms_obj.get("last_progress_turn", 0) or 0)
+                    except Exception:
+                        lpt = 0
+                if lpt > 0:
+                    try:
+                        st_row = con.execute(
+                            "SELECT step_idx FROM ticks WHERE run_id = ? AND turn >= ? ORDER BY step_idx ASC LIMIT 1",
+                            [rid, lpt],
+                        ).fetchone()
+                        if st_row and st_row[0] is not None:
+                            target_step = max(1, min(n_bytes, int(st_row[0])))
+                            resolved_label = (
+                                f"stagnation_onset@T{lpt} (step={target_step})"
+                            )
+                    except Exception:
+                        target_step = 0
+                if target_step <= 0:
+                    target_step = max(1, min(n_bytes, int(round(n_bytes * 0.70))))
+                    resolved_label = f"{ev_norm}@70% (step={target_step})"
+        finally:
+            con.close()
+
+        from lox.env.harness import NetHackHarness
+
+        self.db_queries_run += 1
+        harness = NetHackHarness(role=role_val, max_steps=max(200, n_bytes + 50))
+        try:
+            st = harness.replay_bytes(
+                seed=seed_val, recorded_bytes=act_bytes, stop_at_byte_idx=target_step
+            )
+            if (
+                int(getattr(st, "depth", 0) or 0) <= 0 or harness.done
+            ) and target_step > 1:
+                for back in (1, 3, 10, 25):
+                    try_step = max(1, target_step - back)
+                    st = harness.replay_bytes(
+                        seed=seed_val,
+                        recorded_bytes=act_bytes,
+                        stop_at_byte_idx=try_step,
+                    )
+                    if int(getattr(st, "depth", 0) or 0) > 0 and not harness.done:
+                        target_step = try_step
+                        resolved_label = (
+                            f"{resolved_label} -> rewound to live step={target_step}"
+                        )
+                        break
+
+            tty_raw = [ln.rstrip() for ln in (st.tty_lines or [])]
+            tty_compact = [ln for ln in tty_raw if ln]
+            tty_block = "\n".join(tty_compact[:24])
+
+            vis_monsters = st.visible_monsters()
+            vis_objects = st.visible_objects()
+            inv_list = list(st.inventory or [])
+            vmons = [
+                f"{m.name}(@{m.y},{m.x},d={abs(m.y - st.y) + abs(m.x - st.x)}"
+                f"{',pet' if m.is_pet else ''}{',invis' if m.is_invisible else ''})"
+                for m in vis_monsters[:8]
+            ]
+            vobjs = [f"{o.name}(@{o.y},{o.x},'{o.char}')" for o in vis_objects[:10]]
+            inv_items = [f"{it.letter}:{it.name}" for it in inv_list[:15]]
+            recent_msgs = []
+            if getattr(st, "mem", None) is not None and getattr(
+                st.mem, "recent_messages", None
+            ):
+                recent_msgs = [
+                    f"T{t_m}: {txt}"
+                    for t_m, _s_m, txt in list(st.mem.recent_messages)[-5:]
+                ]
+            elif getattr(st, "message", ""):
+                recent_msgs = [str(st.message)]
+
+            exits_cnt = 0
+            try:
+                exits_cnt = int(st.unexplored_frontier_mask().sum())
+            except Exception:
+                exits_cnt = 0
+
+            lines = [
+                f"### Run State Snapshot: `{rid}` ({resolved_label}/{n_bytes} steps, seed={seed_val}, end=`{end_reason}`, run_maxD={max_depth}, runT={total_turns})",
+                f"- Vitals: Dlvl={st.depth} (branch={getattr(st, 'dungeon_num', 0)}) Pos=({st.y},{st.x}) HP={st.hp}/{st.max_hp} AC={st.ac} XL={st.xp_level} Turn={st.turn} Hunger={st.hunger_state} Gold={st.gold} Score={st.score} FrontierTiles={exits_cnt}",
+                "- TTY Screen:\n```text\n" + tty_block + "\n```",
+                f"- Visible Monsters ({len(vis_monsters)}): "
+                + (", ".join(vmons) or "none"),
+                f"- Visible Objects ({len(vis_objects)}): "
+                + (", ".join(vobjs) or "none"),
+                f"- Inventory ({len(inv_list)}): " + (" | ".join(inv_items) or "empty"),
+                "- Recent Messages: " + (" // ".join(recent_msgs) or "none"),
+            ]
+            out = "\n".join(lines)
+            return out, f"replayed step {target_step}/{n_bytes}"
+        except Exception as exc:
+            return (
+                f"Replay inspection failed for `{rid}`: {type(exc).__name__}: {exc}",
+                "error",
+            )
+        finally:
+            harness.close()

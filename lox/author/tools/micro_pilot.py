@@ -25,6 +25,42 @@ def first_divergence_byte(a: bytes, b: bytes) -> int | None:
     return lim
 
 
+def _format_divergence_ticks(
+    cand_run: dict[str, Any],
+    base_run: dict[str, Any],
+    div_byte: int | None,
+) -> str:
+    """Formats a compact ±3-tick context window around `div_byte` for regressed GUARD/PROBE seeds."""
+    c_ticks = list(cand_run.get("ticks") or [])
+    b_ticks = list(base_run.get("ticks") or [])
+    if not c_ticks or div_byte is None:
+        return ""
+    center = max(0, min(len(c_ticks) - 1, int(div_byte)))
+    lo = max(0, center - 3)
+    hi = min(len(c_ticks), center + 4)
+
+    def _fmt_slice(ticks_list: list[dict[str, Any]], start: int, end: int) -> str:
+        pts: list[str] = []
+        for t in ticks_list[start:end]:
+            msg_s = str(t.get("message", "") or "").strip()
+            msg_part = f' "{msg_s[:36]}"' if msg_s else ""
+            pts.append(
+                f"s{t.get('step_idx', '?')}(T{t.get('turn', 0)} D{t.get('depth', 1)} "
+                f"({t.get('y', 0)},{t.get('x', 0)}) HP{t.get('hp', 0)} "
+                f"{t.get('active_function', '?')}:{t.get('action_name', '?')}{msg_part})"
+            )
+        return " -> ".join(pts)
+
+    cand_s = _fmt_slice(c_ticks, lo, hi)
+    b_lo = max(0, min(len(b_ticks) - 1, center) - 3) if b_ticks else 0
+    b_hi = min(len(b_ticks), center + 4) if b_ticks else 0
+    base_s = _fmt_slice(b_ticks, b_lo, b_hi) if b_ticks else ""
+    out = f"\n    cand_div[±3]: {cand_s}"
+    if base_s:
+        out += f"\n    base_div[±3]: {base_s}"
+    return out
+
+
 def run_peer_paired_micro_pilot(
     registry: Any,
     policy_code: str,
@@ -62,20 +98,46 @@ def run_peer_paired_micro_pilot(
     shared_map = getattr(registry, "shared_baseline_map", None)
     bs_lock = getattr(registry, "shared_baseline_lock", None) or _PEER_MICRO_PILOT_LOCK
 
-    def _load_base_snapshot() -> dict[int, dict[str, Any]]:
-        snap: dict[int, dict[str, Any]] = {
-            int(r["seed"]): r
-            for r in (registry.baseline_runs or [])
-            if isinstance(r, dict) and "seed" in r and not r.get("is_shard")
-        }
+    def _is_horizon_compatible(run_v: dict[str, Any], target_cap: int) -> bool:
+        rec_cap = run_v.get("_mp_cap")
+        if rec_cap is not None:
+            return int(rec_cap) == int(target_cap)
+        r_steps = int(run_v.get("steps", 0) or 0)
+        r_end = str(run_v.get("end_reason", "") or "").lower()
+        if r_steps > target_cap:
+            return False
+        if r_end == "max_steps" and r_steps < target_cap:
+            return False
+        return True
+
+    def _load_base_snapshot(target_cap: int | None = None) -> dict[int, dict[str, Any]]:
+        snap: dict[int, dict[str, Any]] = {}
+        for r in registry.baseline_runs or []:
+            if isinstance(r, dict) and "seed" in r and not r.get("is_shard"):
+                if target_cap is None or _is_horizon_compatible(r, target_cap):
+                    snap[int(r["seed"])] = r
         if isinstance(shared_map, dict):
-            for sd_k, run_v in shared_map.items():
-                if isinstance(run_v, dict) and not run_v.get("is_shard"):
-                    snap[int(sd_k)] = run_v
+            # First accept horizon-compatible plain int keys (`seed -> run`), then prefer exact `(seed, cap)` tuple hits.
+            for k_entry, run_v in shared_map.items():
+                if not isinstance(run_v, dict) or run_v.get("is_shard"):
+                    continue
+                if not isinstance(k_entry, tuple):
+                    if target_cap is None or _is_horizon_compatible(run_v, target_cap):
+                        snap[int(k_entry)] = run_v
+            for k_entry, run_v in shared_map.items():
+                if (
+                    isinstance(k_entry, tuple)
+                    and len(k_entry) == 2
+                    and isinstance(run_v, dict)
+                    and not run_v.get("is_shard")
+                ):
+                    sd_i, h_i = int(k_entry[0]), int(k_entry[1])
+                    if target_cap is None or h_i == target_cap:
+                        snap[sd_i] = run_v
         return snap
 
     with bs_lock:
-        base_by_seed = _load_base_snapshot()
+        base_by_seed = _load_base_snapshot(None)
 
     # Include ALL selected seeds (guards, targets, probes) when sizing step horizon so a
     # long guard seed is never artificially truncated against a longer cached incumbent run!
@@ -113,17 +175,10 @@ def run_peer_paired_micro_pilot(
             else registry.skills
         )
         # Lock ONLY around checking/filling missing or horizon-mismatched shared baseline runs,
-        # writing updated `micro_max_steps`-matched entries back so no seed ever re-runs twice!
+        # keyed by `(seed, micro_max_steps)` so mismatched-horizon runs are never compared!
         with bs_lock:
-            base_by_seed = _load_base_snapshot()
-            missing_base = [s for s in all_seeds if s not in base_by_seed]
-            horizon_mismatch_base = [
-                s
-                for s in all_seeds
-                if s in base_by_seed
-                and int(base_by_seed[s].get("steps", 0) or 0) > micro_max_steps
-            ]
-            base_eval_seeds = list(dict.fromkeys(missing_base + horizon_mismatch_base))
+            base_by_seed = _load_base_snapshot(micro_max_steps)
+            base_eval_seeds = [s for s in all_seeds if s not in base_by_seed]
             if base_eval_seeds and base_pol_eval.strip():
                 base_res = registry.pool.evaluate_batch(
                     batch_id=base_batch_id,
@@ -145,9 +200,11 @@ def run_peer_paired_micro_pilot(
                     if isinstance(br, dict) and "seed" in br:
                         sd_i = int(br["seed"])
                         br_copy = dict(br)
+                        br_copy["_mp_cap"] = int(micro_max_steps)
                         base_by_seed[sd_i] = br_copy
                         if isinstance(shared_map, dict):
                             shared_map[sd_i] = br_copy
+                            shared_map[(sd_i, int(micro_max_steps))] = br_copy
                         if sd_i in seed_to_idx:
                             registry.baseline_runs[seed_to_idx[sd_i]] = br_copy
                         else:
@@ -237,6 +294,8 @@ def run_peer_paired_micro_pilot(
     total_cand_exc = 0
     depth_deltas_all: list[float] = []
 
+    unchanged_probe_seeds: list[int] = []
+
     def _fmt_row(role: str, sd: int) -> None:
         nonlocal target_evaluated, target_unchanged, probe_evaluated, probe_diverged
         nonlocal probe_improved, probe_regressed, net_wins, net_losses, net_ties
@@ -318,8 +377,9 @@ def run_peer_paired_micro_pilot(
                     guard_regressions.append(
                         f"seed={sd} (drift @ byte {div_byte}: Dlvl {b_d}->{c_d}, S {b_sc}->{c_sc}{exc_note})"
                     )
+                    div_trace = _format_divergence_ticks(cr, br, div_byte)
                     lines.append(
-                        f"  * GUARD seed={sd}: ⚠️ REGRESSION (DRIFT @ byte {div_byte} -> Dlvl {b_d}->{c_d}, S={b_sc}->{c_sc}, end={b_end}->{c_end}{exc_note})"
+                        f"  * GUARD seed={sd}: ⚠️ REGRESSION (DRIFT @ byte {div_byte} -> Dlvl {b_d}->{c_d}, S={b_sc}->{c_sc}, end={b_end}->{c_end}{exc_note}){div_trace}"
                     )
                 else:
                     lines.append(
@@ -347,12 +407,20 @@ def run_peer_paired_micro_pilot(
                 probe_improved += 1
             elif regressed:
                 probe_regressed += 1
-            status_tag = (
-                "✅ IMPROVED" if improved else ("⚠️ REGRESSED" if regressed else div_txt)
-            )
-            lines.append(
-                f"  * PROBE seed={sd}: {status_tag} (Dlvl {b_d}->{c_d}, S={b_sc}->{c_sc}, end={b_end}->{c_end}, search {b_srch:.1f}%->{c_srch:.1f}%{exc_note})"
-            )
+            if not improved and not regressed and div_byte is None:
+                unchanged_probe_seeds.append(sd)
+            else:
+                status_tag = (
+                    "✅ IMPROVED"
+                    if improved
+                    else ("⚠️ REGRESSED" if regressed else div_txt)
+                )
+                div_trace = (
+                    _format_divergence_ticks(cr, br, div_byte) if regressed else ""
+                )
+                lines.append(
+                    f"  * PROBE seed={sd}: {status_tag} (Dlvl {b_d}->{c_d}, S={b_sc}->{c_sc}, end={b_end}->{c_end}, search {b_srch:.1f}%->{c_srch:.1f}%{exc_note}){div_trace}"
+                )
         else:
             target_evaluated += 1
             if div_byte is None:
@@ -391,6 +459,10 @@ def run_peer_paired_micro_pilot(
         _fmt_row("TARGET", sd)
     for sd in probe_seeds:
         _fmt_row("PROBE", sd)
+    if unchanged_probe_seeds:
+        lines.append(
+            f"  * PROBE UNCHANGED (0-byte drift, {len(unchanged_probe_seeds)} seeds): {unchanged_probe_seeds}"
+        )
 
     if depth_deltas_all:
         avg_dd = sum(depth_deltas_all) / len(depth_deltas_all)

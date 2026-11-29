@@ -377,6 +377,37 @@ OPENAI_TOOL_SPECS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_run_state",
+            "description": (
+                "Replays a DuckDB `run_id` via NetHack C engine in ~15ms and renders the exact ASCII dungeon map, "
+                "blstats (Dlvl/HP/AC/XL/Turn/Hunger), visible monsters/items, inventory, exits, and recent messages "
+                "at `stagnation_onset` (default), `inflection`, `death`, or explicit `step_idx`."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "description": "The exact `run_id` from `champion_runs` / `runs` to inspect.",
+                    },
+                    "step_idx": {
+                        "type": "integer",
+                        "description": "Optional explicit 1-based step index to stop replay at (0 uses `at_event`).",
+                        "default": 0,
+                    },
+                    "at_event": {
+                        "type": "string",
+                        "description": "Target milestone event when `step_idx == 0`: `stagnation_onset` (default), `inflection`, or `death`.",
+                        "default": "stagnation_onset",
+                    },
+                },
+                "required": ["run_id"],
+            },
+        },
+    },
 ]
 
 

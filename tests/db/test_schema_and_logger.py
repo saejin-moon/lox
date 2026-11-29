@@ -1021,3 +1021,89 @@ def test_prune_old_telemetry_and_compact_db_cli(tmp_path):
         assert champ_cnt is not None and champ_cnt[0] == 1
     finally:
         con_chk.close()
+
+
+def test_save_runs_and_ticks_fresh_skip_and_champion_preservation(tmp_path):
+    """Verifies save_runs_and_ticks saves cleanly without redundant deletes on unique run_ids and prune_old_telemetry preserves champion_runs ticks."""
+    db_p = str(tmp_path / "logger_v5.duckdb")
+    init_db(db_p).close()
+    lg = BatchDatabaseLogger(db_path=db_p, max_tick_runs_per_batch=10, prune_ticks=True)
+
+    con = connect_db(db_p, read_only=False)
+    try:
+        con.execute(
+            "INSERT INTO batches (batch_id, generation, mode, hypothesis_passed) VALUES ('b_champ_old', 1, 'SWARM', TRUE)"
+        )
+        con.execute(
+            "INSERT INTO batches (batch_id, generation, mode, hypothesis_passed) VALUES ('b_champ_new', 20, 'SWARM', TRUE)"
+        )
+    finally:
+        con.close()
+
+    lg.save_runs_and_ticks(
+        batch_id="b_champ_old",
+        generation=1,
+        run_kind="champion",
+        peer_id="incumbent",
+        runs=[
+            {
+                "seed": 11,
+                "depth": 4,
+                "max_depth": 4,
+                "score": 500,
+                "turns": 300,
+                "end_reason": "killed",
+                "ticks": [
+                    {
+                        "step_idx": 1,
+                        "turn": 1,
+                        "depth": 1,
+                        "hp": 14,
+                        "max_hp": 14,
+                        "action_name": "E",
+                        "active_function": "explore",
+                    }
+                ],
+            }
+        ],
+        run_id_prefix="g1_champ",
+    )
+    lg.save_runs_and_ticks(
+        batch_id="b_champ_old",
+        generation=1,
+        run_kind="select",
+        peer_id="reactive_1",
+        runs=[
+            {
+                "seed": 12,
+                "depth": 2,
+                "max_depth": 2,
+                "score": 100,
+                "turns": 200,
+                "end_reason": "killed",
+                "ticks": [
+                    {
+                        "step_idx": 1,
+                        "turn": 1,
+                        "depth": 1,
+                        "hp": 14,
+                        "max_hp": 14,
+                        "action_name": "E",
+                        "active_function": "explore",
+                    }
+                ],
+            }
+        ],
+        run_id_prefix="g1_sel",
+    )
+
+    lg.prune_old_telemetry(current_generation=20, keep_generations=5)
+
+    con2 = connect_db(db_p, read_only=True)
+    try:
+        rids = {r[0] for r in con2.execute("SELECT run_id FROM ticks").fetchall()}
+        # Champion run from gen 1 MUST retain its ticks while old select ticks are pruned
+        assert any("g1_champ" in r for r in rids), rids
+        assert not any("g1_sel" in r for r in rids), rids
+    finally:
+        con2.close()

@@ -62,28 +62,44 @@ def _run_replay_and_frontier_checks(
     active_seed = int(seed)
     replay_summaries: list[str] = []
     try:
-        con_rep = connect_db(registry.db_path, read_only=True)
-        try:
-            fail_rows = con_rep.execute(
-                """
-                SELECT r.run_id, r.seed, r.end_reason, r.action_bytes
-                FROM runs r
-                WHERE octet_length(r.action_bytes) > 20
-                  AND COALESCE(r.is_shard, FALSE) = FALSE
-                  AND COALESCE(r.run_id, '') NOT LIKE 'shard_%'
-                  AND COALESCE(r.run_kind, 'champion') = 'champion'
-                  AND r.end_reason NOT IN ('ascended', 'max_steps')
-                  AND (
-                      NOT EXISTS (SELECT 1 FROM batches WHERE hypothesis_passed = TRUE OR batch_id LIKE '%_inc_%')
-                      OR r.batch_id LIKE '%_inc_%'
-                      OR EXISTS (SELECT 1 FROM batches b WHERE b.batch_id = r.batch_id AND b.hypothesis_passed = TRUE)
-                  )
-                ORDER BY r.generation DESC, r.turns DESC
-                LIMIT 2
-                """
-            ).fetchall()
-        finally:
-            con_rep.close()
+        cache_key = (
+            str(registry.db_path),
+            int(getattr(registry, "generation", 0) or 0),
+        )
+        cached_fail = getattr(registry, "_cached_fail_rows", None)
+        if (
+            isinstance(cached_fail, tuple)
+            and len(cached_fail) == 2
+            and cached_fail[0] == cache_key
+        ):
+            fail_rows = cached_fail[1]
+        else:
+            con_rep = connect_db(registry.db_path, read_only=True)
+            try:
+                fail_rows = con_rep.execute(
+                    """
+                    SELECT r.run_id, r.seed, r.end_reason, r.action_bytes
+                    FROM runs r
+                    WHERE octet_length(r.action_bytes) > 20
+                      AND COALESCE(r.is_shard, FALSE) = FALSE
+                      AND COALESCE(r.run_id, '') NOT LIKE 'shard_%'
+                      AND COALESCE(r.run_kind, 'champion') = 'champion'
+                      AND r.end_reason NOT IN ('ascended', 'max_steps')
+                      AND (
+                          NOT EXISTS (SELECT 1 FROM batches WHERE hypothesis_passed = TRUE OR batch_id LIKE '%_inc_%')
+                          OR r.batch_id LIKE '%_inc_%'
+                          OR EXISTS (SELECT 1 FROM batches b WHERE b.batch_id = r.batch_id AND b.hypothesis_passed = TRUE)
+                      )
+                    ORDER BY r.generation DESC, r.turns DESC
+                    LIMIT 2
+                    """
+                ).fetchall()
+            finally:
+                con_rep.close()
+            try:
+                registry._cached_fail_rows = (cache_key, fail_rows)
+            except Exception:
+                pass
         for f_rid, f_seed, f_end, f_bytes in fail_rows:
             r_buf = bytes(f_bytes or b"")
             if not r_buf:
@@ -310,6 +326,9 @@ def execute_dry_run_policy(
     registry.last_dry_run_mode = "check"
     registry.last_dry_run_passed = False
     registry.last_dry_run_diag = ""
+    if not smoke_only:
+        # Clear previous micro-pilot metrics so a failed/skipped second verify cannot inherit stale passing stats.
+        registry.last_peer_micro_pilot = None
 
     try:
         code, bundle_skills = unpack_xml_bundle(code)
@@ -413,7 +432,24 @@ def execute_dry_run_policy(
 
         compiled = compile_policy_package(spliced_policy, "", skills=cand_skills)
         validate_cross_module_contracts(spliced_policy, cand_skills)
-        pyright_errs = run_pyright_on_package(spliced_policy, cand_skills)
+        pyright_key = (
+            spliced_policy,
+            tuple((str(k), str(v)) for k, v in sorted(cand_skills.items())),
+        )
+        pyright_cache = getattr(registry, "_pyright_pkg_cache", None)
+        if isinstance(pyright_cache, dict) and pyright_key in pyright_cache:
+            pyright_errs = pyright_cache[pyright_key]
+        else:
+            pyright_errs = run_pyright_on_package(spliced_policy, cand_skills)
+            try:
+                if not isinstance(pyright_cache, dict):
+                    pyright_cache = {}
+                    registry._pyright_pkg_cache = pyright_cache
+                if len(pyright_cache) >= 8:
+                    pyright_cache.clear()
+                pyright_cache[pyright_key] = pyright_errs
+            except Exception:
+                pass
         if pyright_errs:
             registry.last_dry_run_diag = "PYRIGHT: " + " | ".join(pyright_errs[:4])
             return (
@@ -626,6 +662,29 @@ def execute_dry_run_policy(
                 skill_code=str(skill_code or ""),
                 skills_snapshot=dict(cand_skills),
             )
+            if has_replay:
+                disp_smoke = (
+                    last_live_state
+                    if (
+                        smoke_ended
+                        and int(getattr(state, "depth", 0) or 0) == 0
+                        and last_live_state is not None
+                    )
+                    else state
+                )
+                status_sfx = (
+                    f", Status=ENDED({smoke_end_reason})"
+                    if smoke_ended
+                    else ", Status=ALIVE"
+                )
+                return (
+                    f"Dry-Run Replay Check PASSED ({smoke_steps} steps from `{replay_run_id}`, seed={seed}).\n"
+                    f"- Final State: Dlvl={disp_smoke.depth}, Pos=({disp_smoke.y},{disp_smoke.x}), UniqueTiles={len(unique_positions)}, HP={disp_smoke.hp}/{disp_smoke.max_hp}, Turn={disp_smoke.turn}{status_sfx}\n"
+                    f"- Functions Called: {{{fn_summary}}}\n"
+                    f"- Action Breakdown: {{{act_counts}}}\n"
+                    f"- First 10 Actions: {sample_acts}{warn_block}",
+                    f"PASSED (replay {smoke_steps} steps)",
+                )
             return (
                 f"Dry-Run Smoke Check PASSED ({smoke_steps} steps on seed {seed}).{warn_block}",
                 "PASSED (smoke check)",

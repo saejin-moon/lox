@@ -12,6 +12,15 @@ import argparse
 import os
 import sys
 
+for _env_k in (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMBA_NUM_THREADS",
+    "RAYON_NUM_THREADS",
+):
+    os.environ.setdefault(_env_k, "1")
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from lox.db.schema import DEFAULT_DB_PATH
@@ -89,6 +98,20 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--meta-model",
+        default=None,
+        help=(
+            "LLM model identifier for the Chief Diagnostician (`SwarmDirectivePlanner`, "
+            "default: inherits `--model`)."
+        ),
+    )
+    parser.add_argument(
+        "--meta-turns",
+        type=int,
+        default=6,
+        help="Maximum read-only investigative tool turns for the Chief Diagnostician (default: 6).",
+    )
+    parser.add_argument(
         "--reasoning-effort",
         choices=["low", "medium", "high", "max", "none"],
         default="medium",
@@ -161,6 +184,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             if str(getattr(args, "provider", "openrouter")).lower() == "openrouter"
             else args.model
         )
+    if not getattr(args, "meta_model", None):
+        args.meta_model = args.model
     return args
 
 
@@ -189,7 +214,8 @@ def main() -> None:
     ui.header("LOX Peer Swarm Synthesis Engine (Layout A: 2 Reactive + 2 Proactive)")
     ui.info(
         f"Config: {args.generations} generations | {args.workers} workers | "
-        f"{args.turns_per_worker} turns/worker | Provider: {args.provider} ({args.model}, P2 expert: {args.expert_model})"
+        f"{args.turns_per_worker} turns/worker | Provider: {args.provider} "
+        f"({args.model}, meta: {args.meta_model}@{args.meta_turns}t, P2 expert: {args.expert_model})"
     )
 
     orchestrator = SwarmCampaignOrchestrator(
@@ -206,6 +232,8 @@ def main() -> None:
         reasoning_effort=args.reasoning_effort,
         routing=args.routing,
         expert_model=args.expert_model,
+        meta_model=args.meta_model,
+        meta_turns=args.meta_turns,
         race_seeds=args.race_seeds,
         scenario_gate=args.scenario_gate,
         prune_ticks=args.prune_ticks,

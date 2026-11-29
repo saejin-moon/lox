@@ -148,7 +148,18 @@ def exact_sign_permutation_p(
     if n_z == 0:
         return 1.0, 0, 0, ties
 
-    obs_sum = float(np.sum(nz))
+    # Symmetric 95% magnitude winsorization for n_z >= 20: strictly sign-flip equivariant
+    # (preserving exact finite-sample randomization Type-I error <= alpha under symmetric nulls)
+    # while preventing a single freak +15 outlier from dominating permutation sums.
+    work_nz = nz
+    if n_z >= 20:
+        k_w = int(math.floor(n_z * 0.05))
+        if k_w >= 1 and 2 * k_w < n_z:
+            mags = np.abs(nz)
+            cap = float(np.sort(mags)[-1 - k_w])
+            work_nz = np.sign(nz) * np.minimum(mags, cap)
+
+    obs_sum = float(np.sum(work_nz))
     if obs_sum <= 0.0:
         # Fast-path for non-positive mean: still compute exact/MC p for reporting
         pass
@@ -159,13 +170,13 @@ def exact_sign_permutation_p(
             >> np.arange(n_z, dtype=np.uint32)
         ) & 1
         signs = bits.astype(np.float64) * 2.0 - 1.0
-        perm_sums = signs @ nz
+        perm_sums = signs @ work_nz
         p_val = float(np.mean(perm_sums >= obs_sum - 1e-12))
         return p_val, wins, losses, ties
 
     rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
     signs = rng.choice((-1.0, 1.0), size=(int(n_perms), n_z))
-    perm_sums = signs @ nz
+    perm_sums = signs @ work_nz
     ge_cnt = int(np.sum(perm_sums >= obs_sum - 1e-12))
     p_val = float((1 + ge_cnt) / (1 + int(n_perms)))
     return p_val, wins, losses, ties
@@ -204,7 +215,12 @@ def sparse_winsorized_stats(
     n_z = len(nz)
     if n_z == 0:
         return 0.0, 0.0
-    k = int(math.floor(n_z * max(0.0, min(0.25, float(pct)))))
+    eff_pct = max(0.0, min(0.25, float(pct)))
+    k = (
+        max(1, int(math.floor(n_z * eff_pct)))
+        if (eff_pct > 0.0 and n_z >= 10)
+        else int(math.floor(n_z * eff_pct))
+    )
     w_nz = nz.copy()
     if k > 0 and 2 * k < n_z:
         w_nz[:k] = w_nz[k]
@@ -555,6 +571,11 @@ def evaluate_tournament_pair(
             "hw_worsened": 0,
             "hw_improved": 0,
             "hw_mcnemar_p": 1.0,
+            "esc_worsened": 0,
+            "esc_improved": 0,
+            "esc_mcnemar_p": 1.0,
+            "max_cand_ep_esc": 0,
+            "max_inc_ep_esc": 0,
             "ci_lower": 0.0,
             "ci_upper": 0.0,
             "wilcoxon_p": 1.0,
@@ -617,6 +638,30 @@ def evaluate_tournament_pair(
     else:
         hw_mcnemar_p = 1.0
 
+    esc_worsened = 0
+    esc_improved = 0
+    max_cand_ep_esc = 0
+    max_inc_ep_esc = 0
+    for c_row, i_row in paired_rows:
+        ce = int(c_row.get("auto_esc_count", 0) or 0)
+        ie = int(i_row.get("auto_esc_count", 0) or 0)
+        if ce > max_cand_ep_esc:
+            max_cand_ep_esc = ce
+        if ie > max_inc_ep_esc:
+            max_inc_ep_esc = ie
+        if ce > 0 and ie == 0:
+            esc_worsened += 1
+        elif ie > 0 and ce == 0:
+            esc_improved += 1
+    esc_disc = esc_worsened + esc_improved
+    if esc_disc > 0 and esc_worsened > 0:
+        esc_mcnemar_p = float(
+            sum(math.comb(esc_disc, k) for k in range(esc_worsened, esc_disc + 1))
+            / (1 << esc_disc)
+        )
+    else:
+        esc_mcnemar_p = 1.0
+
     win_d, win_se = sparse_winsorized_stats(arr, pct=0.05)
     lcb_score = win_d - 0.5 * win_se
     frac_changed = float((wins + losses) / max(1, len(deltas)))
@@ -636,6 +681,11 @@ def evaluate_tournament_pair(
         "hw_worsened": hw_worsened,
         "hw_improved": hw_improved,
         "hw_mcnemar_p": float(hw_mcnemar_p),
+        "esc_worsened": esc_worsened,
+        "esc_improved": esc_improved,
+        "esc_mcnemar_p": float(esc_mcnemar_p),
+        "max_cand_ep_esc": max_cand_ep_esc,
+        "max_inc_ep_esc": max_inc_ep_esc,
         "ci_lower": round(ci_low, 4),
         "ci_upper": round(ci_high, 4),
         "wilcoxon_p": float(p_wilc),

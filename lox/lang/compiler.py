@@ -105,6 +105,9 @@ def _is_forbidden_attr(obj: Any, name: Any) -> bool:
     return False
 
 
+_TRACER_PUBLIC_ATTRS: frozenset[str] = frozenset(_TracerProxy.__slots__)
+
+
 def _safe_getattr(obj: Any, name: str, *default: Any) -> Any:
     if _is_forbidden_attr(obj, name):
         raise AttributeError(
@@ -112,7 +115,7 @@ def _safe_getattr(obj: Any, name: str, *default: Any) -> Any:
         )
     if (
         isinstance(obj, (_TracerProxy, ExecutionTracer))
-        and name not in _TracerProxy.__slots__
+        and name not in _TRACER_PUBLIC_ATTRS
     ):
         raise AttributeError(
             f"Access to internal tracer attribute '{name}' is forbidden in policy sandbox."
@@ -137,7 +140,7 @@ def _safe_hasattr(obj: Any, name: str) -> bool:
         return False
     if (
         isinstance(obj, (_TracerProxy, ExecutionTracer))
-        and name not in _TracerProxy.__slots__
+        and name not in _TRACER_PUBLIC_ATTRS
     ):
         return False
     return hasattr(obj, name)

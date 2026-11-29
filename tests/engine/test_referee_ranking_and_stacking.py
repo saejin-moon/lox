@@ -918,7 +918,7 @@ def test_plateau_fixes_gate_telemetry_and_probes(tmp_path):
     mp_out = reg._run_peer_paired_micro_pilot(base_pol, {})
     assert "GUARD seed=10: ZERO DRIFT" in mp_out
     assert "TARGET seed=20: ✅ RESCUED/IMPROVED" in mp_out
-    assert "PROBE seed=5000010: UNCHANGED" in mp_out
+    assert "PROBE UNCHANGED" in mp_out and "5000010" in mp_out
     assert "DEAD-PATCH WARNING" not in mp_out
 
 

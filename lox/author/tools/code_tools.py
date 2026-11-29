@@ -82,8 +82,24 @@ def merge_skill_module_update(existing_src: str, candidate_src: str) -> str:
         if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name)
     }
     first_line = cand.splitlines()[0].strip().lower() if cand.splitlines() else ""
-    if first_line.startswith("# replace") or first_line.startswith("# full replace"):
-        return cand
+    is_explicit_full_replace = bool(
+        re.match(
+            r"^#\s*(?:full[-_ ]replace|replace[-_ ]module|replace[-_ ]file|overwrite)\s*:?\s*$",
+            first_line,
+        )
+        or first_line == "# replace"
+    )
+    if is_explicit_full_replace:
+        # Guard against accidentally wiping imports & existing symbols with a tiny snippet
+        if (
+            ex_has_imports
+            and not ca_has_imports
+            and len(ex_defs) >= 2
+            and len(ca_defs) < len(ex_defs)
+        ) or (not ca_defs and not ca_assigns and (ex_defs or ex_assigns)):
+            is_explicit_full_replace = False
+        else:
+            return cand
     looks_patch_comment = (
         first_line.startswith("# patch")
         or "other functions unchanged" in cand[:300].lower()
@@ -100,6 +116,11 @@ def merge_skill_module_update(existing_src: str, candidate_src: str) -> str:
         and not dropped_most_defs
         and (
             (ca_has_docstring and len(ca_defs) >= 2 and not (ca_defs < ex_defs))
+            or (
+                ca_has_imports
+                and ca_has_docstring
+                and len(ca_defs) >= max(2, len(ex_defs) // 2)
+            )
             or (
                 len(ca_defs) >= max(2, len(ex_defs) - 1)
                 and (ca_has_docstring or not (ca_defs < ex_defs))
@@ -513,8 +534,216 @@ class CodeToolsMixin:
                             pass
         return files
 
+    @staticmethod
+    def _analyze_workspace_ast(
+        sources: list[tuple[str, str]],
+    ) -> dict[str, Any]:
+        """Builds AST call-graph edges (`callers`/`callees`), `register_goal` metadata, and `ws.domain` key footprints."""
+        import_aliases: dict[str, dict[str, str]] = {}
+        local_defs: dict[str, set[str]] = {}
+        cls_methods: dict[str, dict[str, set[str]]] = {}
+        goals_found: list[dict[str, Any]] = []
+        domains_found: dict[str, dict[str, Any]] = {}
+        domain_vars_by_scope: dict[tuple[str, str], dict[str, str]] = {}
+        raw_calls: list[tuple[str, str, str, str]] = []
+
+        for rel_path, src in sources:
+            mod_name = rel_path.removesuffix(".py").replace("/", ".")
+            try:
+                tree = ast.parse(src)
+            except SyntaxError:
+                continue
+            aliases: dict[str, str] = {}
+            defs: set[str] = set()
+            cmeths: dict[str, set[str]] = {}
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    for al in node.names:
+                        as_n = str(al.asname or al.name.split(".")[0])
+                        aliases[as_n] = str(al.name)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    for al in node.names:
+                        if al.name == "*":
+                            continue
+                        as_n = str(al.asname or al.name)
+                        aliases[as_n] = f"{node.module}.{al.name}"
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    defs.add(node.name)
+                elif isinstance(node, ast.ClassDef):
+                    cmeths[node.name] = {
+                        sub.name
+                        for sub in node.body
+                        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    }
+            import_aliases[rel_path] = aliases
+            local_defs[mod_name] = defs
+            cls_methods[mod_name] = cmeths
+
+            def _scan_fn(fn_node: ast.AST, caller_qname: str) -> None:
+                dom_vars = domain_vars_by_scope.setdefault((rel_path, caller_qname), {})
+                for sub in ast.walk(fn_node):
+                    if isinstance(sub, ast.Assign):
+                        if (
+                            isinstance(sub.value, ast.Call)
+                            and isinstance(sub.value.func, ast.Attribute)
+                            and sub.value.func.attr == "domain"
+                            and sub.value.args
+                            and isinstance(sub.value.args[0], ast.Constant)
+                        ):
+                            dn = str(sub.value.args[0].value)
+                            for tgt in sub.targets:
+                                if isinstance(tgt, ast.Name):
+                                    dom_vars[tgt.id] = dn
+                    elif isinstance(sub, ast.Call):
+                        fn_nm = ""
+                        base_obj = ""
+                        if isinstance(sub.func, ast.Name):
+                            fn_nm = sub.func.id
+                        elif isinstance(sub.func, ast.Attribute):
+                            fn_nm = sub.func.attr
+                            if isinstance(sub.func.value, ast.Name):
+                                base_obj = sub.func.value.id
+                        if fn_nm == "register_goal":
+                            g_name = ""
+                            prio = "50"
+                            preempt = "False"
+                            if sub.args and isinstance(sub.args[0], ast.Constant):
+                                g_name = str(sub.args[0].value)
+                            for kw in sub.keywords:
+                                if kw.arg == "name" and isinstance(
+                                    kw.value, ast.Constant
+                                ):
+                                    g_name = str(kw.value.value)
+                                elif kw.arg == "priority" and isinstance(
+                                    kw.value, ast.Constant
+                                ):
+                                    prio = str(kw.value.value)
+                                elif kw.arg == "preempt":
+                                    if isinstance(kw.value, ast.Constant):
+                                        preempt = str(bool(kw.value.value))
+                                    else:
+                                        preempt = "dynamic"
+                            if g_name:
+                                goals_found.append(
+                                    {
+                                        "priority": prio,
+                                        "preempt": preempt,
+                                        "name": g_name,
+                                        "line": int(getattr(sub, "lineno", 1)),
+                                        "file": rel_path,
+                                    }
+                                )
+                        elif (
+                            fn_nm == "domain"
+                            and sub.args
+                            and isinstance(sub.args[0], ast.Constant)
+                        ):
+                            d_name = str(sub.args[0].value)
+                            cls_nm = ""
+                            if len(sub.args) >= 2:
+                                a1 = sub.args[1]
+                                cls_nm = (
+                                    a1.id
+                                    if isinstance(a1, ast.Name)
+                                    else (
+                                        a1.attr if isinstance(a1, ast.Attribute) else ""
+                                    )
+                                )
+                            entry = domains_found.setdefault(
+                                d_name,
+                                {
+                                    "class": cls_nm,
+                                    "sites": set(),
+                                    "reads": set(),
+                                    "writes": set(),
+                                },
+                            )
+                            if cls_nm and not entry["class"]:
+                                entry["class"] = cls_nm
+                            entry["sites"].add(
+                                f"{rel_path}:{getattr(sub, 'lineno', 1)}"
+                            )
+                        elif (
+                            base_obj in ("ws", "state", "bb", "blackboard")
+                            and fn_nm in ("get", "set", "increment", "append_hist")
+                            and sub.args
+                            and isinstance(sub.args[0], ast.Constant)
+                        ):
+                            k_str = str(sub.args[0].value)
+                            entry = domains_found.setdefault(
+                                "blackboard.kv",
+                                {
+                                    "class": "dict",
+                                    "sites": set(),
+                                    "reads": set(),
+                                    "writes": set(),
+                                },
+                            )
+                            if fn_nm == "get":
+                                entry["reads"].add(k_str)
+                            else:
+                                entry["writes"].add(k_str)
+                        if fn_nm and not fn_nm.startswith("__"):
+                            raw_calls.append((rel_path, caller_qname, fn_nm, base_obj))
+                for sub in ast.walk(fn_node):
+                    if isinstance(sub, ast.Attribute) and isinstance(
+                        sub.value, ast.Name
+                    ):
+                        dn = dom_vars.get(sub.value.id)
+                        if dn and dn in domains_found:
+                            if isinstance(sub.ctx, (ast.Store, ast.Del)):
+                                domains_found[dn]["writes"].add(sub.attr)
+                            else:
+                                domains_found[dn]["reads"].add(sub.attr)
+
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    _scan_fn(node, f"{mod_name}.{node.name}")
+                elif isinstance(node, ast.ClassDef):
+                    for sub in node.body:
+                        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            _scan_fn(sub, f"{mod_name}.{node.name}.{sub.name}")
+                elif isinstance(node, ast.Expr):
+                    _scan_fn(node, f"{mod_name}.<module>")
+
+        callees: dict[str, set[str]] = {}
+        callers: dict[str, set[str]] = {}
+        for rel_path, caller_q, fn_nm, base_obj in raw_calls:
+            caller_mod = rel_path.removesuffix(".py").replace("/", ".")
+            aliases = import_aliases.get(rel_path, {})
+            resolved = ""
+            if base_obj == "self":
+                parts = caller_q.rsplit(".", 2)
+                if len(parts) == 3 and fn_nm in cls_methods.get(parts[0], {}).get(
+                    parts[1], set()
+                ):
+                    resolved = f"{parts[0]}.{parts[1]}.{fn_nm}"
+            elif base_obj and base_obj in aliases:
+                imp_t = aliases[base_obj]
+                if fn_nm in local_defs.get(imp_t, set()):
+                    resolved = f"{imp_t}.{fn_nm}"
+            elif not base_obj:
+                if fn_nm in local_defs.get(caller_mod, set()):
+                    resolved = f"{caller_mod}.{fn_nm}"
+                elif fn_nm in aliases:
+                    imp_t = aliases[fn_nm]
+                    imp_mod = imp_t.rsplit(".", 1)[0] if "." in imp_t else ""
+                    imp_fn = imp_t.rsplit(".", 1)[-1]
+                    if imp_fn in local_defs.get(imp_mod, set()):
+                        resolved = imp_t
+            if resolved and resolved != caller_q:
+                callees.setdefault(caller_q, set()).add(resolved)
+                callers.setdefault(resolved, set()).add(caller_q)
+
+        return {
+            "goals": goals_found,
+            "domains": domains_found,
+            "callees": callees,
+            "callers": callers,
+        }
+
     def read_symbol(self, qualified_name: str) -> tuple[str, str]:
-        """Reads an exact top-level function, class, or `Class.method` AST definition with line numbers."""
+        """Reads an exact top-level function, class, or `Class.method` AST definition with line numbers & call edges."""
         q = str(qualified_name or "").strip()
         if not q:
             return "Error: `qualified_name` must be non-empty.", "error"
@@ -556,9 +785,24 @@ class CodeToolsMixin:
             .removesuffix(".py")
             .replace(".", "/")
         )
+        ws_ast = self._analyze_workspace_ast(sources)
+        callers_map: dict[str, set[str]] = ws_ast["callers"]
+        callees_map: dict[str, set[str]] = ws_ast["callees"]
+
+        def _fmt_edges(sym_qname: str) -> str:
+            c_in = sorted(callers_map.get(sym_qname, set()))[:8]
+            c_out = sorted(callees_map.get(sym_qname, set()))[:8]
+            parts_e: list[str] = []
+            if c_in:
+                parts_e.append(f"Callers: {', '.join(c_in)}")
+            if c_out:
+                parts_e.append(f"Callees: {', '.join(c_out)}")
+            return ("\n" + "\n".join(parts_e)) if parts_e else ""
+
         matches: list[str] = []
         for rel_path, src in sources:
             rel_key = rel_path.removeprefix("skills/").removesuffix(".py")
+            mod_q = rel_path.removesuffix(".py").replace("/", ".")
             if mod_hint_norm and mod_hint_norm not in (rel_key, rel_path):
                 continue
             try:
@@ -582,8 +826,9 @@ class CodeToolsMixin:
                             body = "\n".join(
                                 f"{i}: {src_lines[i - 1]}" for i in range(s_l, e_l + 1)
                             )
+                            edges_s = _fmt_edges(f"{mod_q}.{cls_hint}.{sym_name}")
                             matches.append(
-                                f"### {rel_path}:{s_l}-{e_l} (`{cls_hint}.{sym_name}`)\n{body}"
+                                f"### {rel_path}:{s_l}-{e_l} (`{cls_hint}.{sym_name}`)\n{body}{edges_s}"
                             )
                 elif (
                     not cls_hint
@@ -597,7 +842,10 @@ class CodeToolsMixin:
                     body = "\n".join(
                         f"{i}: {src_lines[i - 1]}" for i in range(s_l, e_l + 1)
                     )
-                    matches.append(f"### {rel_path}:{s_l}-{e_l} (`{sym_name}`)\n{body}")
+                    edges_s = _fmt_edges(f"{mod_q}.{sym_name}")
+                    matches.append(
+                        f"### {rel_path}:{s_l}-{e_l} (`{sym_name}`)\n{body}{edges_s}"
+                    )
         if not matches:
             return f"Symbol `{q}` not found in `policy.py` or `skills/`.", "not_found"
         return "\n\n".join(matches[:4]), f"{len(matches)} match(es)"
@@ -655,70 +903,15 @@ class CodeToolsMixin:
         return "\n".join(shown), f"{len(hits)} matches"
 
     def architecture_map(self) -> tuple[str, str]:
-        """AST-indexed map of `register_goal(...)` GoalSpec handlers, `ws.domain(...)` typed states, and module LOC."""
-        goals_found: list[tuple[str, str, int, str]] = []
-        domains_found: dict[str, dict[str, Any]] = {}
-        module_summary: list[str] = []
-
-        for rel_path, src in self._iter_workspace_sources():
-            loc = len(src.splitlines())
-            module_summary.append(f"  - `{rel_path}` ({loc} LOC)")
-            try:
-                tree = ast.parse(src)
-            except SyntaxError:
-                continue
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Call):
-                    fn_nm = (
-                        node.func.id
-                        if isinstance(node.func, ast.Name)
-                        else (
-                            node.func.attr
-                            if isinstance(node.func, ast.Attribute)
-                            else ""
-                        )
-                    )
-                    if fn_nm == "register_goal":
-                        g_name = ""
-                        prio = "50"
-                        if node.args and isinstance(node.args[0], ast.Constant):
-                            g_name = str(node.args[0].value)
-                        for kw in node.keywords:
-                            if kw.arg == "name" and isinstance(kw.value, ast.Constant):
-                                g_name = str(kw.value.value)
-                            elif kw.arg == "priority" and isinstance(
-                                kw.value, ast.Constant
-                            ):
-                                prio = str(kw.value.value)
-                        if g_name:
-                            goals_found.append(
-                                (
-                                    prio,
-                                    g_name,
-                                    int(getattr(node, "lineno", 1)),
-                                    rel_path,
-                                )
-                            )
-                    elif (
-                        fn_nm == "domain"
-                        and node.args
-                        and isinstance(node.args[0], ast.Constant)
-                    ):
-                        d_name = str(node.args[0].value)
-                        cls_nm = ""
-                        if len(node.args) >= 2:
-                            a1 = node.args[1]
-                            cls_nm = (
-                                a1.id
-                                if isinstance(a1, ast.Name)
-                                else (a1.attr if isinstance(a1, ast.Attribute) else "")
-                            )
-                        entry = domains_found.setdefault(
-                            d_name, {"class": cls_nm, "sites": set()}
-                        )
-                        if cls_nm and not entry["class"]:
-                            entry["class"] = cls_nm
-                        entry["sites"].add(f"{rel_path}:{getattr(node, 'lineno', 1)}")
+        """AST-indexed map of modules, `register_goal(...)` (with `preempt`), `ws.domain(...)` key read/writes, and call graph."""
+        sources = self._iter_workspace_sources()
+        module_summary = [
+            f"  - `{rp}` ({len(src.splitlines())} LOC)" for rp, src in sources
+        ]
+        ws_ast = self._analyze_workspace_ast(sources)
+        goals_found: list[dict[str, Any]] = ws_ast["goals"]
+        domains_found: dict[str, dict[str, Any]] = ws_ast["domains"]
+        callees_map: dict[str, set[str]] = ws_ast["callees"]
 
         lines: list[str] = ["### Architecture Map (Option A)"]
         lines.append(f"**Modules ({len(module_summary)}):**")
@@ -727,21 +920,51 @@ class CodeToolsMixin:
             lines.append(f"  ... (+{len(module_summary) - 40} more)")
         lines.append(f"\n**Registered Goals ({len(goals_found)}):**")
         if goals_found:
-            for prio, g_name, ln, rp in sorted(
+            for g in sorted(
                 goals_found,
-                key=lambda t: (int(t[0]) if t[0].lstrip("-").isdigit() else 999, t[1]),
+                key=lambda d: (
+                    int(d["priority"])
+                    if str(d["priority"]).lstrip("-").isdigit()
+                    else 999,
+                    d["name"],
+                ),
             ):
-                lines.append(f"  - prio={prio} `{g_name}` @ `{rp}:{ln}`")
+                lines.append(
+                    f"  - prio={g['priority']} `{g['name']}` (preempt={g['preempt']}) @ `{g['file']}:{g['line']}`"
+                )
         else:
             lines.append("  (none registered yet via `register_goal(...)`)")
-        lines.append(f"\n**Typed `ws.domain(...)` Sub-States ({len(domains_found)}):**")
+        lines.append(
+            f"\n**Typed `ws.domain(...)` & Blackboard Key Footprints ({len(domains_found)}):**"
+        )
         if domains_found:
             for d_name, info in sorted(domains_found.items()):
                 cls_lbl = info["class"] or "?"
-                sites = ", ".join(sorted(info["sites"])[:5])
-                lines.append(f"  - `{d_name}` ({cls_lbl}) used at [{sites}]")
+                sites = ", ".join(sorted(info["sites"])[:4])
+                r_keys = sorted(info.get("reads") or ())[:6]
+                w_keys = sorted(info.get("writes") or ())[:6]
+                rw_parts: list[str] = []
+                if w_keys:
+                    rw_parts.append(f"writes={{{', '.join(w_keys)}}}")
+                if r_keys:
+                    rw_parts.append(f"reads={{{', '.join(r_keys)}}}")
+                rw_s = (" | " + "; ".join(rw_parts)) if rw_parts else ""
+                lines.append(f"  - `{d_name}` ({cls_lbl}) @ [{sites}]{rw_s}")
         else:
             lines.append("  (none registered yet)")
+        lines.append(f"\n**Execution Call Graph ({len(callees_map)} callers):**")
+        if callees_map:
+            ordered_callers = sorted(
+                callees_map.keys(),
+                key=lambda k: (0 if k.startswith("policy.") else 1, k),
+            )
+            for clr in ordered_callers[:20]:
+                callees_s = ", ".join(sorted(callees_map[clr])[:6])
+                lines.append(f"  - `{clr}` -> [{callees_s}]")
+            if len(ordered_callers) > 20:
+                lines.append(f"  ... (+{len(ordered_callers) - 20} more callers)")
+        else:
+            lines.append("  (flat module without cross-function calls)")
         return "\n".join(
             lines
         ), f"{len(goals_found)} goals, {len(domains_found)} domains"

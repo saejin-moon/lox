@@ -460,6 +460,10 @@ CREATE TABLE IF NOT EXISTS proactive_branches (
     capabilities_added_json TEXT DEFAULT '[]',
     last_avg_depth DOUBLE DEFAULT 0.0,
     last_winsor_delta DOUBLE DEFAULT 0.0,
+    best_policy_code TEXT DEFAULT '',
+    best_skills_json TEXT DEFAULT '{}',
+    best_winsor_delta DOUBLE DEFAULT 0.0,
+    inc_skips INTEGER DEFAULT 0,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -796,6 +800,26 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> duckdb.DuckDBPyConnection:
                             )
                         except Exception:
                             pass
+            if "proactive_branches" in tables:
+                cols_pb = [
+                    r[1]
+                    for r in con.execute(
+                        "PRAGMA table_info('proactive_branches')"
+                    ).fetchall()
+                ]
+                for c_name, c_typ in [
+                    ("best_policy_code", "TEXT DEFAULT ''"),
+                    ("best_skills_json", "TEXT DEFAULT '{}'"),
+                    ("best_winsor_delta", "DOUBLE DEFAULT 0.0"),
+                    ("inc_skips", "INTEGER DEFAULT 0"),
+                ]:
+                    if c_name not in cols_pb:
+                        try:
+                            con.execute(
+                                f"ALTER TABLE proactive_branches ADD COLUMN {c_name} {c_typ}"
+                            )
+                        except Exception:
+                            pass
         except Exception as mig_exc:
             _LOG.warning("DuckDB schema migration notice for %s: %s", db_path, mig_exc)
         con.execute(SCHEMA_SQL)
@@ -887,7 +911,7 @@ def get_schema_markdown(
                 f"- `theories`: {_fmt_cols('theories')}.",
                 f"- `tournament_attempts`: {_fmt_cols('tournament_attempts')}.",
                 f"- `stepping_stones`: {_fmt_cols('stepping_stones', {'policy_code', 'skills_json'})}.",
-                f"- `proactive_branches`: {_fmt_cols('proactive_branches', {'policy_code', 'skills_json'})}.",
+                f"- `proactive_branches`: {_fmt_cols('proactive_branches', {'policy_code', 'skills_json', 'best_policy_code', 'best_skills_json'})}.",
                 f"- `expert_runs`: {_fmt_cols('expert_runs')}.",
                 f"- `expert_ticks`: {_fmt_cols('expert_ticks')}.",
             ]

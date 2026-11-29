@@ -96,7 +96,9 @@ class SwarmReferee:
             c
             for c in survivors
             if not c.clobbers_protected
-            or float(c.sandbox_metrics.get("guard_depth_delta", 0.0)) > 0.0
+            or str(getattr(c, "track", "") or "")
+            in ("proactive_capability", "proactive_branch")
+            or float(c.sandbox_metrics.get("guard_depth_delta", 0.0)) >= 0.0
         ]
         pool = safe_survivors if safe_survivors else survivors
 
@@ -762,8 +764,27 @@ class SwarmReferee:
                             continue
                         sel_seen_fps.add(stk_fp)
                         stack_cands.append(cand_stack)
-                        stack_parent_p[cand_stack.peer_id] = min(pa, pb)
-                        stack_top_parent[cand_stack.peer_id] = (top_a, st_a, pr_a, pa)
+                        if pb < pa:
+                            par_best, par_st_best, par_pr_best, par_p_best = (
+                                top_b,
+                                _st_b,
+                                pr_b,
+                                pb,
+                            )
+                        else:
+                            par_best, par_st_best, par_pr_best, par_p_best = (
+                                top_a,
+                                st_a,
+                                pr_a,
+                                pa,
+                            )
+                        stack_parent_p[cand_stack.peer_id] = par_p_best
+                        stack_top_parent[cand_stack.peer_id] = (
+                            par_best,
+                            par_st_best,
+                            par_pr_best,
+                            par_p_best,
+                        )
                 if stack_cands:
                     stk_batches = _run_batch_slice(
                         [
@@ -878,8 +899,9 @@ class SwarmReferee:
                 )
                 if inc_fp:
                     rej_set = self._rejected_fingerprints.setdefault(inc_fp, set())
-                    for c, _be, _st, _pr, _s_ok, _sr in sel_entries:
-                        rej_set.add(_package_fingerprint(c.policy_code, c.skills))
+                    for c, _be, _st, pr, s_ok, _sr in sel_entries:
+                        if not s_ok or not _has_positive_dominance(pr):
+                            rej_set.add(_package_fingerprint(c.policy_code, c.skills))
 
                 attempts_summary: list[dict[str, Any]] = []
                 seen_ids: set[str] = set()
@@ -1044,10 +1066,34 @@ class SwarmReferee:
             )
 
             # O'Brien-Fleming 2-Look + Pure-Depth & Sparse-Surgical Stage-3b Confirmation (`ext_n = len(s_confirm)`)
+            # FWER budget is strictly split BEFORE Look 1:
+            #  - Non-fallback path: OBF 2-look `(0.028, 0.031)` -> `FWER <= 0.05`.
+            #  - Stack with fallback-eligible parent: split `0.025` for stack (`OBF (0.014, 0.016)`)
+            #    and `0.025` for parent fallback -> combined `FWER <= 0.05`.
             base_conf_eval = best_eval
             base_conf_stats = best_stats
             base_conf_inc_eval = inc_batch_eval
             base_conf_inc_stats = inc_stats
+            fb_info = stack_top_parent.get(best_cand.peer_id)
+            fb_eligible = False
+            if has_base and fb_info is not None:
+                fb_cand_pre, fb_sel_st_pre, fb_sel_pr_pre, fb_sel_p_pre = fb_info
+                fb_sel_safe_pre = _passes_safety_invariants(
+                    fb_sel_st_pre,
+                    sel_inc_stats,
+                    has_base=True,
+                    pair_stats=fb_sel_pr_pre,
+                    stage="confirm",
+                )[0]
+                fb_eligible = bool(
+                    fb_sel_safe_pre
+                    and _has_positive_dominance(fb_sel_pr_pre)
+                    and fb_sel_p_pre < 0.10
+                )
+            obf_a1 = 0.014 if fb_eligible else 0.028
+            obf_a2 = 0.016 if fb_eligible else 0.031
+            single_look_a = 0.025 if fb_eligible else 0.05
+
             if has_base and len(s_confirm) >= 32:
                 beats_incumbent, guard_ok, best_rej_reason, eff_a1 = (
                     _evaluate_confirmation(
@@ -1055,7 +1101,7 @@ class SwarmReferee:
                         best_pair,
                         inc_stats,
                         has_base=True,
-                        alpha_cutoff=0.030,
+                        alpha_cutoff=obf_a1,
                     )
                 )
                 look1_p = opt_float(best_pair, "sign_perm_p", 1.0)
@@ -1064,7 +1110,9 @@ class SwarmReferee:
                 l1_dec = l1_wins + l1_losses
                 in_obf_band = eff_a1 <= look1_p < 0.18
                 in_sparse_trigger_band = (
-                    l1_wins >= 2 and l1_dec < 16 and (l1_wins / max(1, l1_dec)) >= 0.65
+                    l1_wins >= 2
+                    and l1_dec < max(16, len(s_confirm) // 6)
+                    and (l1_wins / max(1, l1_dec)) >= 0.65
                 )
                 in_depth_trigger_band = False
                 if not in_obf_band and not in_sparse_trigger_band and inc_runs_conf:
@@ -1166,7 +1214,7 @@ class SwarmReferee:
                             pooled_pair,
                             pooled_inc_stats,
                             has_base=True,
-                            alpha_cutoff=0.032,
+                            alpha_cutoff=obf_a2,
                         )
                     )
                     best_eval = pooled_cand_eval
@@ -1184,7 +1232,7 @@ class SwarmReferee:
                     best_pair,
                     inc_stats,
                     has_base=has_base,
-                    alpha_cutoff=0.05,
+                    alpha_cutoff=single_look_a,
                 )
 
             if beats_incumbent and not _run_scenario_gate(best_cand):
@@ -1192,81 +1240,93 @@ class SwarmReferee:
                 guard_ok = False
                 best_rej_reason = "scenario_gate_failed"
 
+            conf_results_by_pid: dict[
+                str, tuple[dict[str, Any], dict[str, Any], BatchEvaluation, bool, str]
+            ] = {
+                best_cand.peer_id: (
+                    best_stats,
+                    dict(best_pair),
+                    best_eval,
+                    beats_incumbent,
+                    "promoted" if beats_incumbent else best_rej_reason,
+                )
+            }
+
             # Bonferroni-split parent fallback (`alpha = 0.025`, preserving `FWER <= 0.05`) if a stack loses S_confirm
             fallback_promoted_note = ""
             if (
                 not beats_incumbent
                 and has_base
-                and best_cand.peer_id in stack_top_parent
+                and fb_eligible
+                and fb_info is not None
                 and base_conf_inc_eval is not None
             ):
-                fb_cand, fb_sel_st, fb_sel_pr, fb_sel_p = stack_top_parent[
-                    best_cand.peer_id
-                ]
-                fb_sel_safe = _passes_safety_invariants(
-                    fb_sel_st,
-                    sel_inc_stats,
-                    has_base=True,
-                    pair_stats=fb_sel_pr,
-                    stage="confirm",
-                )[0]
-                if (
-                    fb_sel_safe
-                    and _has_positive_dominance(fb_sel_pr)
-                    and fb_sel_p < 0.10
-                ):
-                    fb_batches = _run_batch_slice(
-                        [
-                            (
-                                fb_cand.peer_id,
-                                fb_cand.policy_code,
-                                fb_cand.skills,
-                                fb_cand,
-                                True,
-                            )
-                        ],
-                        s_confirm,
-                        "conf_fb_",
-                    )
-                    fb_eval = fb_batches.get(fb_cand.peer_id)
-                    if fb_eval is not None:
-                        fb_st = _extract_stats(
-                            fb_eval,
+                fb_cand, _fb_sel_st, _fb_sel_pr, _fb_sel_p = fb_info
+                fb_batches = _run_batch_slice(
+                    [
+                        (
+                            fb_cand.peer_id,
                             fb_cand.policy_code,
                             fb_cand.skills,
-                            loc_override=fb_cand.loc_total,
+                            fb_cand,
+                            True,
                         )
-                        fb_inc_runs = list(base_conf_inc_eval.get("runs", []) or [])
-                        fb_pr = evaluate_tournament_pair(
-                            fb_eval.get("runs", []) or [],
-                            fb_inc_runs,
-                            benchmark=bm_name,
+                    ],
+                    s_confirm,
+                    "conf_fb_",
+                )
+                fb_eval = fb_batches.get(fb_cand.peer_id)
+                if fb_eval is not None:
+                    fb_st = _extract_stats(
+                        fb_eval,
+                        fb_cand.policy_code,
+                        fb_cand.skills,
+                        loc_override=fb_cand.loc_total,
+                    )
+                    fb_inc_runs = list(base_conf_inc_eval.get("runs", []) or [])
+                    fb_pr = evaluate_tournament_pair(
+                        fb_eval.get("runs", []) or [],
+                        fb_inc_runs,
+                        benchmark=bm_name,
+                    )
+                    fb_beats, _fb_gok, fb_rej, _ = _evaluate_confirmation(
+                        fb_st,
+                        fb_pr,
+                        base_conf_inc_stats,
+                        has_base=True,
+                        alpha_cutoff=0.025,
+                    )
+                    fb_scen_ok = bool(fb_beats and _run_scenario_gate(fb_cand))
+                    fb_final_rej = (
+                        "promoted"
+                        if fb_scen_ok
+                        else ("scenario_gate_failed" if fb_beats else fb_rej)
+                    )
+                    conf_results_by_pid[fb_cand.peer_id] = (
+                        fb_st,
+                        dict(fb_pr),
+                        fb_eval,
+                        fb_scen_ok,
+                        fb_final_rej,
+                    )
+                    if fb_scen_ok:
+                        orig_stack_id = best_cand.peer_id
+                        best_cand = fb_cand
+                        best_eval = fb_eval
+                        best_stats = fb_st
+                        base_conf_eval = fb_eval
+                        base_conf_stats = fb_st
+                        inc_batch_eval = base_conf_inc_eval
+                        inc_stats = base_conf_inc_stats
+                        best_pair = dict(fb_pr)
+                        beats_incumbent = True
+                        best_rej_reason = "promoted"
+                        fallback_promoted_note = f" (Bonferroni alpha=0.025 fallback after `{orig_stack_id}` failed S_confirm)"
+                    else:
+                        ui.info(
+                            f"Gen {generation}: Parent fallback `{fb_cand.peer_id}` rejected at alpha=0.025 "
+                            f"({fb_final_rej}, p={opt_float(fb_pr, 'sign_perm_p', 1.0):.4f})."
                         )
-                        fb_beats, _fb_gok, fb_rej, _ = _evaluate_confirmation(
-                            fb_st,
-                            fb_pr,
-                            base_conf_inc_stats,
-                            has_base=True,
-                            alpha_cutoff=0.025,
-                        )
-                        if fb_beats and _run_scenario_gate(fb_cand):
-                            orig_stack_id = best_cand.peer_id
-                            best_cand = fb_cand
-                            best_eval = fb_eval
-                            best_stats = fb_st
-                            base_conf_eval = fb_eval
-                            base_conf_stats = fb_st
-                            inc_batch_eval = base_conf_inc_eval
-                            inc_stats = base_conf_inc_stats
-                            best_pair = dict(fb_pr)
-                            beats_incumbent = True
-                            best_rej_reason = "promoted"
-                            fallback_promoted_note = f" (Bonferroni alpha=0.025 fallback after `{orig_stack_id}` failed S_confirm)"
-                        else:
-                            ui.info(
-                                f"Gen {generation}: Parent fallback `{fb_cand.peer_id}` rejected at alpha=0.025 "
-                                f"({fb_rej}, p={opt_float(fb_pr, 'sign_perm_p', 1.0):.4f})."
-                            )
 
             holdout_avg_depth: float | None = float(best_stats["avg_depth"])
             holdout_iqm_delta: float | None = opt_float(best_pair, "iqm_delta", 0.0)
@@ -1276,37 +1336,35 @@ class SwarmReferee:
             s_delta = float(best_stats["avg_score"]) - float(inc_stats["avg_score"])
 
             for row in scoreboard:
-                if row["peer_id"] == best_cand.peer_id:
+                conf_entry = conf_results_by_pid.get(row["peer_id"])
+                if conf_entry is not None:
+                    c_st, c_pr, _c_ev, _c_prom, _c_rej = conf_entry
                     row["stage"] = "confirm"
-                    row["avg_depth"] = round(float(best_stats["avg_depth"]), 3)
-                    row["avg_score"] = round(float(best_stats["avg_score"]), 1)
-                    row["winsor_delta"] = round(
-                        opt_float(best_pair, "winsor_delta", 0.0), 4
-                    )
-                    row["iqm_delta"] = round(opt_float(best_pair, "iqm_delta", 0.0), 4)
-                    row["sign_perm_p"] = round(
-                        opt_float(best_pair, "sign_perm_p", 1.0), 4
-                    )
-                    row["wins"] = opt_int(best_pair, "wins", 0)
-                    row["losses"] = opt_int(best_pair, "losses", 0)
+                    row["avg_depth"] = round(float(c_st["avg_depth"]), 3)
+                    row["avg_score"] = round(float(c_st["avg_score"]), 1)
+                    row["winsor_delta"] = round(opt_float(c_pr, "winsor_delta", 0.0), 4)
+                    row["iqm_delta"] = round(opt_float(c_pr, "iqm_delta", 0.0), 4)
+                    row["sign_perm_p"] = round(opt_float(c_pr, "sign_perm_p", 1.0), 4)
+                    row["wins"] = opt_int(c_pr, "wins", 0)
+                    row["losses"] = opt_int(c_pr, "losses", 0)
 
             attempts_summary = []
             seen_ids = set()
             for c, _be, st, pr, s_ok, s_reason in sel_entries:
                 seen_ids.add(c.peer_id)
-                if c.peer_id == best_cand.peer_id:
+                conf_entry = conf_results_by_pid.get(c.peer_id)
+                if conf_entry is not None:
+                    c_st, c_pr, _c_ev, c_prom, c_rej = conf_entry
                     attempts_summary.append(
                         _make_attempt_row(
                             c,
-                            best_stats,
-                            best_pair,
-                            promoted=beats_incumbent,
-                            reject_reason="promoted"
-                            if beats_incumbent
-                            else best_rej_reason,
-                            h_avg=holdout_avg_depth,
-                            h_iqm=holdout_iqm_delta,
-                            h_rej=holdout_rejected,
+                            c_st,
+                            c_pr,
+                            promoted=c_prom,
+                            reject_reason=c_rej,
+                            h_avg=float(c_st["avg_depth"]),
+                            h_iqm=opt_float(c_pr, "iqm_delta", 0.0),
+                            h_rej=bool(not c_prom and c_rej != "scenario_gate_failed"),
                         )
                     )
                 else:
@@ -1328,15 +1386,24 @@ class SwarmReferee:
                     "peer_id": c.peer_id,
                     "policy_code": c.policy_code,
                     "skills": dict(c.skills),
-                    "metrics": best_stats if c.peer_id == best_cand.peer_id else st,
+                    "metrics": (
+                        conf_results_by_pid[c.peer_id][0]
+                        if c.peer_id in conf_results_by_pid
+                        else st
+                    ),
                     "batch_id": str(
-                        (best_eval if c.peer_id == best_cand.peer_id else be).get(
-                            "batch_id", ""
-                        )
+                        (
+                            conf_results_by_pid[c.peer_id][2]
+                            if c.peer_id in conf_results_by_pid
+                            else be
+                        ).get("batch_id", "")
                     ),
                 }
                 for c, be, st, _pr, _s_ok, _sr in sel_entries
-                if c.peer_id != best_cand.peer_id or not beats_incumbent
+                if not (
+                    c.peer_id in conf_results_by_pid
+                    and conf_results_by_pid[c.peer_id][3]
+                )
             ]
 
             scoreboard_str = " | ".join(
@@ -1356,36 +1423,35 @@ class SwarmReferee:
             if not beats_incumbent:
                 if inc_fp:
                     rej_set = self._rejected_fingerprints.setdefault(inc_fp, set())
-                    for c, _be, _st, _pr, _s_ok, _sr in sel_entries:
-                        rej_set.add(_package_fingerprint(c.policy_code, c.skills))
+                    for c, _be, _st, _pr, s_ok, _sr in sel_entries:
+                        if not s_ok or c.peer_id in conf_results_by_pid:
+                            rej_set.add(_package_fingerprint(c.policy_code, c.skills))
                 stone_pool_rej: list[dict[str, Any]] = []
                 for c, be, st, pr, s_ok, s_reason in sel_entries:
-                    if c.peer_id == best_cand.peer_id:
+                    conf_entry = conf_results_by_pid.get(c.peer_id)
+                    if conf_entry is not None:
+                        c_st, c_pr, c_ev, _c_prom, c_rej = conf_entry
                         stone_pool_rej.append(
                             {
                                 "candidate": c,
                                 "policy_exceptions": opt_int(
-                                    best_stats, "policy_exceptions", 0
+                                    c_st, "policy_exceptions", 0
                                 ),
-                                "wins": opt_int(best_pair, "wins", 0),
-                                "losses": opt_int(best_pair, "losses", 0),
-                                "iqm_delta": opt_float(best_pair, "iqm_delta", 0.0),
-                                "winsor_delta": opt_float(
-                                    best_pair, "winsor_delta", 0.0
+                                "wins": opt_int(c_pr, "wins", 0),
+                                "losses": opt_int(c_pr, "losses", 0),
+                                "iqm_delta": opt_float(c_pr, "iqm_delta", 0.0),
+                                "winsor_delta": opt_float(c_pr, "winsor_delta", 0.0),
+                                "wilcoxon_p": c_pr.get(
+                                    "wilcoxon_p", c_pr.get("sign_perm_p", 1.0)
                                 ),
-                                "wilcoxon_p": best_pair.get(
-                                    "wilcoxon_p", best_pair.get("sign_perm_p", 1.0)
+                                "sign_perm_p": c_pr.get(
+                                    "sign_perm_p", c_pr.get("wilcoxon_p", 1.0)
                                 ),
-                                "sign_perm_p": best_pair.get(
-                                    "sign_perm_p", best_pair.get("wilcoxon_p", 1.0)
-                                ),
-                                "reject_reason": best_rej_reason,
-                                "seeds_gained": list(
-                                    best_pair.get("seeds_gained") or []
-                                ),
-                                "seeds_lost": list(best_pair.get("seeds_lost") or []),
+                                "reject_reason": c_rej,
+                                "seeds_gained": list(c_pr.get("seeds_gained") or []),
+                                "seeds_lost": list(c_pr.get("seeds_lost") or []),
                                 "source_run_kind": "confirm_challenger",
-                                "source_batch_id": str(best_eval.get("batch_id", "")),
+                                "source_batch_id": str(c_ev.get("batch_id", "")),
                             }
                         )
                     else:
@@ -1764,8 +1830,9 @@ class SwarmReferee:
         if not beats_incumbent:
             if inc_fp:
                 rej_set = self._rejected_fingerprints.setdefault(inc_fp, set())
-                for c, _be, _st, _pr, _cb, _cs, _cr in eval_rows_b:
-                    rej_set.add(_package_fingerprint(c.policy_code, c.skills))
+                for c, _be, _st, _pr, c_beats, c_safe, _cr in eval_rows_b:
+                    if c.peer_id == best_cand.peer_id or not c_beats or not c_safe:
+                        rej_set.add(_package_fingerprint(c.policy_code, c.skills))
             stone_pool_b = [
                 {
                     "candidate": c,
@@ -1781,7 +1848,11 @@ class SwarmReferee:
                     else c_rej,
                     "seeds_gained": list(pr.get("seeds_gained") or []),
                     "seeds_lost": list(pr.get("seeds_lost") or []),
-                    "source_run_kind": "confirm_challenger",
+                    "source_run_kind": (
+                        "confirm_challenger"
+                        if c.peer_id == best_cand.peer_id
+                        else "select"
+                    ),
                     "source_batch_id": str(be.get("batch_id", "")),
                 }
                 for c, be, st, pr, _cb, _cs, c_rej in eval_rows_b

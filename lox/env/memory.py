@@ -213,6 +213,8 @@ class WorldMemory:
         "prev_turn",
         "consecutive_stalls",
         "last_action_zero_turn",
+        "_inv_sig",
+        "_inv_items_cache",
     )
 
     def __init__(self) -> None:
@@ -234,6 +236,8 @@ class WorldMemory:
         self.prev_turn: int = -1
         self.consecutive_stalls: int = 0
         self.last_action_zero_turn: bool = False
+        self._inv_sig: tuple[bytes, bytes, bytes, bytes] | None = None
+        self._inv_items_cache: tuple[Any, ...] | None = None
 
     def reset(self) -> None:
         self.floors.clear()
@@ -248,6 +252,8 @@ class WorldMemory:
         self.prev_turn = -1
         self.consecutive_stalls = 0
         self.last_action_zero_turn = False
+        self._inv_sig = None
+        self._inv_items_cache = None
 
     def get_floor(
         self, dnum: int, dlvl: int, shape: tuple[int, int] = (21, 79)

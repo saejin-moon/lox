@@ -58,12 +58,17 @@ def update_near_misses(
         att_win = opt_float(att, "winsor_delta", att_iqm)
         gained = list(att.get("seeds_gained") or [])
         lost = list(att.get("seeds_lost") or [])
+        ref_inc_d = (
+            verdict.incumbent_avg_depth
+            if att.get("holdout_avg_depth") is not None
+            else (verdict.select_inc_avg_depth or verdict.incumbent_avg_depth)
+        )
         if (
             gained
             and (att_w >= 3 or (att_w + att_l >= 5 and att_w > att_l))
             and att_w > att_l
             and (att_win > 0.0 or att_iqm > 0.0)
-            and att_d >= verdict.incumbent_avg_depth
+            and att_d >= ref_inc_d
         ):
             diff_chunks: list[str] = []
             cand_sks = dict(c_obj.skills or {})
@@ -249,6 +254,19 @@ def update_proactive_branch_lifecycle(
     p2_cand = next((c for c in peer_candidates if c.peer_id == "proactive_2"), None)
     if p2_cand is None:
         return
+    if not p2_cand.sandbox_passed or not str(p2_cand.policy_code or "").strip():
+        if active_branch is not None:
+            upd_skip = dict(active_branch)
+            next_skips = opt_int(active_branch, "inc_skips", 0) + 1
+            upd_skip["last_generation"] = int(generation)
+            upd_skip["inc_skips"] = next_skips
+            upd_skip["status"] = "reset" if next_skips > 2 else "active"
+            db_logger.save_proactive_branch(upd_skip)
+            ui.info(
+                f"Gen {generation}: Sheltered branch `{active_branch['branch_id']}` skipped incubation failure "
+                f"(inc_skips={next_skips}/2; steps_taken preserved at {opt_int(active_branch, 'steps_taken', 0)}/{opt_int(active_branch, 'max_steps', 4)})."
+            )
+        return
 
     p2_pair = dict((verdict.select_pair_by_peer or {}).get("proactive_2") or {})
     p2_st = dict((verdict.select_stats_by_peer or {}).get("proactive_2") or {})
@@ -279,6 +297,8 @@ def update_proactive_branch_lifecycle(
             "policy_exceptions",
             "exception",
             "auto_esc",
+            "horizon_waste",
+            "cvar25",
             "scenario_gate",
         )
         if (
@@ -293,7 +313,7 @@ def update_proactive_branch_lifecycle(
         and str(p2_cand.policy_code or "").strip()
         and confirm_safety_ok
         and p2_exc == 0
-        and p2_esc <= max(inc_sel_esc, 2)
+        and p2_esc <= max(inc_sel_esc, 3)
         and (p2_w + p2_l) > 0
         and p2_wd >= -0.25
         and p2_avg_d >= inc_sel_d - 0.35
@@ -327,6 +347,28 @@ def update_proactive_branch_lifecycle(
             or mech_s
             or "Proactive multi-step architecture upgrade"
         )[:300]
+        prev_best_wd = opt_float(active_branch or {}, "best_winsor_delta", -1e9)
+        prev_best_pol = str((active_branch or {}).get("best_policy_code", "") or "")
+        prev_best_sk = dict((active_branch or {}).get("best_skills") or {})
+        if active_branch is None or not prev_best_pol.strip() or p2_wd >= prev_best_wd:
+            best_pol = str(p2_cand.policy_code)
+            best_sk = dict(p2_cand.skills or {})
+            best_wd_val = p2_wd
+        else:
+            best_pol = prev_best_pol
+            best_sk = prev_best_sk
+            best_wd_val = prev_best_wd
+        # Monotonic keep-best head: revert branch head if step regressed below peak (>0)
+        head_pol = (
+            best_pol
+            if (p2_wd < 0.0 and prev_best_wd > 0.0 and best_pol.strip())
+            else str(p2_cand.policy_code)
+        )
+        head_sk = (
+            best_sk
+            if (p2_wd < 0.0 and prev_best_wd > 0.0 and best_pol.strip())
+            else dict(p2_cand.skills or {})
+        )
         db_logger.save_proactive_branch(
             {
                 "branch_id": br_id,
@@ -338,12 +380,16 @@ def update_proactive_branch_lifecycle(
                 "steps_taken": next_steps,
                 "max_steps": max_steps_b,
                 "status": next_status,
-                "policy_code": str(p2_cand.policy_code),
-                "skills": dict(p2_cand.skills or {}),
+                "policy_code": head_pol,
+                "skills": head_sk,
                 "goal_summary": br_goal,
                 "capabilities_added": prev_caps[-6:],
                 "last_avg_depth": p2_avg_d,
                 "last_winsor_delta": p2_wd,
+                "best_policy_code": best_pol,
+                "best_skills": best_sk,
+                "best_winsor_delta": best_wd_val,
+                "inc_skips": 0,
             }
         )
         ui.info(

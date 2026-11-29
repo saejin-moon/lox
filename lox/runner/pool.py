@@ -9,15 +9,29 @@ Persistent Multi-Core NLE Worker Pool & Conditional Function-Trigger Evaluator.
 
 from __future__ import annotations
 
+# Thread env vars must be pinned before numpy/numba/lox_core initialize below.
+# ruff: noqa: E402
 import json
 import multiprocessing as mp
 import os
+import re
 import signal
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
+
+# Pin native library / Numba / Rayon worker threads before importing numpy/lox_core
+# so multi-process pool workers never oversubscribe CPU cores.
+for _thread_var in (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "RAYON_NUM_THREADS",
+    "NUMBA_NUM_THREADS",
+):
+    os.environ.setdefault(_thread_var, "1")
 
 import numpy as np
 
@@ -48,12 +62,59 @@ _WORKER_COMPILED_CACHE: OrderedDict[
 _WORKER_COMPILED_CACHE_MAX = 16
 
 
+def _pin_worker_threads() -> None:
+    """Pin single-threaded BLAS/Rayon/Numba execution inside each pool worker."""
+    for var in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "RAYON_NUM_THREADS",
+        "NUMBA_NUM_THREADS",
+    ):
+        os.environ[var] = "1"
+    try:
+        import numba
+
+        if hasattr(numba, "set_num_threads"):
+            numba.set_num_threads(1)
+    except Exception:
+        pass
+
+
+def _summarize_end_reason(msg: str, default: str = "died") -> str:
+    """Extract a descriptive end_reason (up to 100 chars), preferring lethal/terminal clauses."""
+    clean = " ".join((msg or "").split()).strip()
+    if not clean:
+        return default
+    if len(clean) <= 100:
+        return clean
+    parts = [p.strip() for p in re.split(r"(?<=[.!?|])\s+", clean) if p.strip()]
+    for part in reversed(parts):
+        low = part.lower()
+        if any(
+            tok in low
+            for tok in (
+                "die",
+                "killed",
+                "starv",
+                "slain",
+                "petrif",
+                "poison",
+                "drown",
+                "quit",
+            )
+        ):
+            return part[-100:] if len(part) > 100 else part
+    return clean[-100:]
+
+
 def _init_worker(
     role: str,
     max_steps: int,
     benchmark: str = "nethack",
     cancel_epoch: Any = None,
 ) -> None:
+    _pin_worker_threads()
     # Ignore SIGINT in worker processes so Ctrl+C in the terminal is handled cleanly by the main process
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     global \
@@ -511,9 +572,9 @@ def run_single_episode(task: dict[str, Any]) -> dict[str, Any]:
                 or "killed" in msg.lower()
                 or "starv" in msg.lower()
             ):
-                end_reason = msg.split(".")[0][:60] if msg else "died"
+                end_reason = _summarize_end_reason(msg, default="died")
             else:
-                end_reason = msg.split(".")[0][:60] if msg else "ended"
+                end_reason = _summarize_end_reason(msg, default="ended")
             break
 
     # Check Conditional Episode Filter: did the episode actually trigger the target function(s)?
@@ -708,7 +769,10 @@ class PersistentEvalPool:
         self.benchmark = benchmark
         self._pool: Any = None
         self._pool_lock = threading.RLock()
+        self._pool_cond = threading.Condition(self._pool_lock)
         self._pool_gen: int = 0
+        self._active_pool_consumers: dict[int, int] = {}
+        self._retiring_pools: dict[int, Any] = {}
         self._cancel_epoch = mp.get_context("spawn").Value("i", 0)
 
     def _ensure_pool(self) -> Any:
@@ -733,18 +797,106 @@ class PersistentEvalPool:
     def _acquire_pool(self) -> tuple[Any, int]:
         if self.workers <= 1:
             return None, self._pool_gen
-        with self._pool_lock:
+        with self._pool_cond:
             pool = self._ensure_pool()
             return pool, self._pool_gen
+
+    @staticmethod
+    def _terminate_and_join_pool(pool: Any) -> None:
+        if pool is None:
+            return
+        try:
+            if hasattr(pool, "terminate"):
+                pool.terminate()
+            if hasattr(pool, "join"):
+                pool.join()
+        except Exception:
+            pass
+
+    def _iter_pool_results(
+        self, it: Any, pool_gen: int | None
+    ) -> Iterator[dict[str, Any]]:
+        """Yield pool results with timeout-polled pool_gen checks and consumer tracking.
+
+        Supports dummy list-returning pools in unit tests (`hasattr(it, 'next')` check)
+        while preventing deadlocks when a concurrent thread retires/recovers the pool.
+        """
+        if not hasattr(it, "next"):
+            yield from it
+            return
+
+        tracked_gen: int | None = None
+        if pool_gen is not None and hasattr(self, "_pool_cond"):
+            with self._pool_cond:
+                if self._pool_gen != pool_gen:
+                    raise RuntimeError(
+                        "Worker pool recovered concurrently before iteration; retrying on fresh pool"
+                    )
+                self._active_pool_consumers[pool_gen] = (
+                    self._active_pool_consumers.get(pool_gen, 0) + 1
+                )
+                tracked_gen = pool_gen
+
+        try:
+            while True:
+                try:
+                    yield it.next(timeout=0.5)
+                except (mp.TimeoutError, TimeoutError):
+                    if tracked_gen is not None and hasattr(self, "_pool_cond"):
+                        with self._pool_cond:
+                            if self._pool_gen != tracked_gen:
+                                raise RuntimeError(
+                                    "Worker pool recovered concurrently during iteration; retrying on fresh pool"
+                                )
+                    continue
+                except StopIteration:
+                    break
+        finally:
+            if tracked_gen is not None and hasattr(self, "_pool_cond"):
+                pool_to_close = None
+                with self._pool_cond:
+                    cur = self._active_pool_consumers.get(tracked_gen, 0) - 1
+                    if cur <= 0:
+                        self._active_pool_consumers.pop(tracked_gen, None)
+                        pool_to_close = self._retiring_pools.pop(tracked_gen, None)
+                    else:
+                        self._active_pool_consumers[tracked_gen] = cur
+                    self._pool_cond.notify_all()
+                if pool_to_close is not None:
+                    self._terminate_and_join_pool(pool_to_close)
 
     def _recover_pool(self, failed_gen: int) -> tuple[Any, int]:
         if self.workers <= 1:
             return None, self._pool_gen
-        with self._pool_lock:
+        pool_to_close = None
+        with self._pool_cond:
             if self._pool is not None and self._pool_gen != failed_gen:
                 return self._pool, self._pool_gen
-            self.close()
+            old_pool = self._pool
+            if old_pool is not None:
+                self._retiring_pools[failed_gen] = old_pool
             self._pool = None
+            self._pool_gen += 1
+            self._pool_cond.notify_all()
+
+            deadline = time.monotonic() + 2.0
+            while self._active_pool_consumers.get(failed_gen, 0) > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._pool_cond.wait(timeout=min(0.1, rem))
+
+            if self._active_pool_consumers.get(failed_gen, 0) <= 0:
+                pool_to_close = self._retiring_pools.pop(failed_gen, None)
+
+        # Terminate & join the retired pool outside _pool_lock so concurrent callers
+        # never deadlock waiting on pool teardown locks.
+        if pool_to_close is not None:
+            self._terminate_and_join_pool(pool_to_close)
+
+        with self._pool_cond:
+            if self._pool is not None and self._pool_gen != failed_gen:
+                return self._pool, self._pool_gen
             pool = self._ensure_pool()
             return pool, self._pool_gen
 
@@ -1011,8 +1163,11 @@ class PersistentEvalPool:
                     # eliminating tail-chunk serialization where 15 workers sit idle.
                     chunksize = 1
                     if pool is not None:
-                        results_iter = pool.imap_unordered(
-                            run_single_episode, tasks, chunksize=chunksize
+                        results_iter = self._iter_pool_results(
+                            pool.imap_unordered(
+                                run_single_episode, tasks, chunksize=chunksize
+                            ),
+                            pool_gen,
                         )
                     else:
                         results_iter = (run_single_episode(tk) for tk in tasks)
@@ -1200,7 +1355,10 @@ class PersistentEvalPool:
             try:
                 if pool is not None:
                     return list(
-                        pool.imap_unordered(run_single_episode, tasks, chunksize=1)
+                        self._iter_pool_results(
+                            pool.imap_unordered(run_single_episode, tasks, chunksize=1),
+                            pool_gen,
+                        )
                     )
                 return [run_single_episode(tk) for tk in tasks]
             except (PolicyValidationError, SyntaxError):

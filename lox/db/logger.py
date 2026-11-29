@@ -255,6 +255,17 @@ class BatchDatabaseLogger:
                     "attempt_num": [int(r.get("attempt_num", 0) or 0) for r in runs],
                     "created_at": [datetime.datetime.now()] * len(runs),
                 }
+                run_rids = sorted(set(run_cols["run_id"]))
+                existing_run_ids: set[str] = set()
+                if run_rids:
+                    r_ph = ", ".join("?" for _ in run_rids)
+                    existing_run_ids = {
+                        str(row[0])
+                        for row in con.execute(
+                            f"SELECT run_id FROM runs WHERE run_id IN ({r_ph})",
+                            run_rids,
+                        ).fetchall()
+                    }
                 run_tbl = pa.Table.from_pydict(run_cols)
                 run_cols_str = ", ".join(run_cols.keys())
                 con.register("_temp_runs", run_tbl)
@@ -349,35 +360,23 @@ class BatchDatabaseLogger:
                     tick_tbl = pa.Table.from_pydict(tick_cols)
                     tick_cols_str = ", ".join(tick_cols.keys())
                     tick_rids = sorted(set(tick_cols["run_id"]))
-                    placeholders = ", ".join("?" for _ in tick_rids)
-                    con.execute(
-                        f"DELETE FROM ticks WHERE run_id IN ({placeholders})",
-                        tick_rids,
-                    )
+                    batch_rid_set = set(run_rids)
+                    rids_to_delete = [
+                        rid
+                        for rid in tick_rids
+                        if rid in existing_run_ids or rid not in batch_rid_set
+                    ]
+                    if rids_to_delete:
+                        placeholders = ", ".join("?" for _ in rids_to_delete)
+                        con.execute(
+                            f"DELETE FROM ticks WHERE run_id IN ({placeholders})",
+                            rids_to_delete,
+                        )
                     con.register("_temp_ticks", tick_tbl)
                     con.execute(
                         f"INSERT INTO ticks ({tick_cols_str}) SELECT {tick_cols_str} FROM _temp_ticks"
                     )
                     con.unregister("_temp_ticks")
-
-                    # Only prune ticks when explicitly opted in (`prune_ticks=True`).
-                    # Default preserves 100% of ticks across all runs for holistic querying.
-                    if self.prune_ticks and int(generation) % 5 == 0:
-                        con.execute(
-                            """
-                            DELETE FROM ticks
-                            WHERE run_id NOT IN (SELECT run_id FROM champion_runs)
-                              AND run_id NOT IN (SELECT run_id FROM latest_pilot_runs)
-                              AND run_id NOT IN (
-                                  SELECT run_id FROM runs
-                                  WHERE is_outlier_good = TRUE
-                                     OR batch_id IN (
-                                         SELECT batch_id FROM batches
-                                         ORDER BY created_at DESC LIMIT 4
-                                     )
-                              )
-                            """
-                        )
 
             if fn_stats:
                 con.execute(
@@ -1078,7 +1077,7 @@ class BatchDatabaseLogger:
                 (cutoff_gen,),
             )
             # 2. Prune old non-promoted / retained champion batch ticks (keeping all
-            #    promoted champion ticks and statistical `is_outlier_good` exemplar traces).
+            #    promoted champion ticks, champion_runs view members, and statistical `is_outlier_good` exemplar traces).
             con.execute(
                 """
                 DELETE FROM ticks
@@ -1088,6 +1087,7 @@ class BatchDatabaseLogger:
                     WHERE b.generation < ?
                       AND (b.hypothesis_passed = FALSE OR b.hypothesis_passed IS NULL)
                       AND (r.is_outlier_good = FALSE OR r.is_outlier_good IS NULL)
+                      AND r.run_id NOT IN (SELECT run_id FROM champion_runs)
                 )
                 """,
                 (cutoff_gen,),
@@ -1419,6 +1419,17 @@ class BatchDatabaseLogger:
                 "attempt_num": [int(attempt_num)] * len(norm_runs),
                 "created_at": [now] * len(norm_runs),
             }
+            peer_run_rids = sorted(set(run_cols["run_id"]))
+            existing_peer_rids: set[str] = set()
+            if peer_run_rids:
+                r_ph = ", ".join("?" for _ in peer_run_rids)
+                existing_peer_rids = {
+                    str(row[0])
+                    for row in con.execute(
+                        f"SELECT run_id FROM runs WHERE run_id IN ({r_ph})",
+                        peer_run_rids,
+                    ).fetchall()
+                }
             run_tbl = pa.Table.from_pydict(run_cols)
             run_cols_str = ", ".join(run_cols.keys())
             con.register("_temp_peer_runs", run_tbl)
@@ -1488,11 +1499,18 @@ class BatchDatabaseLogger:
             if ticks_written > 0:
                 tick_tbl = pa.Table.from_pydict(tick_cols)
                 tick_cols_str = ", ".join(tick_cols.keys())
-                placeholders = ", ".join("?" for _ in assigned_rids)
-                con.execute(
-                    f"DELETE FROM ticks WHERE run_id IN ({placeholders})",
-                    assigned_rids,
-                )
+                peer_rid_set = set(peer_run_rids)
+                rids_to_delete = [
+                    rid
+                    for rid in assigned_rids
+                    if rid in existing_peer_rids or rid not in peer_rid_set
+                ]
+                if rids_to_delete:
+                    placeholders = ", ".join("?" for _ in rids_to_delete)
+                    con.execute(
+                        f"DELETE FROM ticks WHERE run_id IN ({placeholders})",
+                        rids_to_delete,
+                    )
                 con.register("_temp_peer_ticks", tick_tbl)
                 con.execute(
                     f"INSERT INTO ticks ({tick_cols_str}) SELECT {tick_cols_str} FROM _temp_peer_ticks"
@@ -1675,8 +1693,9 @@ class BatchDatabaseLogger:
                     branch_id, base_champion_fp, generation_started, last_generation,
                     steps_taken, max_steps, status, policy_code, skills_json,
                     goal_summary, capabilities_added_json, last_avg_depth,
-                    last_winsor_delta, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    last_winsor_delta, best_policy_code, best_skills_json,
+                    best_winsor_delta, inc_skips, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     str(branch["branch_id"]),
@@ -1692,6 +1711,10 @@ class BatchDatabaseLogger:
                     json.dumps(list(branch.get("capabilities_added") or [])),
                     float(branch.get("last_avg_depth", 0.0) or 0.0),
                     float(branch.get("last_winsor_delta", 0.0) or 0.0),
+                    str(branch.get("best_policy_code", "") or ""),
+                    json.dumps(branch.get("best_skills") or {}),
+                    float(branch.get("best_winsor_delta", 0.0) or 0.0),
+                    int(branch.get("inc_skips", 0) or 0),
                     datetime.datetime.now(),
                 ],
             )
@@ -1711,7 +1734,8 @@ class BatchDatabaseLogger:
                     branch_id, base_champion_fp, generation_started, last_generation,
                     steps_taken, max_steps, status, policy_code, skills_json,
                     goal_summary, capabilities_added_json, last_avg_depth,
-                    last_winsor_delta
+                    last_winsor_delta, best_policy_code, best_skills_json,
+                    best_winsor_delta, inc_skips
                 FROM proactive_branches
                 WHERE status = 'active'
                   AND base_champion_fp = ?
@@ -1737,6 +1761,10 @@ class BatchDatabaseLogger:
                 "capabilities_added": json.loads(row[10] or "[]"),
                 "last_avg_depth": float(row[11] or 0.0),
                 "last_winsor_delta": float(row[12] or 0.0),
+                "best_policy_code": str(row[13] or ""),
+                "best_skills": json.loads(row[14] or "{}"),
+                "best_winsor_delta": float(row[15] or 0.0),
+                "inc_skips": int(row[16] or 0),
             }
         except Exception as exc:
             _LOG.warning("Failed loading active stepping stone: %s", exc)

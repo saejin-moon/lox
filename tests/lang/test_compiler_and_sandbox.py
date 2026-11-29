@@ -262,3 +262,27 @@ goals.register_goal("explore", priority=10, trigger=lambda s, w: True, step=_exp
         assert fn_map["explore._open_adjacent_door"]["total_turns_active"] >= 1
     finally:
         h.close()
+
+
+def test_guarded_range_256_fastpath_tracer_proxy_and_pool_end_reason():
+    """Verifies guarded_range n<=256 fast path, loop watchdog enforcement at 257+, read-only _TracerProxy, and PersistentEvalPool end-reason summarization."""
+    from lox.lang.instrument import ExecutionTracer, _TracerProxy
+    from lox.runner.pool import _summarize_end_reason
+
+    tracer = ExecutionTracer(max_loop_ticks=300)
+    assert list(tracer.guarded_range(range(256))) == list(range(256))
+    assert tracer.loop_ticks == 256
+
+    tracer2 = ExecutionTracer(max_loop_ticks=256)
+    with pytest.raises(PolicyLoopError):
+        list(tracer2.guarded_range(range(257)))
+
+    proxy = _TracerProxy(tracer)
+    assert callable(proxy.guarded_range)
+    with pytest.raises(AttributeError):
+        proxy.tick_loop = lambda: None  # type: ignore[misc]
+
+    long_msg = "x" * 160 + "| killed by a giant ant while paralyzed!"
+    summ = _summarize_end_reason(long_msg)
+    assert len(summ) <= 100
+    assert "giant ant" in summ

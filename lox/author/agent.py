@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 
 from lox.author.llm_client import (
     call_llm_api,
+    compact_messages_blockwise,
     compact_tool_messages,
     extract_usage_cost,
     extract_usage_tokens,
@@ -93,6 +94,7 @@ class AuthorAgent:
     _inspect_python_fragment = staticmethod(inspect_python_fragment)
     _has_executable_skill_input = staticmethod(has_executable_skill_input)
     _compact_tool_messages = staticmethod(compact_tool_messages)
+    _compact_messages_blockwise = staticmethod(compact_messages_blockwise)
     _has_valid_json = staticmethod(has_valid_json)
 
     def __init__(
@@ -177,11 +179,22 @@ class AuthorAgent:
         turns_since_last_dry_run: int,
         last_dry_run_passed: bool,
         last_peer_micro_pilot: dict[str, Any] | None,
+        peer_micro_pilots_used: int = 0,
+        max_peer_micro_pilots: int = 3,
     ) -> str | None:
         """
-        Detects both pre-pilot research stalls AND post-pilot SQL death-balls when
-        smoke checks passed (`last_dry_run_passed=True`) yet the micro-pilot remained unresolved.
+        Detects pre-pilot research stalls, reached micro-pilot budget, and post-pilot SQL
+        death-balls when smoke checks passed (`last_dry_run_passed=True`) yet the pilot failed.
         """
+        if (
+            max_peer_micro_pilots > 0
+            and peer_micro_pilots_used >= max_peer_micro_pilots
+            and last_dry_run_passed
+        ):
+            return (
+                f"ℹ️ Micro-pilot cap ({peer_micro_pilots_used}/{max_peer_micro_pilots}) reached and your latest draft passed `dry_run_policy`. "
+                "Stop running further read/pilot calls and finalize now with your YAML hypothesis + `<submit_verified/>` (or modified `<skill_code>`/`<policy_code>`)."
+            )
         mp = last_peer_micro_pilot if isinstance(last_peer_micro_pilot, dict) else None
         if mp is None and not last_dry_run_passed:
             if turn_idx >= max(
@@ -368,6 +381,14 @@ class AuthorAgent:
             tn = safe_as_int(args.get("top_n"), 10)
             out, summary = self.tools.benchmark_expert_parity(top_n=tn)
             arg_disp = f"top_n={tn}"
+        elif name == "inspect_run_state":
+            rid = str(args.get("run_id", ""))
+            st_idx = safe_as_int(args.get("step_idx"), 0)
+            at_ev = str(args.get("at_event", "stagnation_onset") or "stagnation_onset")
+            out, summary = self.tools.inspect_run_state(
+                run_id=rid, step_idx=st_idx, at_event=at_ev
+            )
+            arg_disp = f"{rid[:28]}@{at_ev if st_idx <= 0 else st_idx}"
         elif name == "dry_run_policy":
             code = str(args.get("code", "")).strip()
             s_name = args.get("skill_name")
@@ -573,8 +594,10 @@ class AuthorAgent:
             dict(raw_base_skills) if isinstance(raw_base_skills, dict) else None
         )
         prev_max_peer_micro_pilots = int(
-            getattr(self.tools, "max_peer_micro_pilots", 4)
+            getattr(self.tools, "max_peer_micro_pilots", 3)
         )
+        prev_shared_baseline_map = getattr(self.tools, "shared_baseline_map", None)
+        prev_shared_baseline_lock = getattr(self.tools, "shared_baseline_lock", None)
 
         self.tools.configure_generation(
             pool=pool if pool is not None else prev_peer_pool,
@@ -593,6 +616,8 @@ class AuthorAgent:
             peer_probe_seeds=prev_peer_probe_seeds,
             max_peer_micro_pilots=prev_max_peer_micro_pilots,
             peer_id=prev_peer_id,
+            shared_baseline_map=prev_shared_baseline_map,
+            shared_baseline_lock=prev_shared_baseline_lock,
         )
         self.tools.enforce_peer_research_gate = prev_peer_research_gate
         if prev_base_pol:
@@ -628,6 +653,7 @@ class AuthorAgent:
         bonus_research_turns = 0
         turns_since_last_dry_run = 0
         turn_idx = 0
+        compact_anchor = 0
         final_content = ""
         latest_hyp: dict[str, Any] = {}
         batch_id = f"gen_{generation:03d}_{mode.lower()}"
@@ -643,7 +669,7 @@ class AuthorAgent:
                         "role": "user",
                         "content": (
                             "Tool turn budget reached. Do NOT call any more tools or emit `<tool_call>` tags—"
-                            "output your final YAML hypothesis and `<skill_code>` / `<policy_code>` patches now."
+                            "output your final YAML hypothesis and `<skill_code>` / `<policy_code>` patches now (or `<submit_verified/>` if already verified)."
                         ),
                     }
                 )
@@ -652,9 +678,11 @@ class AuthorAgent:
                     f"Author Agent querying {self.model} ({'initial reasoning & tool generation' if turn_idx == 1 else f'tool synthesis turn {turn_idx}'})..."
                 )
             t0_turn = time.perf_counter()
-            llm_messages = self._compact_tool_messages(messages, keep_recent_turns=2)
+            messages, compact_anchor = self._compact_messages_blockwise(
+                messages, block_turns=6, prev_compact_asst_idx=compact_anchor
+            )
             msg = self._invoke_llm(
-                llm_messages, allow_tools=allow_tools, tool_specs=active_tool_specs
+                messages, allow_tools=allow_tools, tool_specs=active_tool_specs
             )
             turn_ms = (time.perf_counter() - t0_turn) * 1000.0
             msg_text = msg.get("content") or ""
@@ -731,23 +759,69 @@ class AuthorAgent:
                     )
                     continue
 
-                # Auto-dry-run if candidate code/skills were emitted in text without calling dry_run_policy
-                has_new_payload = bool(found_code or found_skills)
-                is_already_verified = bool(
+                # Auto-dry-run only when emitted candidate code/skills are NOT already AST-verified
+                has_submit_verified = bool(
+                    re.search(
+                        r"<\s*submit_verified\s*/?\s*>",
+                        msg_text or "",
+                        flags=re.IGNORECASE,
+                    )
+                )
+                has_new_payload = (
+                    bool(found_code or found_skills) and not has_submit_verified
+                )
+                has_verified_pkg = bool(
                     self.tools.last_dry_run_passed
-                    and self.tools.last_passed_code
-                    and (
-                        not found_code
-                        or is_ast_equivalent(found_code, self.tools.last_passed_code)
-                    )
-                    and (
-                        not found_skills
-                        or all(
-                            k in self.tools.last_passed_skills
-                            and is_ast_equivalent(v, self.tools.last_passed_skills[k])
-                            for k, v in found_skills.items()
-                        )
-                    )
+                    and (self.tools.last_passed_code or self.tools.last_passed_skills)
+                )
+
+                def _code_matches_verified() -> bool:
+                    if not found_code:
+                        return True
+                    lp_code = str(self.tools.last_passed_code or "")
+                    if not lp_code:
+                        return False
+                    if is_ast_equivalent(found_code, lp_code):
+                        return True
+                    base_pol_cur = str(self.tools.current_policy_code or "")
+                    if base_pol_cur.strip():
+                        try:
+                            sp_pol, _ = splice_functions_into_policy(
+                                base_pol_cur, found_code
+                            )
+                            if is_ast_equivalent(sp_pol, lp_code):
+                                return True
+                        except Exception:
+                            pass
+                    return False
+
+                def _skills_match_verified() -> bool:
+                    if not found_skills:
+                        return True
+                    lp_skills = dict(self.tools.last_passed_skills or {})
+                    base_sk = dict(self.tools.skills or {})
+                    for raw_k, raw_v in found_skills.items():
+                        ck = safe_normalize_skill_key(raw_k)
+                        if not ck or ck not in lp_skills:
+                            return False
+                        lp_v = lp_skills[ck]
+                        if is_ast_equivalent(raw_v, lp_v):
+                            continue
+                        try:
+                            merged_v = merge_skill_module_update(
+                                str(base_sk.get(ck, "") or ""), str(raw_v)
+                            )
+                            if is_ast_equivalent(merged_v, lp_v):
+                                continue
+                        except Exception:
+                            pass
+                        return False
+                    return True
+
+                is_already_verified = bool(
+                    has_verified_pkg
+                    and _code_matches_verified()
+                    and _skills_match_verified()
                 )
                 if (
                     has_new_payload
@@ -862,7 +936,9 @@ class AuthorAgent:
 
                 if (
                     not has_new_payload
-                    and not self.tools.last_passed_code
+                    and not (
+                        self.tools.last_passed_code or self.tools.last_passed_skills
+                    )
                     and turn_idx < effective_max_turns
                 ):
                     if total_tool_calls == 0 and turn_idx == 1:
@@ -925,6 +1001,7 @@ class AuthorAgent:
                     "query_monster",
                     "query_item",
                     "benchmark_expert_parity",
+                    "inspect_run_state",
                     "find_references",
                     "grep_skills",
                     "architecture_map",
@@ -989,6 +1066,12 @@ class AuthorAgent:
                     ),
                     last_peer_micro_pilot=getattr(
                         self.tools, "last_peer_micro_pilot", None
+                    ),
+                    peer_micro_pilots_used=int(
+                        getattr(self.tools, "peer_micro_pilots_used", 0) or 0
+                    ),
+                    max_peer_micro_pilots=int(
+                        getattr(self.tools, "max_peer_micro_pilots", 3) or 3
                     ),
                 )
                 if budget_notice:
@@ -1249,11 +1332,11 @@ class AuthorAgent:
                 messages.append({"role": "user", "content": repair_prompt})
 
                 t0_rep = time.perf_counter()
-                rep_llm_messages = self._compact_tool_messages(
-                    messages, keep_recent_turns=2
+                messages, compact_anchor = self._compact_messages_blockwise(
+                    messages, block_turns=6, prev_compact_asst_idx=compact_anchor
                 )
                 repair_msg = self._invoke_llm(
-                    rep_llm_messages, allow_tools=True, tool_specs=active_tool_specs
+                    messages, allow_tools=True, tool_specs=active_tool_specs
                 )
                 rep_p, rep_c, rep_r = extract_usage_tokens(repair_msg.get("_usage"))
                 rep_cost_usd = extract_usage_cost(repair_msg.get("_usage"))
@@ -1279,11 +1362,11 @@ class AuthorAgent:
                                 "content": res_out,
                             }
                         )
-                    rep_llm_messages2 = self._compact_tool_messages(
-                        messages, keep_recent_turns=2
+                    messages, compact_anchor = self._compact_messages_blockwise(
+                        messages, block_turns=6, prev_compact_asst_idx=compact_anchor
                     )
                     repair_msg = self._invoke_llm(
-                        rep_llm_messages2,
+                        messages,
                         allow_tools=False,
                         tool_specs=active_tool_specs,
                     )
@@ -1435,6 +1518,7 @@ class AuthorAgent:
         called_tools: set[str] = set()
         called_expert_query = False
         json_nudges = 0
+        ts_compact_anchor = 0
         req = [str(t) for t in (required_tools or []) if str(t).strip()]
         try:
             for turn_idx in range(1, num_iters + 1):
@@ -1456,6 +1540,9 @@ class AuthorAgent:
                         }
                     )
                 t0_turn = time.perf_counter()
+                messages, ts_compact_anchor = self._compact_messages_blockwise(
+                    messages, block_turns=6, prev_compact_asst_idx=ts_compact_anchor
+                )
                 msg = self._invoke_llm(
                     messages, allow_tools=allow_tools, tool_specs=tool_specs
                 )

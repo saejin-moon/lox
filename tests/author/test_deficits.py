@@ -1145,3 +1145,162 @@ def test_structural_tick_hotspots_surface_dominant_function(tmp_path):
     assert "Structural Tick Hotspots" in rep.expert_parity_gaps
     assert "explore_loop" in rep.expert_parity_gaps
     assert "SEARCH" in rep.expert_parity_gaps
+
+
+def test_v5_deficits_depth_tiers_bloat_dormant_and_stagnation_onset(tmp_path):
+    """Verifies prevalence-first depth-tier loss table, function×action matrix, cohort contrast, multi-skill bloat false-positive fix, dormant/protected branch queries, and stagnation-onset replay anchor."""
+    import json
+
+    from lox.author.swarm_deficits import DeficitAnalyzer
+    from lox.db.schema import connect_db, init_db
+    from lox.env.actions import Action
+    from lox.env.harness import NetHackHarness
+
+    dbp = str(tmp_path / "deficits_v5.duckdb")
+    init_db(dbp).close()
+
+    h = NetHackHarness(role="val-hum-law-fem", max_steps=12)
+    sample_bytes = bytes([int(Action.SEARCH)] * 20)
+    try:
+        h.reset(55)
+        for _ in range(6):
+            h.step(int(Action.SEARCH))
+    finally:
+        h.close()
+
+    con = connect_db(dbp, read_only=False)
+    try:
+        # Generation 150 champion + prior Generation 149 champion for dormant comparison
+        for gen, bid, is_champ in (
+            (149, "batch_swarm_g149_inc_retained_1", False),
+            (150, "batch_swarm_g150_inc_retained_1", True),
+        ):
+            con.execute(
+                """
+                INSERT INTO batches (batch_id, generation, mode, avg_depth, max_depth, hypothesis_passed)
+                VALUES (?, ?, 'SWARM', 3.5, 9, ?)
+                """,
+                [bid, gen, is_champ],
+            )
+
+        # G150 function_stats includes rare active branch (1 episode, 15 calls -> NOT dormant!)
+        # and omits dormant_kite_retreat (0 calls -> MUST be flagged dormant!).
+        con.execute(
+            """
+            INSERT INTO function_stats (
+                batch_id, generation, function_name, episodes_triggered, trigger_rate,
+                total_calls, total_turns_active, avg_depth_when_triggered,
+                death_rate_while_active, ochiai_good_run_score, liblit_failure_score
+            )
+            VALUES
+                ('batch_swarm_g150_inc_retained_1', 150, 'active_but_rare_fn', 1, 0.06, 15, 10, 4.0, 0.0, 0.10, 0.05),
+                ('batch_swarm_g150_inc_retained_1', 150, 'skills.explore.frontier_step', 16, 1.0, 200, 180, 3.0, 0.50, 0.20, 0.4),
+                ('batch_swarm_g150_inc_retained_1', 150, 'skills.descent.stair_anchor', 6, 0.375, 14, 14, 8.2, 0.0, 0.85, 0.02)
+            """
+        )
+
+        # Shallow stalled run (Dlvl 1..2, last_progress_turn=45) and deep run (Dlvl 8)
+        for idx in range(16):
+            is_deep = idx < 4
+            rid = f"r150_{idx}"
+            sd = 300 + idx
+            md = 8 if is_deep else 2
+            turns = 900 if is_deep else 260
+            end_r = "killed by fire ant" if is_deep else "max_steps"
+            ms = json.dumps(
+                {
+                    "last_progress_turn": 45 if not is_deep else 420,
+                    "stagnation_turns": 160 if not is_deep else 10,
+                    "top_stagnation_fn": "skills.explore.frontier_step",
+                    "inflections": [
+                        {"step": 2, "turn": 45, "summary": "stalled_frontier"}
+                    ],
+                }
+            )
+            con.execute(
+                """
+                INSERT INTO runs (
+                    run_id, batch_id, generation, seed, depth, max_depth, score, turns,
+                    final_hp, max_hp, final_ac, xp_level, end_reason, run_kind, action_bytes, milestones_json
+                )
+                VALUES (?, 'batch_swarm_g150_inc_retained_1', 150, ?, ?, ?, ?, ?, 12, 18, ?, ?, ?, 'champion', ?, ?)
+                """,
+                [
+                    rid,
+                    sd,
+                    md,
+                    md,
+                    1200 if is_deep else 40,
+                    turns,
+                    1 if is_deep else 6,
+                    6 if is_deep else 2,
+                    end_r,
+                    sample_bytes if not is_deep else b"",
+                    ms,
+                ],
+            )
+            # Early ticks at turn 45 vs deep ticks
+            con.execute(
+                """
+                INSERT INTO ticks (run_id, step_idx, turn, depth, hp, max_hp, ac, xp_level, action_name, active_function)
+                VALUES
+                    (?, 1, 10, 1, 16, 16, 5, 1, 'E', 'skills.explore.frontier_step'),
+                    (?, 2, 45, 2, 14, 16, 5, 2, 'SEARCH', 'skills.explore.frontier_step'),
+                    (?, 3, 250, ?, 12, 18, ?, ?, 'DOWN', 'skills.descent.stair_anchor')
+                """,
+                [rid, rid, rid, md, 1 if is_deep else 6, 6 if is_deep else 2],
+            )
+    finally:
+        con.close()
+
+    # Modular skills totaling > 800 LOC across 3 files, each < 300 LOC -> bloat_warning must stay False!
+    body_290 = "from lox.env.actions import Action\n" + "\n".join(
+        f"X_{i} = {i}" for i in range(285)
+    )
+    skills = {"goals/a": body_290, "goals/b": body_290, "goals/c": body_290}
+    pol_v5 = (
+        "from lox.env.actions import Action\n"
+        "class Policy:\n"
+        "    def active_but_rare_fn(self, s):\n"
+        "        return Action.N\n"
+        "    def dormant_kite_retreat(self, s):\n"
+        "        return Action.E\n"
+        "    def step(self, s):\n"
+        "        if s.hp < 0:\n"
+        "            return self.dormant_kite_retreat(s)\n"
+        "        if s.depth > 99:\n"
+        "            return self.active_but_rare_fn(s)\n"
+        "        return Action.E\n"
+    )
+    rep = DeficitAnalyzer(dbp).analyze(
+        generation=151,
+        current_policy=pol_v5,
+        skills=skills,
+    )
+    assert rep.bloat_warning is False
+    assert (
+        "Depth-Tier Attrition Table" in rep.depth_tier_loss_table
+        and "Dlvl 2-3" in rep.depth_tier_loss_table
+    )
+    assert "frontier_step" in rep.function_action_matrix
+    assert (
+        "Shallow" in rep.cohort_contrast_summary
+        and "Deep" in rep.cohort_contrast_summary
+    )
+    assert any("dormant_kite_retreat" in d for d in rep.dormant_branches)
+    assert not any("active_but_rare_fn" in d for d in rep.dormant_branches)
+    assert any("stair_anchor" in str(p.get("fn", "")) for p in rep.protected_branches)
+
+    brief = rep.format_brief()
+    assert "Depth-Tier Attrition Table" in brief
+    assert "Function x Action Footprint" in brief
+    assert "Cohort Contrast" in brief
+
+    # Verify stagnation-onset evidence & anchored fixture step_idx=2
+    assert rep.fail_clusters and any(
+        "stagnation_onset=T45" in c.evidence
+        and any(
+            int(f.get("stop_at_byte_idx", 0)) == 2 for f in (c.replay_fixtures or [])
+        )
+        for c in rep.fail_clusters
+    )

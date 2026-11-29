@@ -114,6 +114,12 @@ class GameState:
         "_trap_grid_cache",
         "_stairs_down_positions_cache",
         "_stairs_up_positions_cache",
+        "_boulder_positions_cache",
+        "_altar_positions_cache",
+        "_fountain_positions_cache",
+        "_portal_positions_cache",
+        "_stairs_down_pos_cache",
+        "_stairs_up_pos_cache",
         "x",
         "y",
         "pos",
@@ -248,6 +254,12 @@ class GameState:
         self._trap_grid_cache: list[list[bool]] | None = None
         self._stairs_down_positions_cache: list[tuple[int, int]] | None = None
         self._stairs_up_positions_cache: list[tuple[int, int]] | None = None
+        self._boulder_positions_cache: list[tuple[int, int]] | None = None
+        self._altar_positions_cache: list[tuple[int, int]] | None = None
+        self._fountain_positions_cache: list[tuple[int, int]] | None = None
+        self._portal_positions_cache: list[tuple[int, int]] | None = None
+        self._stairs_down_pos_cache: Any = False
+        self._stairs_up_pos_cache: Any = False
 
         if mem is None:
             self.mem = WorldMemory()
@@ -433,11 +445,30 @@ class GameState:
     @property
     def inventory(self) -> list[InventoryItem]:
         if self._inventory_cache is None:
-            items: list[InventoryItem] = []
             inv_letters = self.inv_letters
             inv_strs = self.inv_strs
             inv_glyphs = self.inv_glyphs
             inv_oclasses = self.inv_oclasses
+            mem = self.mem
+            sig: tuple[bytes, bytes, bytes, bytes] | None = None
+            if (
+                mem is not None
+                and hasattr(mem, "_inv_sig")
+                and hasattr(inv_letters, "tobytes")
+                and hasattr(inv_strs, "tobytes")
+                and hasattr(inv_glyphs, "tobytes")
+                and hasattr(inv_oclasses, "tobytes")
+            ):
+                sig = (
+                    inv_letters.tobytes(),
+                    inv_strs.tobytes(),
+                    inv_glyphs.tobytes(),
+                    inv_oclasses.tobytes(),
+                )
+                if mem._inv_sig == sig and mem._inv_items_cache is not None:
+                    self._inventory_cache = _CallableList(list(mem._inv_items_cache))
+                    return self._inventory_cache
+            items: list[InventoryItem] = []
             for i in range(len(inv_letters)):
                 let_b = int(inv_letters[i])
                 if let_b == 0:
@@ -471,6 +502,21 @@ class GameState:
                     )
                 )
             self._inventory_cache = _CallableList(items)
+            if (
+                self.mem is not None
+                and hasattr(self.mem, "_inv_sig")
+                and hasattr(inv_letters, "tobytes")
+                and hasattr(inv_strs, "tobytes")
+                and hasattr(inv_glyphs, "tobytes")
+                and hasattr(inv_oclasses, "tobytes")
+            ):
+                self.mem._inv_sig = (
+                    inv_letters.tobytes(),
+                    inv_strs.tobytes(),
+                    inv_glyphs.tobytes(),
+                    inv_oclasses.tobytes(),
+                )
+                self.mem._inv_items_cache = tuple(items)
         return self._inventory_cache
 
     # --- Screen & NLE C Table Queries ---
@@ -877,16 +923,27 @@ class GameState:
     @property
     def altar_positions(self) -> list[tuple[int, int]]:
         """All visible or remembered altar coordinates on the current floor."""
-        return self._feature_positions(ord("_"))
+        cached = self._altar_positions_cache
+        if cached is None:
+            cached = self._feature_positions(ord("_"))
+            self._altar_positions_cache = cached
+        return cached
 
     @property
     def fountain_positions(self) -> list[tuple[int, int]]:
         """All visible or remembered fountain coordinates on the current floor."""
-        return self._feature_positions(ord("{"))
+        cached = self._fountain_positions_cache
+        if cached is None:
+            cached = self._feature_positions(ord("{"))
+            self._fountain_positions_cache = cached
+        return cached
 
     @property
     def portal_positions(self) -> list[tuple[int, int]]:
         """All visible or remembered magic portal coordinates on the current floor."""
+        cached = self._portal_positions_cache
+        if cached is not None:
+            return cached
         mask = _IS_PORTAL_GLYPH_LUT[self.glyphs]
         if (
             self.mem is not None
@@ -897,33 +954,45 @@ class GameState:
             valid_rg = np.where((rg > 0) & (rg < _MAX_GLYPH), rg, 0)
             mask = mask | _IS_PORTAL_GLYPH_LUT[valid_rg]
         ys, xs = np.where(mask)
-        return list(zip(ys.tolist(), xs.tolist()))
+        cached = list(zip(ys.tolist(), xs.tolist()))
+        self._portal_positions_cache = cached
+        return cached
 
     @property
     def stairs_down_pos(self) -> tuple[int, int] | None:
         """Finds the coordinates of the staircase down on the current screen, if visible."""
+        cached = self._stairs_down_pos_cache
+        if cached is not False:
+            return cached
+        res: tuple[int, int] | None = None
         stairs = np.argwhere(self.chars == ord(">"))
         if len(stairs) > 0:
-            return (int(stairs[0, 0]), int(stairs[0, 1]))
-        if getattr(self, "is_on_stairs_down", False):
-            return (self.y, self.x)
-        if self.mem is not None:
+            res = (int(stairs[0, 0]), int(stairs[0, 1]))
+        elif getattr(self, "is_on_stairs_down", False):
+            res = (self.y, self.x)
+        elif self.mem is not None:
             rem = np.argwhere(self.mem.remembered_chars == ord(">"))
             if len(rem) > 0:
-                return (int(rem[0, 0]), int(rem[0, 1]))
-        return None
+                res = (int(rem[0, 0]), int(rem[0, 1]))
+        self._stairs_down_pos_cache = res
+        return res
 
     @property
     def stairs_up_pos(self) -> tuple[int, int] | None:
         """Finds the coordinates of the staircase up on the current screen, if visible."""
+        cached = self._stairs_up_pos_cache
+        if cached is not False:
+            return cached
+        res: tuple[int, int] | None = None
         stairs = np.argwhere(self.chars == ord("<"))
         if len(stairs) > 0:
-            return (int(stairs[0, 0]), int(stairs[0, 1]))
-        if self.mem is not None:
+            res = (int(stairs[0, 0]), int(stairs[0, 1]))
+        elif self.mem is not None:
             rem = np.argwhere(self.mem.remembered_chars == ord("<"))
             if len(rem) > 0:
-                return (int(rem[0, 0]), int(rem[0, 1]))
-        return None
+                res = (int(rem[0, 0]), int(rem[0, 1]))
+        self._stairs_up_pos_cache = res
+        return res
 
     # --- Full 24x80 Terminal & Text Queries ---
     @property
@@ -1407,8 +1476,12 @@ class GameState:
     @property
     def boulder_positions(self) -> list[tuple[int, int]]:
         """Returns (y, x) coordinates of all visible boulders on the current floor."""
-        ys, xs = np.where(_IS_BOULDER_GLYPH_LUT[self.glyphs])
-        return list(zip(ys.tolist(), xs.tolist()))
+        cached = self._boulder_positions_cache
+        if cached is None:
+            ys, xs = np.where(_IS_BOULDER_GLYPH_LUT[self.glyphs])
+            cached = list(zip(ys.tolist(), xs.tolist()))
+            self._boulder_positions_cache = cached
+        return cached
 
     @property
     def passable_mask(self) -> np.ndarray:

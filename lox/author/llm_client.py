@@ -157,6 +157,36 @@ def compact_tool_messages(
     return compacted
 
 
+# Backwards-compatible exports + KV-cache-safe block compaction
+def compact_messages_blockwise(
+    messages: list[dict[str, Any]],
+    *,
+    block_turns: int = 6,
+    keep_recent_turns: int = 2,
+    max_old_chars: int = 600,
+    head_chars: int = 350,
+    max_old_tool_arg_chars: int = 1000,
+    prev_compact_asst_idx: int = 0,
+) -> tuple[list[dict[str, Any]], int]:
+    """
+    Freezes prompt prefix byte-for-byte between compaction blocks (`block_turns`)
+    so provider KV caches stay warm across turns instead of thrashing every turn.
+    Returns `(messages_for_llm, updated_prev_compact_asst_idx)`.
+    """
+    asst_indices = [i for i, m in enumerate(messages) if m.get("role") == "assistant"]
+    if (len(asst_indices) - prev_compact_asst_idx) < max(1, int(block_turns)):
+        return messages, prev_compact_asst_idx
+    compacted = compact_tool_messages(
+        messages,
+        keep_recent_turns=keep_recent_turns,
+        max_old_chars=max_old_chars,
+        head_chars=head_chars,
+        max_old_tool_arg_chars=max_old_tool_arg_chars,
+    )
+    next_anchor = max(0, len(asst_indices) - max(1, int(keep_recent_turns)))
+    return compacted, next_anchor
+
+
 def _raise_if_auth_error(resp: httpx.Response) -> None:
     if resp.status_code in (401, 402, 403):
         err_detail = resp.text[:200]
@@ -202,11 +232,13 @@ def call_llm_api(
             model_id = f"{model_id}:{routing}"
 
     api_messages = messages
-    if prov in ("openrouter", "anthropic") and messages:
+    if messages:
+        _bp_sep = "\n<!-- LOX_CACHE_BREAKPOINT -->\n"
         api_messages = []
         for idx_m, m_item in enumerate(messages):
             if (
-                idx_m == 0
+                prov in ("openrouter", "anthropic")
+                and idx_m == 0
                 and m_item.get("role") == "system"
                 and isinstance(m_item.get("content"), str)
             ):
@@ -222,6 +254,35 @@ def call_llm_api(
                         ],
                     }
                 )
+            elif (
+                idx_m == 1
+                and m_item.get("role") == "user"
+                and isinstance(m_item.get("content"), str)
+                and _bp_sep in m_item["content"]
+            ):
+                shared_pfx, peer_sfx = m_item["content"].split(_bp_sep, 1)
+                if prov in ("openrouter", "anthropic") and shared_pfx.strip():
+                    blocks: list[dict[str, Any]] = [
+                        {
+                            "type": "text",
+                            "text": shared_pfx,
+                            "cache_control": {"type": "ephemeral"},
+                        }
+                    ]
+                    if peer_sfx.strip():
+                        blocks.append({"type": "text", "text": "\n" + peer_sfx})
+                    api_messages.append({"role": "user", "content": blocks})
+                else:
+                    api_messages.append(
+                        {
+                            **m_item,
+                            "content": (
+                                shared_pfx + "\n" + peer_sfx
+                                if peer_sfx.strip()
+                                else shared_pfx
+                            ),
+                        }
+                    )
             else:
                 api_messages.append(m_item)
 

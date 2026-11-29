@@ -77,6 +77,8 @@ class SwarmCampaignOrchestrator:
         reasoning_effort: str = "medium",
         routing: str = "nitro",
         expert_model: str | None = None,
+        meta_model: str | None = None,
+        meta_turns: int = 6,
         race_seeds: int | None = None,
         scenario_gate: str = "off",
         prune_ticks: bool = True,
@@ -96,6 +98,12 @@ class SwarmCampaignOrchestrator:
             self.expert_model = DEFAULT_EXPERT_MODEL
         else:
             self.expert_model = str(model)
+        self.meta_model = (
+            str(meta_model).strip()
+            if meta_model is not None and str(meta_model).strip()
+            else str(self.model)
+        )
+        self.meta_turns = max(1, int(meta_turns))
         self.race_seeds = max(4, int(race_seeds)) if race_seeds is not None else None
         self.scenario_gate = (
             str(scenario_gate or "off").strip().lower()
@@ -148,11 +156,12 @@ class SwarmCampaignOrchestrator:
         self.referee = SwarmReferee(max_tournament_peers=max(4, int(self.num_workers)))
         self.directive_planner = SwarmDirectivePlanner(
             provider=self.provider,
-            model=self.model,
+            model=self.meta_model,
             db_path=self.db_path,
             theories_store=self.theories,
             reasoning_effort=self.reasoning_effort,
             routing=self.routing,
+            max_turns=self.meta_turns,
         )
         self.campaign_start_time = time.time()
         self._plateau_streak: int = self._compute_depth_plateau_streak()
@@ -364,67 +373,9 @@ class SwarmCampaignOrchestrator:
             if n_select >= 4
             else None
         )
-        used_eval_seeds = set(seeds) | set(select_seeds or [])
-        probe_seeds: list[int] = []
-        if int(self.seeds_per_batch) >= 32:
-            target_probes = 12
-        elif int(self.seeds_per_batch) >= 12:
-            target_probes = 6
-        elif int(self.seeds_per_batch) >= 6:
-            target_probes = 2
-        else:
-            target_probes = 0
-        if target_probes > 0:
-            p_cand = 5_000_000 + int(generation) * 10_000
-            while len(probe_seeds) < target_probes:
-                if p_cand not in used_eval_seeds:
-                    probe_seeds.append(p_cand)
-                    used_eval_seeds.add(p_cand)
-                p_cand += 1
-
-        raw_shard_seeds = list(
-            dict.fromkeys(
-                deficit_report.d_succ_seeds[:4]
-                + [sd for cl in clusters for sd in cl.sample_seeds[:4]]
-            )
-        ) or [1, 2]
-        max_shard = min(32, max(2, int(self.seeds_per_batch)))
-        hist_cap = min(20, max(2, max_shard - len(probe_seeds)))
-        shard_seeds = list(dict.fromkeys(raw_shard_seeds[:hist_cap] + probe_seeds))[
-            :max_shard
-        ]
-        incumbent_shard_runs: dict[int, dict[str, Any]] = {}
-        if current_policy.strip() and shard_seeds:
-            inc_shard_bid = f"incubate_inc_g{generation}_{int(time.time())}"
-            inc_shard = self.eval_pool.evaluate_batch(
-                batch_id=inc_shard_bid,
-                policy_code=current_policy,
-                macros_code="",
-                skills=initial_skills,
-                target_episodes=len(shard_seeds),
-                priority_seeds=shard_seeds,
-                max_steps=active_max_steps,
-                record_ticks=True,
-            )
-            inc_shard_list = [dict(r) for r in (inc_shard.get("runs", []) or [])]
-            for r in inc_shard_list:
-                incumbent_shard_runs[int(r.get("seed", 0))] = r
-            if inc_shard_list:
-                try:
-                    self.db_logger.save_runs_and_ticks(
-                        batch_id=inc_shard_bid,
-                        generation=generation,
-                        run_kind="incubate_baseline",
-                        peer_id="incumbent",
-                        runs=inc_shard_list,
-                        run_id_prefix=f"g{generation}_inc_base",
-                    )
-                except Exception as exc:
-                    ui.warn(
-                        f"Gen {generation}: incubate_baseline persistence failed ({exc})"
-                    )
-
         # 3. Layout A — Fixed 4-Peer Balanced Team (`2 Reactive + 2 Proactive`)
+        #    Run the Chief Diagnostician BEFORE `inc_shard` so `target_seeds` are
+        #    pre-evaluated in the incumbent baseline and retired branches are dropped.
         active_stone: dict[str, Any] | None = None
         active_branch: dict[str, Any] | None = None
         if current_policy.strip():
@@ -495,9 +446,97 @@ class SwarmCampaignOrchestrator:
                     f"{pid}->{d.get('focus_subsystem', d.get('target_cluster_id', '?'))}"
                     for pid, d in planned_directives.items()
                 )
-                ui.info(f"Gen {generation} Meta-Directives (--model): {dir_summary}")
+                ui.info(
+                    f"Gen {generation} Meta-Directives ({self.meta_model}): {dir_summary}"
+                )
         except Exception as exc:
             ui.warn(f"Gen {generation}: Directive planner skipped ({exc})")
+
+        if (
+            planned_directives.get("proactive_2", {}).get("retire_active_branch")
+            and active_branch is not None
+        ):
+            _bid = str(active_branch.get("branch_id", "") or "")
+            if _bid:
+                try:
+                    self.db_logger.update_proactive_branch_status(_bid, "meta_retired")
+                except Exception as exc:
+                    ui.warn(
+                        f"Gen {generation}: failed to retire proactive branch {_bid} ({exc})"
+                    )
+            ui.info(
+                f"Gen {generation}: Chief Diagnostician retired proactive branch `{_bid}` -> meta_retired."
+            )
+            active_branch = None
+
+        meta_target_seeds: list[int] = []
+        for _d in planned_directives.values():
+            for _ts in _d.get("target_seeds") or []:
+                try:
+                    meta_target_seeds.append(int(_ts))
+                except (TypeError, ValueError):
+                    pass
+
+        used_eval_seeds = set(seeds) | set(select_seeds or [])
+        probe_seeds: list[int] = []
+        if int(self.seeds_per_batch) >= 32:
+            target_probes = 12
+        elif int(self.seeds_per_batch) >= 12:
+            target_probes = 6
+        elif int(self.seeds_per_batch) >= 6:
+            target_probes = 2
+        else:
+            target_probes = 0
+        if target_probes > 0:
+            p_cand = 5_000_000 + int(generation) * 10_000
+            while len(probe_seeds) < target_probes:
+                if p_cand not in used_eval_seeds:
+                    probe_seeds.append(p_cand)
+                    used_eval_seeds.add(p_cand)
+                p_cand += 1
+
+        raw_shard_seeds = list(
+            dict.fromkeys(
+                meta_target_seeds
+                + deficit_report.d_succ_seeds[:4]
+                + [sd for cl in clusters for sd in cl.sample_seeds[:4]]
+            )
+        ) or [1, 2]
+        max_shard = min(32, max(2, int(self.seeds_per_batch)))
+        hist_cap = min(20, max(2, max_shard - len(probe_seeds)))
+        shard_seeds = list(dict.fromkeys(raw_shard_seeds[:hist_cap] + probe_seeds))[
+            :max_shard
+        ]
+        incumbent_shard_runs: dict[int, dict[str, Any]] = {}
+        if current_policy.strip() and shard_seeds:
+            inc_shard_bid = f"incubate_inc_g{generation}_{int(time.time())}"
+            inc_shard = self.eval_pool.evaluate_batch(
+                batch_id=inc_shard_bid,
+                policy_code=current_policy,
+                macros_code="",
+                skills=initial_skills,
+                target_episodes=len(shard_seeds),
+                priority_seeds=shard_seeds,
+                max_steps=active_max_steps,
+                record_ticks=True,
+            )
+            inc_shard_list = [dict(r) for r in (inc_shard.get("runs", []) or [])]
+            for r in inc_shard_list:
+                incumbent_shard_runs[int(r.get("seed", 0))] = r
+            if inc_shard_list:
+                try:
+                    self.db_logger.save_runs_and_ticks(
+                        batch_id=inc_shard_bid,
+                        generation=generation,
+                        run_kind="incubate_baseline",
+                        peer_id="incumbent",
+                        runs=inc_shard_list,
+                        run_id_prefix=f"g{generation}_inc_base",
+                    )
+                except Exception as exc:
+                    ui.warn(
+                        f"Gen {generation}: incubate_baseline persistence failed ({exc})"
+                    )
 
         peer_assignments = build_layout_a_assignments(
             generation=generation,
@@ -515,7 +554,7 @@ class SwarmCampaignOrchestrator:
             near_misses=self._near_misses,
         )
 
-        peer_tool_turns = max(22, int(self.turns_per_worker) * 6)
+        peer_tool_turns = max(14, int(self.turns_per_worker) * 4)
         peer_candidates: list[PeerCandidate] = []
         use_expert_model_for_p2 = bool(
             self.expert_model and self.expert_model != self.model
@@ -543,13 +582,18 @@ class SwarmCampaignOrchestrator:
                 if (use_expert_model_for_p2 and peer_id == "proactive_2")
                 else self.model
             )
+            p_tool_turns = (
+                max(peer_tool_turns, 18)
+                if peer_id == "proactive_2"
+                else peer_tool_turns
+            )
             peer = SwarmPeerAgent(
                 peer_id=peer_id,
                 provider=self.provider,
                 model=peer_model,
                 db_path=self.db_path,
                 theories_store=self.theories,
-                max_tool_turns=peer_tool_turns,
+                max_tool_turns=p_tool_turns,
                 reasoning_effort=self.reasoning_effort,
                 routing=self.routing,
                 scenario_gate=self.scenario_gate,
