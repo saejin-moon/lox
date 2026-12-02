@@ -144,11 +144,84 @@ class NetHackSymbolRegistry:
                     self._objects_by_name[full_name] = obj_data
                 if raw_name not in self._objects_by_name:
                     self._objects_by_name[raw_name] = obj_data
+                if oc_descr and oc_descr not in self._objects_by_name:
+                    self._objects_by_name[oc_descr] = obj_data
             except Exception:
                 break
 
+    @staticmethod
+    def _normalize_monster_query(name: str) -> str:
+        s = str(name or "").strip().lower()
+        changed = True
+        while changed and s:
+            changed = False
+            for prefix in (
+                "a ",
+                "an ",
+                "the ",
+                "blessed ",
+                "uncursed ",
+                "cursed ",
+                "partly eaten ",
+                "corpse of a ",
+                "corpse of an ",
+                "corpse of ",
+                "statue of a ",
+                "statue of an ",
+                "statue of ",
+            ):
+                if s.startswith(prefix):
+                    s = s[len(prefix) :].strip()
+                    changed = True
+        if s.endswith(" corpse"):
+            s = s[:-7].strip()
+        elif s.endswith(" corpses") and len(s) > 8:
+            s = s[:-8].strip()
+        return s
+
+    @staticmethod
+    def _normalize_item_query(name: str) -> str:
+        import re
+
+        s = str(name or "").strip().lower()
+        # Strip leading quantity or enchantment prefixes iteratively
+        changed = True
+        while changed and s:
+            changed = False
+            m_qty = re.match(r"^\d+\s+", s)
+            if m_qty:
+                s = s[m_qty.end() :].strip()
+                changed = True
+            for prefix in (
+                "a ",
+                "an ",
+                "the ",
+                "blessed ",
+                "uncursed ",
+                "cursed ",
+                "rusty ",
+                "corroded ",
+                "burnt ",
+                "rotted ",
+                "thoroughly ",
+                "very ",
+                "diluted ",
+                "partially used ",
+            ):
+                if s.startswith(prefix):
+                    s = s[len(prefix) :].strip()
+                    changed = True
+            m_ench = re.match(r"^[+-]\d+\s+", s)
+            if m_ench:
+                s = s[m_ench.end() :].strip()
+                changed = True
+        paren_idx = s.find(" (")
+        if paren_idx != -1:
+            s = s[:paren_idx].strip()
+        return s
+
     def query_monster(self, name: str) -> dict[str, Any] | None:
-        q = str(name or "").strip().lower()
+        q = self._normalize_monster_query(name)
         if not q:
             return None
         if q in self._monsters_by_name:
@@ -163,34 +236,54 @@ class NetHackSymbolRegistry:
         return None
 
     def query_item(self, name: str) -> dict[str, Any] | None:
-        q = str(name or "").strip().lower()
+        q = self._normalize_item_query(name)
         if not q:
             return None
-        if q in self._objects_by_name:
-            return self._objects_by_name[q]
-        for oname, data in self._objects_by_name.items():
-            if q == oname or q in oname.split():
-                return data
-        for oname, data in self._objects_by_name.items():
-            if q in oname:
-                return data
+        candidates = [q]
+        if q.endswith("s") and len(q) > 3:
+            candidates.append(q[:-1])
+        for cand in candidates:
+            if cand in self._objects_by_name:
+                return self._objects_by_name[cand]
+        for cand in candidates:
+            for oname, data in self._objects_by_name.items():
+                if cand == oname or cand in oname.split():
+                    return data
+        for cand in candidates:
+            for oname, data in self._objects_by_name.items():
+                if cand in oname:
+                    return data
         return None
 
     def search_monsters(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
-        q = str(query).strip().lower()
-        matches = []
+        q = self._normalize_monster_query(query)
+        if not q:
+            return []
+        matches: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
         for mname, data in self._monsters_by_name.items():
             if q in mname:
+                mid = int(data["id"])
+                if mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
                 matches.append(data)
                 if len(matches) >= limit:
                     break
         return matches
 
     def search_items(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
-        q = str(query).strip().lower()
-        matches = []
+        q = self._normalize_item_query(query)
+        if not q:
+            return []
+        matches: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
         for oname, data in self._objects_by_name.items():
             if q in oname:
+                oid = int(data["id"])
+                if oid in seen_ids:
+                    continue
+                seen_ids.add(oid)
                 matches.append(data)
                 if len(matches) >= limit:
                     break

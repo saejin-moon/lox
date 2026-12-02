@@ -272,6 +272,9 @@ class Policy:
         self.ws = world.WorldState()
         self.goals = goals.GoalRunner()
 
+    def observe_only(self, state):
+        self.ws.observe(state)
+
     def step(self, state):
         self.ws.observe(state)
 

@@ -1,48 +1,39 @@
 """
-Utility to reset the LOX campaign to Generation 0 clean state
-while preserving the offline Wiki and expert ascensions corpus.
+Utility to reset a LOX v2 campaign to Generation 0 clean state
+while preserving the offline Wiki, real `expert_runs`, and verified `source='reference'`
+frontier checkpoints (unless `--purge-reference` is passed).
 """
 
+from __future__ import annotations
+
 import os
+import shutil
+from pathlib import Path
 
 import duckdb
 
 DB_PATH = "data/lox.duckdb"
 POLICY_PATH = "data/workspace/policy.py"
-MACROS_PATH = "data/workspace/macros.py"
 
 
 def reset_clean(
     db_path: str = DB_PATH,
     policy_path: str = POLICY_PATH,
-    macros_path: str = MACROS_PATH,
-    theories_path: str | None = None,
+    macros_path: str | None = None,
     frontier_dir: str | None = None,
     seed_starter: bool = False,
-):
-    import shutil
-    from pathlib import Path
-
+    purge_reference: bool = False,
+) -> None:
     workspace_dir = Path(policy_path).parent
 
     if os.path.exists(policy_path):
         os.remove(policy_path)
         print(f"Removed {policy_path}")
-    if os.path.exists(macros_path):
+    if macros_path and os.path.exists(macros_path):
         os.remove(macros_path)
         print(f"Removed {macros_path}")
 
-    status_md = workspace_dir / "STATUS.md"
-    if status_md.exists():
-        os.remove(status_md)
-        print(f"Removed {status_md}")
-
-    for extra_name in (
-        "checkpoints",
-        "frontier",
-        "nethack_scenarios",
-        "campaign_errors.log",
-    ):
+    for extra_name in ("STATUS.md", "checkpoints", "frontier", "campaign_errors.log"):
         extra_p = workspace_dir / extra_name
         if extra_p.is_dir():
             shutil.rmtree(extra_p)
@@ -62,28 +53,12 @@ def reset_clean(
         from lox.lang.starter import build_clean_option_a_starter
 
         starter_pol, starter_skills = build_clean_option_a_starter()
-        Path(policy_path).parent.mkdir(parents=True, exist_ok=True)
+        workspace_dir.mkdir(parents=True, exist_ok=True)
         Path(policy_path).write_text(starter_pol, encoding="utf-8")
         write_skills_dir(
             skills_dir, starter_skills, sync=True, ensure_trailing_newline=False
         )
         print(f"Seeded bare Option-A Gen 0 starter ({len(starter_skills)} modules)")
-
-    for theory_p in (
-        Path(theories_path) if theories_path else (workspace_dir / "theories.lance"),
-        workspace_dir / "theories.duckdb",
-    ):
-        if theory_p.is_dir():
-            shutil.rmtree(theory_p)
-            print(f"Cleared {theory_p}")
-        elif theory_p.exists():
-            os.remove(theory_p)
-            print(f"Removed {theory_p}")
-
-    if frontier_dir is None and Path(policy_path).parent.as_posix().endswith(
-        "data/workspace"
-    ):
-        frontier_dir = "data/frontier"
 
     if frontier_dir:
         f_path = Path(frontier_dir)
@@ -95,43 +70,65 @@ def reset_clean(
     if os.path.exists(db_path):
         con = duckdb.connect(db_path)
         try:
-            for table in [
-                "batches",
-                "runs",
-                "ticks",
-                "function_stats",
-                "policies",
-                "experiments",
-                "discoveries",
-                "synthesis_logs",
-                "theories",
-                "tournament_attempts",
-                "archive_policies",
-                "stepping_stones",
-                "proactive_branches",
-            ]:
-                try:
+            tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
+            for table in ("v2_runs", "v2_archive"):
+                if table in tables:
                     con.execute(f"DELETE FROM {table}")
                     print(f"Cleared table `{table}`")
-                except Exception as del_exc:
-                    print(f"Warning: failed clearing table `{table}`: {del_exc}")
-            try:
-                exp_count = con.execute("SELECT COUNT(*) FROM expert_runs").fetchone()[
-                    0
-                ]
-                print(f"Preserved `expert_runs` ({exp_count} expert runs ready)")
-            except Exception as exp_exc:
-                print(f"Warning: could not count `expert_runs`: {exp_exc}")
+            if "frontier_checkpoints" in tables:
+                if purge_reference:
+                    con.execute("DELETE FROM frontier_checkpoints")
+                    print(
+                        "Cleared table `frontier_checkpoints` (including reference bank)"
+                    )
+                else:
+                    con.execute(
+                        "DELETE FROM frontier_checkpoints WHERE source = 'self'"
+                    )
+                    ref_row = con.execute(
+                        "SELECT COUNT(*) FROM frontier_checkpoints WHERE source = 'reference'"
+                    ).fetchone()
+                    ref_cnt = (
+                        int(ref_row[0])
+                        if ref_row is not None and ref_row[0] is not None
+                        else 0
+                    )
+                    print(
+                        f"Cleared self checkpoints from `frontier_checkpoints` "
+                        f"(preserved {ref_cnt} reference checkpoints)"
+                    )
+            if "expert_runs" in tables:
+                exp_row = con.execute("SELECT COUNT(*) FROM expert_runs").fetchone()
+                exp_cnt = (
+                    int(exp_row[0])
+                    if exp_row is not None and exp_row[0] is not None
+                    else 0
+                )
+                print(f"Preserved {exp_cnt} rows in `expert_runs`")
         finally:
             con.close()
 
-        from lox.db.schema import init_db
-
-        con_init = init_db(db_path)
-        con_init.close()
-        print("Verified DuckDB table schemas and views.")
-    print("LOX workspace and database successfully reset to clean state.")
+    print("\nClean reset complete. Ready for LOX v2 Generation 1.")
 
 
 if __name__ == "__main__":
-    reset_clean()
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Reset LOX v2 campaign workspace and DuckDB (preserving wiki, experts, and reference bank)."
+    )
+    parser.add_argument("--db-path", default=DB_PATH)
+    parser.add_argument("--policy-path", default=POLICY_PATH)
+    parser.add_argument("--seed-starter", action="store_true")
+    parser.add_argument(
+        "--purge-reference",
+        action="store_true",
+        help="Also delete source='reference' checkpoints from frontier_checkpoints.",
+    )
+    args = parser.parse_args()
+    reset_clean(
+        db_path=args.db_path,
+        policy_path=args.policy_path,
+        seed_starter=bool(args.seed_starter),
+        purge_reference=bool(args.purge_reference),
+    )

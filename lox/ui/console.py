@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import sys
 import threading
-from typing import Any
 
 
 class ConsoleUI:
@@ -41,32 +40,6 @@ class ConsoleUI:
             sys.stdout.flush()
             self._in_progress_line = False
 
-    def banner(
-        self,
-        model: str,
-        provider: str,
-        db_path: str,
-        workers: int,
-        role: str,
-    ) -> None:
-        if not self.enabled:
-            return
-        with self._lock:
-            self._clear_progress()
-            line = "─" * 74
-            print(self._c(self.CYAN, f"┌{line}┐"))
-            title = "LOX  │  Autonomous Policy Synthesis Engine ('Hard Code Nothing')"
-            print(
-                self._c(self.CYAN, "│ ")
-                + self._c(self.BOLD, f"{title:<72}")
-                + self._c(self.CYAN, " │")
-            )
-            meta = f"Model: {model} ({provider})  │  Role: {role}  │  Workers: {workers}  │  DB: {db_path}"
-            print(
-                self._c(self.CYAN, "│ ") + f"{meta[:72]:<72}" + self._c(self.CYAN, " │")
-            )
-            print(self._c(self.CYAN, f"└{line}┘"))
-
     def header(self, title: str) -> None:
         if not self.enabled:
             return
@@ -75,25 +48,6 @@ class ConsoleUI:
             self._clear_progress()
             line = "═" * max(10, 72 - len(t))
             print("\n" + self._c(self.BOLD + self.CYAN, f"═══ {t} {line}"))
-
-    def gen_header(
-        self,
-        gen: int,
-        mode: str,
-        target_episodes: int,
-        target_fns: list[str] | None = None,
-    ) -> None:
-        if not self.enabled:
-            return
-        g_i = int(gen or 0)
-        te_i = int(target_episodes or 0)
-        with self._lock:
-            self._clear_progress()
-            fn_str = f" │ Targets: {', '.join(target_fns)}" if target_fns else ""
-            eps_str = f"{te_i:,} eps" if te_i > 0 else "0 eps (instant commit)"
-            hdr = f"═══ Gen {g_i:03d} │ Mode: {mode or ''} │ Budget: {eps_str}{fn_str} "
-            pad = max(0, 76 - len(hdr))
-            print("\n" + self._c(self.BOLD + self.BLUE, hdr + "═" * pad))
 
     def tool_call(
         self,
@@ -141,49 +95,6 @@ class ConsoleUI:
                 f"{self._c(self.DIM, f'[{ms_v:.0f}ms]')}"
             )
 
-    def hypothesis_box(self, hypothesis: dict[str, Any]) -> None:
-        if not self.enabled or not hypothesis:
-            return
-        targets = (
-            hypothesis.get("target_functions")
-            or hypothesis.get("targeted_skill")
-            or "policy"
-        )
-        if isinstance(targets, list):
-            targets = ", ".join(str(t) for t in targets)
-        skill_name = hypothesis.get("skill_name")
-        persistence = hypothesis.get("state_persistence")
-        obs = str(
-            hypothesis.get("observation_from_db")
-            or hypothesis.get("causal_finding")
-            or hypothesis.get("binding_constraint")
-            or hypothesis.get("verified_c_rule")
-            or "N/A"
-        )
-        mech = str(hypothesis.get("mechanism") or "N/A")
-        if len(obs) > 90:
-            obs = obs[:87] + "..."
-        if len(mech) > 90:
-            mech = mech[:87] + "..."
-        extra_lines = ""
-        if skill_name:
-            extra_lines += (
-                f"\n             │ {self._c(self.BOLD, 'Skill:  ')} {skill_name}"
-            )
-        if persistence:
-            pers_str = str(persistence)[:80]
-            extra_lines += (
-                f"\n             │ {self._c(self.DIM, 'State:  ')} {pers_str}"
-            )
-        with self._lock:
-            self._clear_progress()
-            print(
-                f"  {self._c(self.MAGENTA + self.BOLD, 'Hypothesis')} │ "
-                f"{self._c(self.BOLD, 'Target:')} {targets}{extra_lines}\n"
-                f"             │ {self._c(self.DIM, 'Finding:')} {obs}\n"
-                f"             │ {self._c(self.DIM, 'Action: ')} {mech}"
-            )
-
     def progress(
         self,
         triggered_done: int | None,
@@ -219,60 +130,6 @@ class ConsoleUI:
             sys.stdout.write(msg + "\033[K")
             sys.stdout.flush()
             self._in_progress_line = True
-
-    def batch_summary(
-        self,
-        batch_stats: dict[str, Any],
-        verdict: dict[str, Any] | None = None,
-    ) -> None:
-        if not self.enabled:
-            return
-        with self._lock:
-            self._clear_progress()
-            eps = int(batch_stats.get("episodes_recorded") or 0)
-            disc = int(batch_stats.get("episodes_discarded") or 0)
-            raw_avg_d = batch_stats.get("avg_depth")
-            avg_d = 0.0 if raw_avg_d is None else float(raw_avg_d)
-            raw_p90_d = batch_stats.get("p90_depth")
-            p90_d = 0.0 if raw_p90_d is None else float(raw_p90_d)
-            max_d = int(batch_stats.get("max_depth") or 0)
-            avg_s = float(batch_stats.get("avg_score") or 0.0)
-            avg_t = float(batch_stats.get("avg_turns") or 0.0)
-            outliers = int(batch_stats.get("outlier_count") or 0)
-            sps = float(batch_stats.get("steps_per_sec") or 0.0)
-            wall_s = float(batch_stats.get("wall_sec") or 0.0)
-
-            print(
-                f"  {self._c(self.BOLD, 'Rollout')}    │ "
-                f"Recorded: {eps:,} {self._c(self.DIM, f'(discarded {disc:,})')} │ "
-                f"Depth: {self._c(self.BOLD, f'{avg_d:.2f}')} "
-                f"(P90 {p90_d:.1f}, Max {max_d}) │ "
-                f"Score: {avg_s:.1f} │ Turns: {avg_t:.0f} │ "
-                f"Outliers: {self._c(self.YELLOW, str(outliers))} │ "
-                f"{sps:,.0f} sps ({wall_s:.1f}s)"
-            )
-
-            if verdict is not None:
-                passed = bool(verdict.get("passed", False))
-                status_str = (
-                    self._c(self.GREEN + self.BOLD, "PROMOTED ✓")
-                    if passed
-                    else self._c(self.RED + self.BOLD, "REJECTED ✗")
-                )
-                mean_d = float(verdict.get("mean_delta") or 0.0)
-                ci_l = float(verdict.get("ci_lower") or 0.0)
-                ci_u = float(verdict.get("ci_upper") or 0.0)
-                raw_p_val = verdict.get("wilcoxon_p")
-                p_val = 1.0 if raw_p_val is None else float(raw_p_val)
-                wins = int(verdict.get("wins") or 0)
-                losses = int(verdict.get("losses") or 0)
-                ties = int(verdict.get("ties") or 0)
-                reason = str(verdict.get("reason") or "")
-                print(
-                    f"  {self._c(self.BOLD, 'Verdict')}    │ {status_str} │ "
-                    f"Δ: {mean_d:+.3f} (95% CS [{ci_l:+.3f}, {ci_u:+.3f}]) │ "
-                    f"W/L/T: {wins}/{losses}/{ties} (p={p_val:.4f}) │ {self._c(self.DIM, reason)}"
-                )
 
     def status(self, msg: str) -> None:
         """Prints a temporary status line in place (cleared on next log)."""

@@ -556,10 +556,15 @@ class NetHackHarness:
         recorded_bytes: bytes | bytearray | None = None,
         stop_at_byte_idx: int | None = None,
         action_bytes: bytes | bytearray | None = None,
+        exact_mem: bool = False,
+        settle_prompts: bool = True,
+        step_count_override: int | None = None,
     ) -> GameState:
         """
         Replays `recorded_bytes` directly in C at ~275,000 steps/sec (~14ms per 4,000 turns)
         to reconstruct the exact deterministic `GameState` at any point in a run.
+        When `exact_mem=True`, updates `WorldMemory` on every moveloop frame for bit-identical
+        floor memory parity with live step-by-step rollouts.
         """
         buf = bytes(
             recorded_bytes if recorded_bytes is not None else (action_bytes or b"")
@@ -586,6 +591,18 @@ class NetHackHarness:
         glyphs_idx = self._idx_map["glyphs"]
         chars_idx = self._idx_map["chars"]
         colors_idx = self._idx_map.get("colors")
+
+        if exact_mem and self._in_moveloop(obs_tuple):
+            self.mem.update(
+                GameState(
+                    obs_tuple,
+                    step_count=0,
+                    mem=self.mem,
+                    obs_keys=self._obs_keys,
+                    obs_idx_map=self._idx_map,
+                )
+            )
+
         step_ctr = 0
         for i in range(limit):
             b = int(buf[i])
@@ -624,7 +641,9 @@ class NetHackHarness:
                         self.mem.stair_graph[prev] = now
                         self.mem.stair_graph[now] = prev
 
-                need_floor_mem = i >= limit - 48 or floor_changed or ((i & 31) == 0)
+                need_floor_mem = (
+                    exact_mem or i >= limit - 48 or floor_changed or ((i & 31) == 0)
+                )
                 if need_floor_mem:
                     glyphs = obs_tuple[glyphs_idx]
                     chars = obs_tuple[chars_idx]
@@ -706,17 +725,22 @@ class NetHackHarness:
             if self.done:
                 break
 
-        if not self.done and (
-            self._waiting_for_space(obs_tuple) or not self._in_moveloop(obs_tuple)
+        if (
+            settle_prompts
+            and not self.done
+            and (self._waiting_for_space(obs_tuple) or not self._in_moveloop(obs_tuple))
         ):
             obs_tuple, self.done = self._settle_prompts(obs_tuple, self.done)
 
         self._last_raw_tuple = obs_tuple
         self._prev_turn = self._extract_turn(obs_tuple)
-        self.step_count = step_ctr
+        final_step_count = (
+            int(step_count_override) if step_count_override is not None else step_ctr
+        )
+        self.step_count = final_step_count
         state = GameState(
             obs_tuple,
-            step_count=step_ctr,
+            step_count=final_step_count,
             mem=self.mem,
             obs_keys=self._obs_keys,
             obs_idx_map=self._idx_map,

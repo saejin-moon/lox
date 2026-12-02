@@ -188,15 +188,58 @@ pub fn fast_trap_mask<'py>(
     Ok(py_arr)
 }
 
-/// Computes boolean (H, W) mask of passable boundary tiles bordering unvisited walkable tiles
-/// (or closed doors `'+'` when `include_doors` is true).
+fn unexplored_frontier_inner(
+    out: &mut [bool],
+    vis: &[bool],
+    pass: &[bool],
+    rchars: &[u8],
+    closed_door: Option<&[bool]>,
+    h: usize,
+    w: usize,
+    include_doors: bool,
+) {
+    out.fill(false);
+    let _ = vis;
+    let dys: [isize; 8] = [-1, 1, 0, 0, -1, -1, 1, 1];
+    let dxs: [isize; 8] = [0, 0, -1, 1, -1, 1, -1, 1];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if !pass[idx] {
+                continue;
+            }
+            for d in 0..8 {
+                let ny = y as isize + dys[d];
+                let nx = x as isize + dxs[d];
+                if ny >= 0 && (ny as usize) < h && nx >= 0 && (nx as usize) < w {
+                    let nidx = (ny as usize) * w + (nx as usize);
+                    let borders_unseen = rchars[nidx] == 0 || rchars[nidx] == b' ';
+                    let borders_door = include_doors
+                        && match closed_door {
+                            Some(dm) => dm[nidx],
+                            None => rchars[nidx] == b'+',
+                        };
+                    if borders_unseen || borders_door {
+                        out[idx] = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Computes boolean (H, W) mask of passable boundary tiles bordering unseen tiles
+/// (or closed doors when `include_doors` is true, gated on `closed_door_mask` when provided).
 #[pyfunction]
+#[pyo3(signature = (visited, passable, remembered_chars, include_doors, closed_door_mask = None))]
 pub fn fast_unexplored_frontier_mask<'py>(
     py: Python<'py>,
     visited: PyReadonlyArray2<'py, bool>,
     passable: PyReadonlyArray2<'py, bool>,
     remembered_chars: PyReadonlyArray2<'py, u8>,
     include_doors: bool,
+    closed_door_mask: Option<PyReadonlyArray2<'py, bool>>,
 ) -> PyResult<Bound<'py, PyArray2<bool>>> {
     let shape = passable.shape();
     let h = shape[0];
@@ -209,40 +252,98 @@ pub fn fast_unexplored_frontier_mask<'py>(
             remembered_chars.shape()
         )));
     }
+    if let Some(ref dm) = closed_door_mask {
+        if dm.shape() != [h, w] {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "fast_unexplored_frontier_mask shape mismatch: passable={:?}, closed_door_mask={:?}",
+                shape,
+                dm.shape()
+            )));
+        }
+    }
     let py_arr = unsafe { PyArray2::new_bound(py, [h, w], false) };
     let out = unsafe { py_arr.as_slice_mut()? };
-    out.fill(false);
 
     let vis = visited.as_slice()?;
     let pass = passable.as_slice()?;
     let rchars = remembered_chars.as_slice()?;
+    let dm_slice = match closed_door_mask.as_ref() {
+        Some(dm) => Some(dm.as_slice()?),
+        None => None,
+    };
 
-    let dys: [isize; 8] = [-1, 1, 0, 0, -1, -1, 1, 1];
-    let dxs: [isize; 8] = [0, 0, -1, 1, -1, 1, -1, 1];
-    for y in 0..h {
-        for x in 0..w {
-            let idx = y * w + x;
-            if !pass[idx] {
-                continue;
-            }
-            if !vis[idx] {
-                out[idx] = true;
-                continue;
-            }
-            for d in 0..8 {
-                let ny = y as isize + dys[d];
-                let nx = x as isize + dxs[d];
-                if ny >= 0 && (ny as usize) < h && nx >= 0 && (nx as usize) < w {
-                    let nidx = (ny as usize) * w + (nx as usize);
-                    if (pass[nidx] && !vis[nidx])
-                        || (include_doors && rchars[nidx] == b'+')
-                    {
-                        out[idx] = true;
-                        break;
-                    }
-                }
+    unexplored_frontier_inner(out, vis, pass, rchars, dm_slice, h, w, include_doors);
+    Ok(py_arr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unexplored_frontier_inner;
+
+    #[test]
+    fn frontier_ignores_lit_interior_and_spellbooks() {
+        // 5x5 lit room: walls around border (pass=false, rchar='#'), interior '.' (pass=true),
+        // spellbook at (2, 3) has rchar='+' with closed_door[2, 3] == false.
+        let h = 5;
+        let w = 5;
+        let vis = vec![false; h * w];
+        let mut pass = vec![false; h * w];
+        let mut rchars = vec![b'#'; h * w];
+        let mut closed_door = vec![false; h * w];
+
+        for y in 1..4 {
+            for x in 1..4 {
+                pass[y * w + x] = true;
+                rchars[y * w + x] = b'.';
             }
         }
+        // Spellbook '+' on a floor tile — NOT a closed door
+        rchars[2 * w + 3] = b'+';
+
+        let mut out = vec![false; h * w];
+        unexplored_frontier_inner(
+            &mut out,
+            &vis,
+            &pass,
+            &rchars,
+            Some(&closed_door),
+            h,
+            w,
+            true,
+        );
+        // No unseen tiles and no true closed doors -> 0 frontier tiles
+        assert!(out.iter().all(|&b| !b));
+
+        // Now mark (0, 2) as unseen (open corridor mouth) and (2, 4) as a true closed door
+        rchars[0 * w + 2] = 0;
+        closed_door[2 * w + 4] = true;
+        unexplored_frontier_inner(
+            &mut out,
+            &vis,
+            &pass,
+            &rchars,
+            Some(&closed_door),
+            h,
+            w,
+            true,
+        );
+        // (1, 1), (1, 2), (1, 3) border unseen (0, 2); (1, 3), (2, 3), (3, 3) border door (2, 4)
+        assert!(out[1 * w + 2]);
+        assert!(out[2 * w + 3]);
+        assert!(!out[2 * w + 1]); // interior tile away from unseen & door stays false
+
+        // With include_doors = false, door-only neighbors drop out
+        unexplored_frontier_inner(
+            &mut out,
+            &vis,
+            &pass,
+            &rchars,
+            Some(&closed_door),
+            h,
+            w,
+            false,
+        );
+        assert!(out[1 * w + 2]);
+        assert!(!out[2 * w + 3]);
     }
-    Ok(py_arr)
 }

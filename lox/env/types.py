@@ -425,12 +425,14 @@ class VisibleObject:
 _MON_INFO_BY_GLYPH: list[MonsterInfo | None] = [None] * _MAX_GLYPH
 _OBJ_INFO_BY_GLYPH: list[ObjectInfo | None] = [None] * _MAX_GLYPH
 _CORPSE_MON_BY_GLYPH: list[MonsterInfo | None] = [None] * _MAX_GLYPH
+_STATUE_MON_BY_GLYPH: list[MonsterInfo | None] = [None] * _MAX_GLYPH
 _CMAP_NAME_BY_GLYPH: list[str | None] = [None] * _MAX_GLYPH
 _TRAP_NAME_BY_GLYPH: list[str | None] = [None] * _MAX_GLYPH
 
 _IS_MONSTER_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_PET_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_BODY_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
+_IS_STATUE_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_OBJECT_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_CMAP_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_TRAP_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
@@ -621,6 +623,10 @@ for _idx in range(getattr(nh, "MAXPCHARS", 96)):
     except Exception:
         _SYMDEF_EXPLANATIONS.append("")
 
+_GLYPH_BODY_OFF: int = int(getattr(nh, "GLYPH_BODY_OFF", 1144))
+_GLYPH_STATUE_OFF: int = int(getattr(nh, "GLYPH_STATUE_OFF", 5595))
+_NUMMONS: int = int(getattr(nh, "NUMMONS", 381))
+
 for _g in range(_MAX_GLYPH):
     if nh.glyph_is_monster(_g):
         _IS_MONSTER_LUT[_g] = True
@@ -631,8 +637,21 @@ for _g in range(_MAX_GLYPH):
     elif nh.glyph_is_body(_g):
         _IS_BODY_LUT[_g] = True
         _IS_OBJECT_LUT[_g] = True
+        _mid = _g - _GLYPH_BODY_OFF
+        if 0 <= _mid < _NUMMONS:
+            _CORPSE_MON_BY_GLYPH[_g] = _make_mon_info(_mid)
+        _oid = nh.glyph_to_obj(_g)
+        _OBJ_INFO_BY_GLYPH[_g] = _make_obj_info(_oid)
+    elif nh.glyph_is_statue(_g):
+        _IS_STATUE_LUT[_g] = True
+        _IS_OBJECT_LUT[_g] = True
         _mid = nh.glyph_to_mon(_g)
-        _CORPSE_MON_BY_GLYPH[_g] = _make_mon_info(_mid)
+        if not (0 <= _mid < _NUMMONS):
+            _mid = _g - _GLYPH_STATUE_OFF
+        if 0 <= _mid < _NUMMONS:
+            _STATUE_MON_BY_GLYPH[_g] = _make_mon_info(_mid)
+        _oid = nh.glyph_to_obj(_g)
+        _OBJ_INFO_BY_GLYPH[_g] = _make_obj_info(_oid)
     elif nh.glyph_is_object(_g):
         _IS_OBJECT_LUT[_g] = True
         _oid = nh.glyph_to_obj(_g)
@@ -662,6 +681,10 @@ _IS_DRAWBRIDGE_GLYPH_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_LOWERED_DRAWBRIDGE_GLYPH_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_BOULDER_GLYPH_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_PORTAL_GLYPH_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
+_IS_ALTAR_GLYPH_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
+_IS_FOUNTAIN_GLYPH_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
+_IS_STAIRS_DOWN_GLYPH_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
+_IS_STAIRS_UP_GLYPH_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_PASSABLE_CMAP_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_HAZARD_CMAP_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_EXIT_CMAP_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
@@ -721,6 +744,14 @@ for _g in range(_MAX_GLYPH):
         _IS_LOWERED_DRAWBRIDGE_GLYPH_LUT[_g] = True
     if _cn is not None and "magic portal" in _cn:
         _IS_PORTAL_GLYPH_LUT[_g] = True
+    if _cn == "altar":
+        _IS_ALTAR_GLYPH_LUT[_g] = True
+    if _cn == "fountain":
+        _IS_FOUNTAIN_GLYPH_LUT[_g] = True
+    if _cn in ("staircase down", "ladder down"):
+        _IS_STAIRS_DOWN_GLYPH_LUT[_g] = True
+    if _cn in ("staircase up", "ladder up"):
+        _IS_STAIRS_UP_GLYPH_LUT[_g] = True
     if _IS_CMAP_LUT[_g]:
         _cid_g = nh.glyph_to_cmap(_g)
         if _cid_g > 0 and ((_cn in _WALKABLE_CMAP_NAMES) or _IS_TRAP_LUT[_g]):

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from lox.lang.validator import (
+from lox.lang.sandbox import (
     normalize_skill_key,
     resolve_skill_import,
     skill_key_to_relpath,

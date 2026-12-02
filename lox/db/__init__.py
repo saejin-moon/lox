@@ -1,25 +1,25 @@
-from lox.db.logger import BatchDatabaseLogger
+"""LOX v2 DuckDB Storage Package (`v2_runs`, `v2_archive`, `frontier_checkpoints`, `expert_runs`)."""
+
+from __future__ import annotations
+
+from lox.db.run_store import RunStore
 from lox.db.schema import (
     DEFAULT_DB_PATH,
     connect_db,
     get_schema_markdown,
     init_db,
 )
-from lox.db.summarizer import (
-    build_batch_contrast_digest,
-    compute_function_stats,
-    mark_outlier_good_runs,
-    summarize_episode_ticks,
+from lox.db.sql_guard import (
+    strip_sql_comments_and_literals,
+    validate_readonly_sql,
 )
 
 __all__ = [
-    "BatchDatabaseLogger",
     "DEFAULT_DB_PATH",
-    "build_batch_contrast_digest",
-    "compute_function_stats",
+    "RunStore",
     "connect_db",
     "get_schema_markdown",
     "init_db",
-    "mark_outlier_good_runs",
-    "summarize_episode_ticks",
+    "strip_sql_comments_and_literals",
+    "validate_readonly_sql",
 ]

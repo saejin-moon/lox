@@ -201,7 +201,11 @@ fn astar_inner(
         }
     }
 
-    let mut best_dist = i32::MAX;
+    let start_dist = dist[sy_u * w + sx_u];
+    if start_dist <= 0 {
+        return (0, 0);
+    }
+    let mut best_dist = start_dist;
     let mut best_step = (0, 0);
 
     for i in 0..n_dirs {
@@ -313,5 +317,101 @@ pub fn fast_astar_next_step(
             allow_diagonal,
         );
         Ok(step)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{astar_inner, bfs_inner};
+
+    #[test]
+    fn astar_stops_adjacent_to_impassable_target_without_oscillation() {
+        let h = 5usize;
+        let w = 5usize;
+        let mut pass = vec![true; h * w];
+        // Closed door / boulder at (2, 3) is impassable
+        pass[2 * w + 3] = false;
+
+        let mut dist = vec![-1i32; h * w];
+        let mut qy = vec![0u16; h * w];
+        let mut qx = vec![0u16; h * w];
+
+        // Standing directly adjacent at (2, 2) must return (0, 0), NOT step sideways to (1, 2)/(1, 3)
+        let step_adj = astar_inner(
+            &mut dist,
+            &mut qy,
+            &mut qx,
+            &pass,
+            None,
+            h,
+            w,
+            2,
+            2,
+            2,
+            3,
+            true,
+        );
+        assert_eq!(step_adj, (0, 0));
+
+        // Standing 2 steps away at (2, 1) approaches to (2, 2)
+        let step_far = astar_inner(
+            &mut dist,
+            &mut qy,
+            &mut qx,
+            &pass,
+            None,
+            h,
+            w,
+            2,
+            1,
+            2,
+            3,
+            true,
+        );
+        assert_eq!(step_far, (0, 1));
+    }
+
+    #[test]
+    fn bfs_and_astar_respect_no_diag_doorways() {
+        let h = 5usize;
+        let w = 5usize;
+        let pass = vec![true; h * w];
+        let mut no_diag = vec![false; h * w];
+        no_diag[2 * w + 2] = true;
+
+        let mut dist = vec![-1i32; h * w];
+        let mut qy = vec![0u16; h * w];
+        let mut qx = vec![0u16; h * w];
+
+        bfs_inner(
+            &mut dist,
+            &mut qy,
+            &mut qx,
+            &pass,
+            Some(&no_diag),
+            h,
+            w,
+            1,
+            1,
+            true,
+        );
+        // Diagonal directly into (2, 2) is forbidden, so distance to (2, 2) is 2
+        assert_eq!(dist[2 * w + 2], 2);
+
+        let step = astar_inner(
+            &mut dist,
+            &mut qy,
+            &mut qx,
+            &pass,
+            Some(&no_diag),
+            h,
+            w,
+            1,
+            1,
+            3,
+            3,
+            true,
+        );
+        assert!(step == (1, 0) || step == (0, 1));
     }
 }

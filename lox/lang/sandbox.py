@@ -62,7 +62,6 @@ ALLOWED_LOX_SUBMODULES: frozenset[str] = frozenset(
     {
         "lox.env.actions",
         "lox.env.state",
-        "lox.lang.contracts",
     }
 )
 
@@ -384,11 +383,12 @@ class SandboxASTVisitor(ast.NodeVisitor):
                     f"Import of module '{mod_name}' is forbidden in policy sandbox. "
                     f"Allowed modules: {sorted(ALLOWED_IMPORT_MODULES)}"
                 )
-            if root_mod == "lox" and mod_name not in ALLOWED_LOX_SUBMODULES:
-                raise PolicyValidationError(
-                    f"Import of internal module '{mod_name}' is forbidden in policy sandbox. "
-                    f"Allowed lox modules: {sorted(ALLOWED_LOX_SUBMODULES)}"
-                )
+            if root_mod == "lox":
+                if mod_name not in ALLOWED_LOX_SUBMODULES:
+                    raise PolicyValidationError(
+                        f"Import of internal module '{mod_name}' is forbidden in policy sandbox. "
+                        f"Allowed lox modules: {sorted(ALLOWED_LOX_SUBMODULES)}"
+                    )
             elif root_mod != "skills":
                 _validate_stdlib_submodule(mod_name, root_mod)
             bound_as = alias.asname or root_mod

@@ -1,19 +1,15 @@
-"""Author Agent Tool Suite package (DB/Wiki, Workspace Code Inspection, Dry-Run, Micro-Pilot)."""
+"""LOX v2 Agent Tool Subpackage (Frontier Checkpoint & Counterfactual Tools)."""
 
-from lox.author.tools.code_tools import merge_skill_module_update, unpack_xml_bundle
-from lox.author.tools.db_tools import (
-    strip_sql_comments_and_literals,
-    validate_readonly_sql,
+from __future__ import annotations
+
+from lox.author.tools.frontier_tools import (
+    FRONTIER_CODER_TOOL_SPECS,
+    FRONTIER_READ_TOOL_SPECS,
+    FrontierToolSurface,
 )
-from lox.author.tools.registry import AuthorToolRegistry
-from lox.author.tools.specs import OPENAI_TOOL_SPECS, get_tool_specs
 
 __all__ = [
-    "AuthorToolRegistry",
-    "OPENAI_TOOL_SPECS",
-    "get_tool_specs",
-    "merge_skill_module_update",
-    "strip_sql_comments_and_literals",
-    "unpack_xml_bundle",
-    "validate_readonly_sql",
+    "FRONTIER_CODER_TOOL_SPECS",
+    "FRONTIER_READ_TOOL_SPECS",
+    "FrontierToolSurface",
 ]

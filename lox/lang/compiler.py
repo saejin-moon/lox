@@ -54,13 +54,6 @@ from lox.env.state import (
     astar_next_step,
     bfs_distance_grid,
 )
-from lox.lang.contracts import (
-    CapabilityScorer,
-    GoalIntent,
-    SafetyReport,
-    ThreatEvaluator,
-    WorldTracker,
-)
 from lox.lang.contracts_check import check_undefined_symbols
 from lox.lang.instrument import (
     ExecutionTracer,
@@ -83,6 +76,72 @@ from lox.lang.sandbox import (
 )
 
 _COMPILE_EXEC_LOCK = threading.RLock()
+_NUMPY_PREWARMED = False
+
+
+def prewarm_numpy_internals() -> None:
+    """
+    Pre-warms NumPy's lazily imported C-API internals (`numpy._core._methods`,
+    `numpy._core.arrayprint`, etc.) outside the policy sandbox so array reductions
+    and string formatting inside sandboxed policies never trigger `_safe_import`.
+    """
+    global _NUMPY_PREWARMED
+    if _NUMPY_PREWARMED:
+        return
+    for arr in (
+        np.array([1, 2, 3], dtype=np.int32),
+        np.array([1.0, 2.0, 3.0], dtype=np.float64),
+        np.array([True, False, True], dtype=np.bool_),
+    ):
+        _ = (
+            arr.any(),
+            arr.all(),
+            arr.sum(),
+            arr.mean(),
+            arr.min(),
+            arr.max(),
+            arr.argmin(),
+            arr.argmax(),
+            arr.clip(0, 2),
+            arr.std(),
+            arr.var(),
+            arr.prod(),
+            arr.cumsum(),
+            arr.cumprod(),
+            arr.argsort(),
+            str(arr),
+            repr(arr),
+        )
+    np.array([1.2, 2.7]).round()
+    _NUMPY_PREWARMED = True
+
+
+prewarm_numpy_internals()
+
+
+def _safe_dataclass(cls: Any = None, /, **kwargs: Any) -> Any:
+    """
+    Wrapper around `dataclasses.dataclass` that temporarily registers `cls.__module__`
+    in `sys.modules` when absent, allowing `@dataclass` inside functions/methods of
+    sandboxed policies without polluting global `sys.modules`.
+    """
+
+    def _wrap(target_cls: Any) -> Any:
+        mod_name = getattr(target_cls, "__module__", None)
+        with _COMPILE_EXEC_LOCK:
+            added = False
+            if isinstance(mod_name, str) and mod_name and mod_name not in sys.modules:
+                sys.modules[mod_name] = types.ModuleType(mod_name)
+                added = True
+            try:
+                return dataclasses.dataclass(**kwargs)(target_cls)
+            finally:
+                if added and isinstance(mod_name, str):
+                    sys.modules.pop(mod_name, None)
+
+    if cls is None:
+        return _wrap
+    return _wrap(cls)
 
 
 def _is_forbidden_attr(obj: Any, name: Any) -> bool:
@@ -221,7 +280,6 @@ def _build_safe_lox_modules() -> dict[str, types.ModuleType]:
     """Constructs sanitized, minimal proxy modules for the explicit `lox.*` allowlist."""
     lox_root = types.ModuleType("lox")
     lox_env = types.ModuleType("lox.env")
-    lox_lang = types.ModuleType("lox.lang")
 
     actions_mod = types.ModuleType("lox.env.actions")
     for k, v in (
@@ -265,29 +323,15 @@ def _build_safe_lox_modules() -> dict[str, types.ModuleType]:
     ):
         setattr(state_mod, k, v)
 
-    contracts_mod = types.ModuleType("lox.lang.contracts")
-    for k, v in (
-        ("GoalIntent", GoalIntent),
-        ("SafetyReport", SafetyReport),
-        ("WorldTracker", WorldTracker),
-        ("CapabilityScorer", CapabilityScorer),
-        ("ThreatEvaluator", ThreatEvaluator),
-    ):
-        setattr(contracts_mod, k, v)
-
     setattr(lox_env, "actions", actions_mod)
     setattr(lox_env, "state", state_mod)
-    setattr(lox_lang, "contracts", contracts_mod)
     setattr(lox_root, "env", lox_env)
-    setattr(lox_root, "lang", lox_lang)
 
     return {
         "lox": lox_root,
         "lox.env": lox_env,
-        "lox.lang": lox_lang,
         "lox.env.actions": actions_mod,
         "lox.env.state": state_mod,
-        "lox.lang.contracts": contracts_mod,
     }
 
 
@@ -355,6 +399,7 @@ def _build_safe_stdlib_modules() -> dict[str, types.ModuleType]:
             m_name, raw_mod, SAFE_STDLIB_SUBMODULES.get(m_name, ())
         )
     proxies["np"] = proxies["numpy"]
+    setattr(proxies["dataclasses"], "dataclass", _safe_dataclass)
     return proxies
 
 
@@ -468,7 +513,7 @@ def _build_base_namespace(
         "re": _SAFE_STDLIB_MODULES["re"],
         "enum": _SAFE_STDLIB_MODULES["enum"],
         "dataclasses": _SAFE_STDLIB_MODULES["dataclasses"],
-        "dataclass": dataclasses.dataclass,
+        "dataclass": _safe_dataclass,
         "typing": _SAFE_STDLIB_MODULES["typing"],
         "Any": Any,
         "np": _SAFE_STDLIB_MODULES["np"],
@@ -498,14 +543,6 @@ def _build_base_namespace(
         "VisibleObject": VisibleObject,
         "bfs_distance_grid": bfs_distance_grid,
         "astar_next_step": astar_next_step,
-        # Contracts
-        "GoalIntent": GoalIntent,
-        "SafetyReport": SafetyReport,
-        "WorldTracker": WorldTracker,
-        "CapabilityScorer": CapabilityScorer,
-        "ThreatEvaluator": ThreatEvaluator,
-        # Global parameter helper `param("name", default, min_val, max_val)`
-        "param": tracer.get_param,
     }
     return ns
 
@@ -576,13 +613,6 @@ class PolicyRunner:
         self.subgen_preemptions: int = 0
         self.policy_exceptions: int = 0
         self.last_exception_msg: str = ""
-
-        # Inject `self.param(...)` onto the policy instance if not already defined
-        if not hasattr(self.instance, "param"):
-            try:
-                setattr(self.instance, "param", self.tracer.get_param)
-            except Exception:
-                pass
 
         if hasattr(self.instance, "run") and callable(self.instance.run):
             self._mode = "run"
@@ -778,6 +808,22 @@ class PolicyRunner:
         )
         return act, active_fn
 
+    def observe_only(self, state: Any) -> None:
+        """
+        Synchronizes internal policy state/memory caches on `state` WITHOUT emitting
+        an action or calling `step(state)`/`run(state)`. Used by PR 5 counterfactual
+        warm-up restoration so reference prefixes never trigger action logic.
+        """
+        self.tracer.loop_ticks = 0
+        obs_fn = getattr(self.instance, "observe_only", None)
+        if callable(obs_fn):
+            obs_fn(state)
+            return
+        ws = getattr(self.instance, "ws", None)
+        ws_obs = getattr(ws, "observe", None) if ws is not None else None
+        if callable(ws_obs):
+            ws_obs(state)
+
 
 def _extract_skill_dependencies(tree: ast.AST, known_skills: set[str]) -> set[str]:
     """Extracts intra-package `skills.<name>` or `skills.<domain>.<name>` dependencies via bundle SSOT."""
@@ -868,7 +914,6 @@ def _compile_skill_unit_cached(
                 if name.startswith("skills."):
                     tail = name[len("skills.") :].replace(".", "/")
                     raw_deps.add(tail)
-                    raw_deps.add(tail.split("/", 1)[0])
         elif isinstance(node, ast.ImportFrom):
             mod = str(node.module or "")
             if mod == "skills":
@@ -877,11 +922,20 @@ def _compile_skill_unit_cached(
                         raw_deps.add(str(alias.name or "").split(".", 1)[0])
             elif mod.startswith("skills."):
                 tail = mod[len("skills.") :].replace(".", "/")
-                raw_deps.add(tail)
-                raw_deps.add(tail.split("/", 1)[0])
-                for alias in node.names:
-                    if alias.name != "*":
-                        raw_deps.add(f"{tail}/{alias.name}")
+                if "/" in tail:
+                    # 2-level module import: `from skills.combat.utils import fn`
+                    # depends strictly on `combat/utils`, NEVER all `combat/*` siblings.
+                    raw_deps.add(tail)
+                else:
+                    # 1-level module OR 2-level package: `from skills.combat import utils`
+                    # or `from skills.nav import fn`. Encode child candidates with a `:`
+                    # separator so `_expand_skill_deps` matches exact 2-level child first
+                    # before falling back to 1-level `tail`.
+                    for alias in node.names:
+                        if alias.name == "*":
+                            raw_deps.add(tail)
+                        else:
+                            raw_deps.add(f"from:{tail}:{alias.name}")
     return code_obj, fn_names, frozenset(raw_deps)
 
 
@@ -898,11 +952,21 @@ def _compile_skill_unit(
 def _expand_skill_deps(
     raw_deps: frozenset[str], known_skill_keys: set[str]
 ) -> set[str]:
-    """Expands both exact keys and package-level dependencies (e.g. `combat` -> `combat/core`, `combat/ranged`)."""
+    """Expands exact 1-level/2-level skill keys without introducing false sibling cycles."""
     expanded: set[str] = set()
     for dep in raw_deps:
+        if dep.startswith("from:"):
+            _, pkg, item = dep.split(":", 2)
+            child = f"{pkg}/{item}"
+            if child in known_skill_keys:
+                expanded.add(child)
+            elif pkg in known_skill_keys:
+                expanded.add(pkg)
+            continue
         if dep in known_skill_keys:
             expanded.add(dep)
+            continue
+        # Package-level import (e.g. `import skills.combat` or `from skills import combat`)
         prefix = f"{dep}/"
         for k in known_skill_keys:
             if k.startswith(prefix):
@@ -978,14 +1042,10 @@ class CompiledPolicy:
                 if sfn not in self.policy_function_names:
                     self.policy_function_names.append(sfn)
 
-    def create_runner(
-        self,
-        param_overrides: dict[str, float] | None = None,
-    ) -> PolicyRunner:
+    def create_runner(self) -> PolicyRunner:
         with _COMPILE_EXEC_LOCK:
             tracer = ExecutionTracer(
                 max_loop_ticks=self.max_loop_ticks,
-                param_overrides=param_overrides,
             )
             scoped_modules: dict[str, types.ModuleType] = {}
             mod_name = "lox_policy"
@@ -1020,15 +1080,6 @@ class CompiledPolicy:
                             break
 
                 if policy_cls is not None:
-                    if not hasattr(policy_cls, "param"):
-                        try:
-                            setattr(
-                                policy_cls,
-                                "param",
-                                lambda self, *a, **kw: tracer.get_param(*a, **kw),
-                            )
-                        except Exception:
-                            pass
                     instance = policy_cls()
                 elif "policy" in ns and callable(ns["policy"]):
                     instance = ns["policy"]

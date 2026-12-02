@@ -94,6 +94,122 @@ def extract_usage_cost(usage: Any) -> float | None:
     return cost_f
 
 
+def _compact_before_cutoff(
+    messages: list[dict[str, Any]],
+    *,
+    cutoff_idx: int,
+    max_old_chars: int = 600,
+    head_chars: int = 350,
+    max_old_tool_arg_chars: int = 1000,
+) -> list[dict[str, Any]]:
+    """
+    Compacts messages strictly before `cutoff_idx` while keeping messages at or after
+    `cutoff_idx` 100% verbatim. Also masks superseded `read_file` outputs and strips
+    old assistant `reasoning_content` / `reasoning_details` to prevent context rot.
+    """
+    # Identify paths that were read or edited later in the conversation so superseded
+    # earlier `read_file` tool outputs can be collapsed to a 1-line marker.
+    latest_file_op_idx: dict[str, int] = {}
+    tool_call_meta: dict[str, tuple[str, str]] = {}
+    for idx, m in enumerate(messages):
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            for tc in m.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                tc_id = str(tc.get("id") or "")
+                fn_obj = tc.get("function")
+                if not isinstance(fn_obj, dict):
+                    continue
+                fn_nm = str(fn_obj.get("name") or "")
+                if fn_nm in ("read_file", "edit_file", "write_file", "delete_file"):
+                    raw_a = fn_obj.get("arguments")
+                    path_val = ""
+                    if isinstance(raw_a, dict):
+                        path_val = str(raw_a.get("path") or "")
+                    elif isinstance(raw_a, str):
+                        try:
+                            parsed_a = json.loads(raw_a)
+                            if isinstance(parsed_a, dict):
+                                path_val = str(parsed_a.get("path") or "")
+                        except Exception:
+                            path_val = ""
+                    if path_val:
+                        latest_file_op_idx[path_val] = idx
+                        if tc_id:
+                            tool_call_meta[tc_id] = (fn_nm, path_val)
+
+    compacted: list[dict[str, Any]] = []
+    for idx, m in enumerate(messages):
+        if idx < cutoff_idx and m.get("role") == "tool":
+            raw_c = str(m.get("content", "") or "")
+            t_nm = str(m.get("name", "tool") or "tool")
+            tc_id = str(m.get("tool_call_id") or "")
+            meta = tool_call_meta.get(tc_id)
+            if (
+                meta is not None
+                and meta[0] == "read_file"
+                and latest_file_op_idx.get(meta[1], -1) > idx
+            ):
+                compacted.append(
+                    {
+                        **m,
+                        "content": f"[superseded read_file `{meta[1]}` ({len(raw_c)} chars)]",
+                    }
+                )
+                continue
+            if len(raw_c) > max_old_chars:
+                keep_chars = (
+                    min(head_chars, 160)
+                    if t_nm in ("trace_window", "grep_code")
+                    else head_chars
+                )
+                compacted.append(
+                    {
+                        **m,
+                        "content": (
+                            f"{raw_c[:keep_chars]}\n"
+                            f"... [compacted earlier `{t_nm}` output: {len(raw_c)} chars]"
+                        ),
+                    }
+                )
+                continue
+        elif idx < cutoff_idx and m.get("role") == "assistant":
+            m_clean = {
+                k: v
+                for k, v in m.items()
+                if k not in ("reasoning_content", "reasoning_details")
+            }
+            if m_clean.get("tool_calls"):
+                tcs = m_clean.get("tool_calls") or []
+                changed_tc = False
+                new_tcs: list[Any] = []
+                for tc in tcs:
+                    if isinstance(tc, dict):
+                        fn_obj = tc.get("function")
+                        if isinstance(fn_obj, dict):
+                            raw_args = str(fn_obj.get("arguments", "") or "")
+                            if len(raw_args) > max_old_tool_arg_chars:
+                                fn_nm = str(fn_obj.get("name", "tool") or "tool")
+                                new_fn = {
+                                    **fn_obj,
+                                    "arguments": json.dumps(
+                                        {
+                                            "_compacted": f"{fn_nm} args ({len(raw_args)} chars) omitted"
+                                        }
+                                    ),
+                                }
+                                new_tcs.append({**tc, "function": new_fn})
+                                changed_tc = True
+                                continue
+                    new_tcs.append(tc)
+                if changed_tc:
+                    m_clean = {**m_clean, "tool_calls": new_tcs}
+            compacted.append(m_clean)
+            continue
+        compacted.append(m)
+    return compacted
+
+
 def compact_tool_messages(
     messages: list[dict[str, Any]],
     keep_recent_turns: int = 4,
@@ -104,57 +220,19 @@ def compact_tool_messages(
     """
     Returns a shallow-copied message list where the last `keep_recent_turns` assistant/tool
     exchanges remain 100% verbatim while older large `role == 'tool'` outputs and oversized
-    assistant `tool_calls` payloads (e.g. old `dry_run_policy` code bundles) are compacted
-    to prevent quadratic context inflation across long ReAct sessions.
+    assistant `tool_calls` payloads are compacted to prevent quadratic context inflation.
     """
     asst_indices = [i for i, m in enumerate(messages) if m.get("role") == "assistant"]
     if len(asst_indices) <= keep_recent_turns:
         return messages
     cutoff_idx = asst_indices[-keep_recent_turns]
-    compacted: list[dict[str, Any]] = []
-    for idx, m in enumerate(messages):
-        if idx < cutoff_idx and m.get("role") == "tool":
-            raw_c = str(m.get("content", "") or "")
-            if len(raw_c) > max_old_chars:
-                t_nm = str(m.get("name", "tool") or "tool")
-                compacted.append(
-                    {
-                        **m,
-                        "content": (
-                            f"{raw_c[:head_chars]}\n"
-                            f"... [compacted earlier `{t_nm}` output: {len(raw_c)} chars]"
-                        ),
-                    }
-                )
-                continue
-        elif idx < cutoff_idx and m.get("role") == "assistant" and m.get("tool_calls"):
-            tcs = m.get("tool_calls") or []
-            changed_tc = False
-            new_tcs: list[Any] = []
-            for tc in tcs:
-                if isinstance(tc, dict):
-                    fn_obj = tc.get("function")
-                    if isinstance(fn_obj, dict):
-                        raw_args = str(fn_obj.get("arguments", "") or "")
-                        if len(raw_args) > max_old_tool_arg_chars:
-                            fn_nm = str(fn_obj.get("name", "tool") or "tool")
-                            new_fn = {
-                                **fn_obj,
-                                "arguments": json.dumps(
-                                    {
-                                        "_compacted": f"{fn_nm} args ({len(raw_args)} chars) omitted"
-                                    }
-                                ),
-                            }
-                            new_tcs.append({**tc, "function": new_fn})
-                            changed_tc = True
-                            continue
-                new_tcs.append(tc)
-            if changed_tc:
-                compacted.append({**m, "tool_calls": new_tcs})
-                continue
-        compacted.append(m)
-    return compacted
+    return _compact_before_cutoff(
+        messages,
+        cutoff_idx=cutoff_idx,
+        max_old_chars=max_old_chars,
+        head_chars=head_chars,
+        max_old_tool_arg_chars=max_old_tool_arg_chars,
+    )
 
 
 # Backwards-compatible exports + KV-cache-safe block compaction
@@ -169,13 +247,23 @@ def compact_messages_blockwise(
     prev_compact_asst_idx: int = 0,
 ) -> tuple[list[dict[str, Any]], int]:
     """
-    Freezes prompt prefix byte-for-byte between compaction blocks (`block_turns`)
+    Freezes the compacted prompt prefix byte-for-byte between compaction blocks (`block_turns`)
     so provider KV caches stay warm across turns instead of thrashing every turn.
     Returns `(messages_for_llm, updated_prev_compact_asst_idx)`.
     """
     asst_indices = [i for i, m in enumerate(messages) if m.get("role") == "assistant"]
     if (len(asst_indices) - prev_compact_asst_idx) < max(1, int(block_turns)):
-        return messages, prev_compact_asst_idx
+        if prev_compact_asst_idx <= 0 or prev_compact_asst_idx >= len(asst_indices):
+            return messages, prev_compact_asst_idx
+        # Keep the previously compacted prefix frozen byte-for-byte instead of reverting!
+        frozen = _compact_before_cutoff(
+            messages,
+            cutoff_idx=asst_indices[prev_compact_asst_idx],
+            max_old_chars=max_old_chars,
+            head_chars=head_chars,
+            max_old_tool_arg_chars=max_old_tool_arg_chars,
+        )
+        return frozen, prev_compact_asst_idx
     compacted = compact_tool_messages(
         messages,
         keep_recent_turns=keep_recent_turns,
@@ -283,8 +371,47 @@ def call_llm_api(
                             ),
                         }
                     )
+            elif (
+                prov in ("openrouter", "anthropic")
+                and idx_m == 1
+                and m_item.get("role") == "user"
+                and isinstance(m_item.get("content"), str)
+                and m_item["content"].strip()
+            ):
+                api_messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": m_item["content"],
+                                "cache_control": {"type": "ephemeral"},
+                            }
+                        ],
+                    }
+                )
             else:
                 api_messages.append(m_item)
+        # Add a rolling trailing cache breakpoint on the second-to-last user/tool message
+        # for multi-turn sessions on explicit-cache providers (OpenRouter/Anthropic).
+        if prov in ("openrouter", "anthropic") and len(api_messages) >= 4:
+            for r_idx in range(len(api_messages) - 2, 1, -1):
+                cand_m = api_messages[r_idx]
+                if cand_m.get("role") in ("user", "tool") and isinstance(
+                    cand_m.get("content"), str
+                ):
+                    if cand_m["content"].strip():
+                        api_messages[r_idx] = {
+                            **cand_m,
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": cand_m["content"],
+                                    "cache_control": {"type": "ephemeral"},
+                                }
+                            ],
+                        }
+                        break
 
     eff = str(reasoning_effort or "").lower() if prov == "openrouter" else ""
     effective_max_tokens = (

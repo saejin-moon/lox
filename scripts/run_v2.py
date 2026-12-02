@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""
+LOX v2 CLI Entrypoint — 2.5-Role Synthesis + Parallel Tempering + Sequential E-Value Gate.
+
+Usage example:
+  uv run python scripts/run_v2.py \
+    --provider openrouter \
+    --model z-ai/glm-5.3-flash:nitro \
+    --workers 8 \
+    --generations 25
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+from lox.author.roles_v2 import (
+    ExecutionAuditor,
+    LLMConfig,
+    ProactiveStrategist,
+)
+from lox.db.run_store import RunStore
+from lox.db.schema import DEFAULT_DB_PATH
+from lox.engine.archive import TemperingArchive
+from lox.engine.evalue_gate import PolicySnapshot
+from lox.engine.frontier_store import FrontierCheckpointStore
+from lox.engine.orchestrator_v2 import (
+    OrchestratorV2,
+    OrchestratorV2Config,
+    materialize_policy,
+)
+from lox.env.nethack.adapter import NetHackCheckpointAdapter
+from lox.lang.bundle import load_skills_dir
+from lox.lang.starter import build_clean_option_a_starter
+from lox.runner.pool import PersistentEvalPool
+from lox.ui.console import ui
+
+
+def _load_policy_from_dir(src_dir: Path) -> PolicySnapshot | None:
+    pol_file = src_dir / "policy.py"
+    if not pol_file.is_file():
+        return None
+    pol_code = pol_file.read_text(encoding="utf-8")
+    if not pol_code.strip():
+        return None
+    sk_dir = src_dir / "skills"
+    skills = load_skills_dir(sk_dir) if sk_dir.is_dir() else {}
+    return PolicySnapshot(policy_code=pol_code, skills=skills)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Run LOX v2 synthesis campaign.")
+    p.add_argument("--db-path", default=DEFAULT_DB_PATH, help="DuckDB path.")
+    p.add_argument(
+        "--workspace-dir",
+        default="data/workspace",
+        help="Active policy workspace directory.",
+    )
+    p.add_argument(
+        "--seed-workspace",
+        default=None,
+        help="Optional existing policy directory (e.g. g186 snapshot) to seed cold_trunk.",
+    )
+    p.add_argument(
+        "--fresh-archive",
+        action="store_true",
+        help="Ignore existing v2_archive rows and seed fresh from workspace/starter.",
+    )
+    p.add_argument("--provider", default="openrouter", help="LLM provider.")
+    p.add_argument(
+        "--model",
+        default="z-ai/glm-5.3-flash:nitro",
+        help="Primary LLM model (used by Diagnostician-Coder and default for others).",
+    )
+    p.add_argument(
+        "--strategist-model",
+        default=None,
+        help="Optional override model for ProactiveStrategist.",
+    )
+    p.add_argument(
+        "--auditor-model",
+        default=None,
+        help="Optional override model for ExecutionAuditor.",
+    )
+    p.add_argument("--api-key", default=None, help="Explicit API key override.")
+    p.add_argument("--base-url", default=None, help="Optional custom OpenAI base URL.")
+    p.add_argument(
+        "--reasoning-effort",
+        default="medium",
+        help="Reasoning effort (none/low/medium/high).",
+    )
+    p.add_argument("--routing", default="", help="OpenRouter routing suffix.")
+    p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) // 2))
+    p.add_argument("--role", default="val-hum-law-fem", help="NetHack role string.")
+    p.add_argument(
+        "--start-gen", type=int, default=1, help="Starting generation index."
+    )
+    p.add_argument("--generations", type=int, default=20, help="Number of generations.")
+    p.add_argument("--max-inner-iters", type=int, default=16)
+    p.add_argument("--base-seeds", type=int, default=64)
+    p.add_argument("--dev-seeds", type=int, default=32)
+    p.add_argument("--max-steps", type=int, default=10_000)
+    p.add_argument("--evalue-batch-size", type=int, default=16)
+    p.add_argument("--evalue-max-n", type=int, default=256)
+    p.add_argument("--evalue-alpha", type=float, default=0.05)
+    p.add_argument("--evalue-beta", type=float, default=0.05)
+    p.add_argument("--purify-interval", type=int, default=5)
+    p.add_argument("--hot-stall-threshold", type=int, default=2)
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    load_dotenv()
+    args = parse_args(argv)
+
+    workspace_dir = Path(args.workspace_dir).resolve()
+    seed_snap: PolicySnapshot | None = None
+    if args.seed_workspace:
+        seed_snap = _load_policy_from_dir(Path(args.seed_workspace).resolve())
+        if seed_snap is None:
+            ui.error(
+                f"Could not load policy.py from --seed-workspace={args.seed_workspace}"
+            )
+            return 2
+    if seed_snap is None:
+        seed_snap = _load_policy_from_dir(workspace_dir)
+    if seed_snap is None:
+        pol_code, sk_dict = build_clean_option_a_starter()
+        seed_snap = PolicySnapshot(policy_code=pol_code, skills=sk_dict)
+        materialize_policy(seed_snap, workspace_dir)
+
+    run_store = RunStore(db_path=args.db_path)
+    archive = TemperingArchive(
+        initial_policy=seed_snap,
+        db_path=args.db_path,
+        load_existing=not bool(args.fresh_archive),
+    )
+    materialize_policy(archive.cold_trunk.to_snapshot(), workspace_dir)
+
+    coder_cfg = LLMConfig(
+        provider=args.provider,
+        model=args.model,
+        api_key=args.api_key,
+        base_url=args.base_url,
+        reasoning_effort=args.reasoning_effort,
+        routing=args.routing,
+    )
+    strat_cfg = LLMConfig(
+        provider=args.provider,
+        model=args.strategist_model or args.model,
+        api_key=args.api_key,
+        base_url=args.base_url,
+        reasoning_effort=args.reasoning_effort,
+        routing=args.routing,
+    )
+    aud_cfg = LLMConfig(
+        provider=args.provider,
+        model=args.auditor_model or args.model,
+        api_key=args.api_key,
+        base_url=args.base_url,
+        max_tokens=4096,
+        reasoning_effort="low" if args.reasoning_effort != "none" else "none",
+        routing=args.routing,
+    )
+
+    cfg = OrchestratorV2Config(
+        max_inner_iters=int(args.max_inner_iters),
+        base_seeds_n=int(args.base_seeds),
+        dev_seeds_n=int(args.dev_seeds),
+        max_steps=int(args.max_steps),
+        evalue_alpha=float(args.evalue_alpha),
+        evalue_beta=float(args.evalue_beta),
+        evalue_batch_size=int(args.evalue_batch_size),
+        evalue_max_n=int(args.evalue_max_n),
+        purify_interval=int(args.purify_interval),
+        hot_stall_threshold=int(args.hot_stall_threshold),
+        role=str(args.role),
+    )
+
+    eval_pool = PersistentEvalPool(
+        workers=max(1, int(args.workers)),
+        role=str(args.role),
+    )
+    frontier_store = FrontierCheckpointStore(db_path=args.db_path)
+    ckpt_adapter = NetHackCheckpointAdapter(
+        role=str(args.role), max_steps=int(args.max_steps)
+    )
+    try:
+        orch = OrchestratorV2(
+            archive=archive,
+            run_store=run_store,
+            eval_pool=eval_pool,
+            strategist=ProactiveStrategist(strat_cfg.make_caller()),
+            auditor=ExecutionAuditor(aud_cfg.make_caller()),
+            coder_llm_fn=coder_cfg.make_caller(),
+            workspace_dir=workspace_dir,
+            config=cfg,
+            frontier_store=frontier_store,
+            checkpoint_adapter=ckpt_adapter,
+        )
+        summaries = orch.run_campaign(
+            start_gen=int(args.start_gen),
+            num_generations=int(args.generations),
+        )
+        promoted_cnt = sum(1 for s in summaries if s.promoted)
+        ui.info(
+            f"[v2 campaign complete] gens={len(summaries)} promoted={promoted_cnt} "
+            f"cold_trunk={archive.cold_trunk.policy_hash[:10]} "
+            f"primary={archive.cold_trunk.primary_metric:.3f} "
+            f"loc={archive.cold_trunk.total_loc}"
+        )
+    finally:
+        eval_pool.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

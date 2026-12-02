@@ -10,27 +10,11 @@ AST Compile-Time Instrumentation:
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass
 from typing import Any
 
 
 class PolicyLoopError(RuntimeError):
     """Raised when a policy loop iterates past `max_loop_ticks` without yielding an action."""
-
-
-@dataclass(slots=True)
-class TunableParam:
-    """Metadata for a tunable numerical parameter registered via `self.param(...)`."""
-
-    name: str
-    default: float
-    min_val: float
-    max_val: float
-    is_int: bool = False
-    value: float = 0.0
-
-    def __getitem__(self, key: str):
-        return getattr(self, key)
 
 
 class _TracerProxy:
@@ -44,7 +28,6 @@ class _TracerProxy:
         "tick_loop",
         "guarded_range",
         "guarded_iter",
-        "get_param",
     )
 
     def __init__(self, tracer: ExecutionTracer) -> None:
@@ -55,7 +38,6 @@ class _TracerProxy:
         object.__setattr__(self, "tick_loop", tracer.tick_loop)
         object.__setattr__(self, "guarded_range", tracer.guarded_range)
         object.__setattr__(self, "guarded_iter", tracer.guarded_iter)
-        object.__setattr__(self, "get_param", tracer.get_param)
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError(
@@ -104,8 +86,6 @@ class ExecutionTracer:
         "active_fn",
         "_leaf_action_fn",
         "_turn_fn_locked",
-        "registered_params",
-        "param_overrides",
     )
 
     _ROOT_FNS = frozenset({"run", "step", "act", "root", "dispatch", "step_dispatch"})
@@ -114,7 +94,6 @@ class ExecutionTracer:
     def __init__(
         self,
         max_loop_ticks: int = 250000,
-        param_overrides: dict[str, float] | None = None,
     ):
         self.max_loop_ticks: int = max_loop_ticks
         self.loop_ticks: int = 0
@@ -127,10 +106,6 @@ class ExecutionTracer:
         self.active_fn: str = "root"
         self._leaf_action_fn: str = ""
         self._turn_fn_locked: bool = False
-        self.registered_params: dict[str, TunableParam] = {}
-        self.param_overrides: dict[str, float] = (
-            dict(param_overrides) if param_overrides else {}
-        )
 
     def make_proxy(self) -> _TracerProxy:
         return _TracerProxy(self)
@@ -336,47 +311,6 @@ class ExecutionTracer:
                     f"Infinite zero-yield loop detected in '{self.active_fn}' "
                     f"(>{self.max_loop_ticks} iterations without yielding an action)."
                 )
-
-    def get_param(
-        self,
-        name: str,
-        default: float | int,
-        min_val: float | int | None = None,
-        max_val: float | int | None = None,
-    ) -> float | int:
-        is_int = isinstance(default, int) and not isinstance(default, bool)
-        f_def = float(default)
-        f_min = (
-            float(min_val)
-            if min_val is not None
-            else (f_def * 0.25 if f_def > 0 else f_def - 10.0)
-        )
-        f_max = (
-            float(max_val)
-            if max_val is not None
-            else (f_def * 2.5 if f_def > 0 else f_def + 10.0)
-        )
-        if f_min > f_max:
-            f_min, f_max = f_max, f_min
-
-        val = self.param_overrides.get(name, f_def)
-        if name not in self.registered_params:
-            self.registered_params[name] = TunableParam(
-                name=name,
-                default=f_def,
-                min_val=f_min,
-                max_val=f_max,
-                is_int=is_int,
-                value=float(int(round(val)) if is_int else val),
-            )
-        else:
-            self.registered_params[name].value = float(
-                int(round(val)) if is_int else val
-            )
-
-        if is_int:
-            return int(round(val))
-        return float(val)
 
     @property
     def call_counts(self) -> dict[str, int]:

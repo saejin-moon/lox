@@ -1,0 +1,632 @@
+"""
+LOX v2 Campaign Orchestrator ("Hard Code Nothing").
+
+Implements the 2.5-Role Synthesis Loop + Parallel Tempering Archive + Anytime-Valid
+Sequential E-Value Outer Gate:
+- Every 5th generation (`gen_idx % 5 == 0`): `PURIFY` (compression & dead-code cleanup).
+- When `cold_trunk` stalls for >= 2 generations: `HOT` replica track tolerating `-50%`
+  structural valleys across generations without corrupting `cold_trunk`.
+- Inner loop (`DiagnosticianCoder` <-> `ExecutionAuditor`) is unconstrained with zero
+  promotion gate and mechanical execution-witness filtering + mechanical `SATISFIED` exit.
+- Outer gate evaluates only the top `k=2` inner checkpoints on strictly unseen paired seeds
+  from `step = 0` using `run_sequential_evalue_gate` (never consuming checkpoints/reference
+  trajectories).
+- Writes ZERO rows to the legacy `ticks` table.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from lox.analytics.unsupervised import (
+    build_transition_dag,
+    compute_hazard_cliffs,
+)
+from lox.author.roles_v2 import (
+    AuditFinding,
+    DiagnosticianCoderSession,
+    ExecutionAuditor,
+    ExtraToolHandler,
+    InnerCheckpoint,
+    LLMCallable,
+    ProactiveStrategist,
+    execute_contract,
+    filter_by_execution_witness,
+    validate_contract_callable,
+)
+from lox.author.tools.frontier_tools import FrontierToolSurface
+from lox.author.tools_v2 import WorkspaceTools
+from lox.core.records import RunRecord, compute_policy_hash
+from lox.datasets.wiki import DEFAULT_WIKI_DB
+from lox.db.run_store import RunStore
+from lox.engine.archive import TemperingArchive, TrackKind
+from lox.engine.evalue_gate import (
+    EValueVerdict,
+    GateMode,
+    PolicySnapshot,
+    run_sequential_evalue_gate,
+)
+from lox.engine.frontier_store import FrontierCheckpointStore
+from lox.env.base import CheckpointAdapter, EnvHarness
+from lox.env.nethack.adapter import NetHackCheckpointAdapter
+from lox.lang.bundle import write_skills_dir
+from lox.lang.validate_v2 import validate_workspace
+from lox.runner.pool import PersistentEvalPool
+from lox.ui.console import ui
+
+_LOG = logging.getLogger(__name__)
+
+
+def dev_seeds(gen_idx: int, n: int = 32) -> list[int]:
+    """Deterministic per-generation dev/baseline seed cohort (strictly disjoint from unseen)."""
+    base = 100_000 + int(gen_idx) * 1_000
+    return [base + i for i in range(max(1, int(n)))]
+
+
+def unseen_seeds(gen_idx: int, start_offset: int = 0) -> Iterator[int]:
+    """Infinite stream of strictly unseen paired seeds for the outer E-value gate."""
+    base = 10_000_000 + int(gen_idx) * 100_000 + int(start_offset)
+    idx = 0
+    while True:
+        yield base + idx
+        idx += 1
+
+
+def materialize_policy(policy: PolicySnapshot, workspace_dir: Path) -> None:
+    """Writes `policy.py` and synced `skills/` cleanly into `workspace_dir`."""
+    workspace_dir.mkdir(parents=True, exist_ok=True)
+    pol_text = policy.policy_code.rstrip() + "\n"
+    (workspace_dir / "policy.py").write_text(pol_text, encoding="utf-8")
+    write_skills_dir(workspace_dir / "skills", policy.skills, sync=True)
+
+
+def select_top_checkpoints(
+    checkpoints: list[InnerCheckpoint], k: int = 2
+) -> list[InnerCheckpoint]:
+    """
+    Selects up to `k` distinct-by-hash peak checkpoints from the inner loop:
+    1. Best acceptance-contract checkpoint (`passed`, `contract_score.score`, `mean_primary`)
+    2. Highest `mean_primary` checkpoint (`mean_primary`, `contract_score.score`)
+    Never blindly trusts only the final iteration.
+    """
+    if not checkpoints:
+        return []
+    k_lim = max(1, int(k))
+    # Deduplicate by policy_hash keeping the highest mean_primary entry for each hash
+    by_hash: dict[str, InnerCheckpoint] = {}
+    for ckpt in checkpoints:
+        prev = by_hash.get(ckpt.policy_hash)
+        if prev is None or (ckpt.mean_primary, ckpt.contract_score.score) > (
+            prev.mean_primary,
+            prev.contract_score.score,
+        ):
+            by_hash[ckpt.policy_hash] = ckpt
+    pool = list(by_hash.values())
+
+    selected: list[InnerCheckpoint] = []
+    seen: set[str] = set()
+
+    best_contract = max(
+        pool,
+        key=lambda c: (
+            1 if c.contract_score.passed else 0,
+            c.contract_score.score,
+            c.mean_primary,
+            -c.iteration,
+        ),
+    )
+    selected.append(best_contract)
+    seen.add(best_contract.policy_hash)
+
+    if len(selected) < k_lim:
+        for cand in sorted(
+            pool,
+            key=lambda c: (c.mean_primary, c.contract_score.score, -c.iteration),
+            reverse=True,
+        ):
+            if cand.policy_hash not in seen:
+                selected.append(cand)
+                seen.add(cand.policy_hash)
+                if len(selected) >= k_lim:
+                    break
+
+    return selected
+
+
+@dataclass(frozen=True)
+class OrchestratorV2Config:
+    """Runtime hyperparameters for `OrchestratorV2`."""
+
+    max_inner_iters: int = 16
+    base_seeds_n: int = 64
+    dev_seeds_n: int = 32
+    max_steps: int = 10_000
+    evalue_alpha: float = 0.05
+    evalue_beta: float = 0.05
+    evalue_batch_size: int = 16
+    evalue_max_n: int = 256
+    purify_interval: int = 5
+    hot_stall_threshold: int = 2
+    hot_valley_tolerance: float = 0.50
+    top_checkpoints_k: int = 2
+    auditor_min_frac: float = 0.05
+    smoke_seed: int = 1
+    smoke_steps: int = 200
+    role: str = "val-hum-law-fem"
+    wiki_db_path: str = DEFAULT_WIKI_DB
+    coder_max_turns_per_step: int = 12
+
+
+@dataclass(frozen=True)
+class GenerationSummary:
+    """Structured telemetry summary emitted at the end of each v2 generation."""
+
+    gen_idx: int
+    mode: GateMode
+    track: TrackKind
+    parent_hash: str
+    baseline_mean_primary: float
+    contract_brief: str
+    inner_iterations: int
+    inner_exit_reason: str
+    checkpoints_evaluated: int
+    promoted: bool
+    hot_updated: bool
+    verdicts: list[str] = field(default_factory=list)
+    cold_trunk_hash: str = ""
+    cold_trunk_primary: float = 0.0
+    hot_replica_hash: str = ""
+    hot_replica_primary: float = 0.0
+    gens_since_promotion: int = 0
+
+
+class OrchestratorV2:
+    """
+    End-to-end LOX v2 Synthesis Orchestrator combining:
+    - Parallel Tempering Archive (`cold_trunk`, `hot_replica`, diverse `frontier_archive`)
+    - Unsupervised Analytics (`HazardCliff`, `TransitionDAG`)
+    - 2.5-Role Loop (`ProactiveStrategist`, `DiagnosticianCoderSession`, `ExecutionAuditor`)
+    - Anytime-Valid Sequential E-Value Outer Gate (`run_sequential_evalue_gate`)
+    """
+
+    def __init__(
+        self,
+        *,
+        archive: TemperingArchive,
+        run_store: RunStore,
+        eval_pool: PersistentEvalPool,
+        strategist: ProactiveStrategist,
+        auditor: ExecutionAuditor,
+        coder_llm_fn: LLMCallable,
+        workspace_dir: Path | str,
+        config: OrchestratorV2Config | None = None,
+        frontier_store: FrontierCheckpointStore | None = None,
+        checkpoint_adapter: CheckpointAdapter | None = None,
+        harness_factory: Callable[[], EnvHarness] | None = None,
+        on_runs_ingested: Callable[[list[RunRecord]], None] | None = None,
+        frontier_summary_fn: Callable[[], str] | None = None,
+        extra_coder_tools_fn: (
+            Callable[
+                [WorkspaceTools],
+                tuple[list[dict[str, Any]], dict[str, ExtraToolHandler]],
+            ]
+            | None
+        ) = None,
+    ) -> None:
+        self.archive = archive
+        self.run_store = run_store
+        self.eval_pool = eval_pool
+        self.strategist = strategist
+        self.auditor = auditor
+        self.coder_llm_fn = coder_llm_fn
+        self.workspace_dir = Path(workspace_dir).resolve()
+        self.config = config or OrchestratorV2Config()
+        self.frontier_store = frontier_store
+        self.checkpoint_adapter = checkpoint_adapter
+        self.harness_factory = harness_factory
+        self.on_runs_ingested = on_runs_ingested
+        self.frontier_summary_fn = frontier_summary_fn
+        self.extra_coder_tools_fn = extra_coder_tools_fn
+
+    def _select_mode_and_track(self, gen_idx: int) -> tuple[GateMode, TrackKind]:
+        interval = max(1, int(self.config.purify_interval))
+        mode: GateMode = (
+            "PURIFY" if (gen_idx > 0 and gen_idx % interval == 0) else "CAPABILITY"
+        )
+        track: TrackKind = (
+            "HOT"
+            if (
+                self.archive.gens_since_promotion
+                >= int(self.config.hot_stall_threshold)
+                and mode == "CAPABILITY"
+            )
+            else "COLD"
+        )
+        return mode, track
+
+    def run_generation(self, gen_idx: int) -> GenerationSummary:
+        cfg = self.config
+        mode, track = self._select_mode_and_track(gen_idx)
+        parent_policy = self.archive.get_parent(track)
+
+        ui.info(
+            f"[v2 gen={gen_idx}] mode={mode} track={track} "
+            f"parent={parent_policy.policy_hash[:10]} "
+            f"(cold={self.archive.cold_trunk.primary_metric:.3f}, "
+            f"hot={self.archive.hot_replica.primary_metric:.3f}, "
+            f"stall={self.archive.gens_since_promotion})"
+        )
+
+        # 1. Baseline cohort (full horizon, zero `ticks` writes) + unsupervised analytics
+        base_seed_list = dev_seeds(gen_idx, n=cfg.base_seeds_n)
+        base_cohort_id = f"v2_base_g{gen_idx}_{parent_policy.policy_hash[:8]}"
+        base_runs = self.eval_pool.evaluate_v2(
+            policy_code=parent_policy.policy_code,
+            seeds=base_seed_list,
+            skills=parent_policy.skills,
+            max_steps=cfg.max_steps,
+            cohort_id=base_cohort_id,
+            store_replay_bytes=True,
+        )
+        self.run_store.save_cohort(
+            base_runs,
+            cohort_id=base_cohort_id,
+            generation=gen_idx,
+            store_replay_bytes=True,
+        )
+        if track == "COLD":
+            self.archive.update_cold_baseline(base_runs, generation=gen_idx)
+            parent_policy = self.archive.cold_trunk
+        if self.on_runs_ingested is not None:
+            self.on_runs_ingested(base_runs)
+
+        base_mean = (
+            float(np.mean([r.primary_metric for r in base_runs])) if base_runs else 0.0
+        )
+        cliffs = compute_hazard_cliffs(base_runs)
+        dag = build_transition_dag(base_runs)
+        if self.frontier_store is not None and self.checkpoint_adapter is not None:
+            self.frontier_store.ingest_self_runs(
+                base_runs,
+                self.checkpoint_adapter,
+                gen_idx=gen_idx,
+                hazard_cliffs=cliffs,
+            )
+
+        # 2. Materialize parent into workspace & construct shared tool surface
+        materialize_policy(parent_policy.to_snapshot(), self.workspace_dir)
+        tools = WorkspaceTools(
+            workspace_dir=self.workspace_dir,
+            run_store=self.run_store,
+            eval_pool=self.eval_pool,
+            wiki_db_path=cfg.wiki_db_path,
+            cohort_runs=base_runs,
+            smoke_seed=cfg.smoke_seed,
+            smoke_steps=cfg.smoke_steps,
+            role=cfg.role,
+            auto_validate=True,
+        )
+        tools.register_policy_source(parent_policy.policy_code, parent_policy.skills)
+
+        # 3. Role 1: ProactiveStrategist (called ONCE per generation)
+        if self.frontier_summary_fn is not None:
+            frontier_summary = self.frontier_summary_fn()
+        elif self.frontier_store is not None and self.checkpoint_adapter is not None:
+            fp = self.checkpoint_adapter.options_fingerprint(None)  # type: ignore[arg-type]
+            frontier_summary = self.frontier_store.format_summary(
+                self.checkpoint_adapter.env_id, fp
+            )
+        else:
+            frontier_summary = ""
+        contract = self.strategist.plan(
+            mode=mode,
+            parent_policy=parent_policy,
+            hazard_cliffs=cliffs,
+            transition_dag=dag,
+            tools=tools,
+            base_runs=base_runs,
+            frontier_summary=frontier_summary,
+        )
+        # Fail-fast sanity verification of the strategist's contract
+        validate_contract_callable(contract.contract_code, base_runs)
+
+        # 4. Unconstrained Inner Loop (DiagnosticianCoder <-> ExecutionAuditor)
+        coder_session = DiagnosticianCoderSession(
+            contract=contract,
+            base_runs=base_runs,
+            llm_fn=self.coder_llm_fn,
+            max_turns_per_step=cfg.coder_max_turns_per_step,
+        )
+        extra_specs: list[dict[str, Any]] = []
+        extra_handlers: dict[str, ExtraToolHandler] = {}
+        if self.frontier_store is not None and self.checkpoint_adapter is not None:
+            h_factory = self.harness_factory
+            if h_factory is None and isinstance(
+                self.checkpoint_adapter, NetHackCheckpointAdapter
+            ):
+                nh_adapter = self.checkpoint_adapter
+                h_factory = lambda: nh_adapter.make_harness(max_steps=cfg.max_steps)  # noqa: E731
+            if h_factory is not None:
+                f_surface = FrontierToolSurface(
+                    store=self.frontier_store,
+                    adapter=self.checkpoint_adapter,
+                    harness_factory=h_factory,
+                    workspace_tools=tools,
+                    baseline_policy=parent_policy.to_snapshot(),
+                )
+                f_specs, f_handlers = f_surface.as_extra_coder_tools()
+                extra_specs.extend(f_specs)
+                extra_handlers.update(f_handlers)
+        if self.extra_coder_tools_fn is not None:
+            c_specs, c_handlers = self.extra_coder_tools_fn(tools)
+            extra_specs.extend(c_specs)
+            extra_handlers.update(c_handlers)
+
+        checkpoints: list[InnerCheckpoint] = []
+        audit_feedback: list[AuditFinding] = []
+        latest_runs: list[RunRecord] = list(base_runs)
+        inner_iters = 0
+        exit_reason = "max_iters"
+
+        dev_seed_list = dev_seeds(gen_idx, n=cfg.dev_seeds_n)
+
+        for it in range(1, max(1, int(cfg.max_inner_iters)) + 1):
+            inner_iters = it
+            edit_summary = coder_session.step(
+                audit_findings=audit_feedback,
+                tools=tools,
+                latest_runs=latest_runs,
+                extra_tool_specs=extra_specs,
+                extra_tool_handlers=extra_handlers,
+            )
+            if not edit_summary.workspace_changed:
+                exit_reason = "no_change"
+                break
+
+            val = validate_workspace(
+                self.workspace_dir,
+                smoke_seed=cfg.smoke_seed,
+                smoke_steps=cfg.smoke_steps,
+                role=cfg.role,
+            )
+            if not val.ok:
+                audit_feedback = [AuditFinding.from_validation_error(val)]
+                continue
+
+            cand_code, cand_skills = tools.snapshot_workspace()
+            cand_snap = PolicySnapshot(policy_code=cand_code, skills=cand_skills)
+            cand_hash = compute_policy_hash(cand_code, cand_skills)
+            tools.register_policy_source(cand_code, cand_skills)
+
+            dev_cohort_id = f"v2_dev_g{gen_idx}_it{it}_{cand_hash[:8]}"
+            dev_runs = self.eval_pool.evaluate_v2(
+                policy_code=cand_code,
+                seeds=dev_seed_list,
+                skills=cand_skills,
+                max_steps=cfg.max_steps,
+                cohort_id=dev_cohort_id,
+                store_replay_bytes=True,
+            )
+            self.run_store.save_cohort(
+                dev_runs,
+                cohort_id=dev_cohort_id,
+                generation=gen_idx,
+                store_replay_bytes=True,
+            )
+            if self.on_runs_ingested is not None:
+                self.on_runs_ingested(dev_runs)
+            if self.frontier_store is not None and self.checkpoint_adapter is not None:
+                self.frontier_store.ingest_self_runs(
+                    dev_runs,
+                    self.checkpoint_adapter,
+                    gen_idx=gen_idx,
+                    hazard_cliffs=cliffs,
+                )
+
+            latest_runs = list(dev_runs)
+            tools.cohort_runs = latest_runs
+
+            c_score = execute_contract(contract.contract_code, dev_runs, base_runs)
+            dev_mean = (
+                float(np.mean([r.primary_metric for r in dev_runs]))
+                if dev_runs
+                else 0.0
+            )
+            checkpoints.append(
+                InnerCheckpoint(
+                    iteration=it,
+                    policy=cand_snap,
+                    policy_hash=cand_hash,
+                    dev_runs=dev_runs,
+                    contract_score=c_score,
+                    mean_primary=dev_mean,
+                )
+            )
+
+            # Role 3 (0.5): Evidence-Gated Execution Auditor
+            raw_findings = self.auditor.audit(
+                contract=contract,
+                contract_score=c_score,
+                dev_runs=dev_runs,
+                base_runs=base_runs,
+                tools=tools,
+            )
+            verified_findings = filter_by_execution_witness(
+                raw_findings, dev_runs, min_frac=cfg.auditor_min_frac
+            )
+
+            # Mechanical exit override: contract passed & zero verified execution witnesses
+            if c_score.passed and not verified_findings:
+                exit_reason = "SATISFIED"
+                break
+
+            audit_feedback = verified_findings or [
+                AuditFinding.from_contract_miss(c_score)
+            ]
+
+        if not checkpoints:
+            self.archive.record_no_change(gen_idx)
+            materialize_policy(
+                self.archive.cold_trunk.to_snapshot(), self.workspace_dir
+            )
+            return self._build_summary(
+                gen_idx=gen_idx,
+                mode=mode,
+                track=track,
+                parent_hash=parent_policy.policy_hash,
+                base_mean=base_mean,
+                brief=contract.strategic_brief,
+                inner_iters=inner_iters,
+                exit_reason=exit_reason,
+                checkpoints_evaluated=0,
+                promoted=False,
+                hot_updated=False,
+                verdicts=[],
+            )
+
+        # 5. Select peak inner checkpoints (never blindly trust only the last iteration)
+        finalists = select_top_checkpoints(checkpoints, k=cfg.top_checkpoints_k)
+
+        # 6. Outer Gate: Anytime-Valid Sequential E-Value Test on Strictly Unseen Seeds
+        incumbent_entry = self.archive.cold_trunk
+        incumbent_snap = incumbent_entry.to_snapshot()
+        promoted = False
+        hot_updated = False
+        verdict_tags: list[str] = []
+
+        for f_idx, cand in enumerate(finalists):
+            seed_iter = unseen_seeds(gen_idx, start_offset=f_idx * 10_000)
+            verdict: EValueVerdict = run_sequential_evalue_gate(
+                candidate=cand.policy,
+                incumbent=incumbent_snap,
+                harness_pool=self.eval_pool,
+                unseen_seed_stream=seed_iter,
+                mode=mode,
+                alpha=cfg.evalue_alpha,
+                beta=cfg.evalue_beta,
+                batch_size=cfg.evalue_batch_size,
+                max_n=cfg.evalue_max_n,
+                max_steps=cfg.max_steps,
+            )
+            verdict_tags.append(
+                f"{verdict.status}(W={verdict.wealth:.2f},n={verdict.n_pairs},d={verdict.mean_delta:+.3f})"
+            )
+            if verdict.cand_runs:
+                self.run_store.save_cohort(
+                    verdict.cand_runs,
+                    cohort_id=f"evalue_g{gen_idx}_f{f_idx}_cand",
+                    generation=gen_idx,
+                    store_replay_bytes=False,
+                )
+
+            if verdict.status == "PROMOTE":
+                self.archive.promote_to_cold_trunk(
+                    cand.policy, verdict, generation=gen_idx
+                )
+                promoted = True
+                break
+
+            valley_floor = -float(cfg.hot_valley_tolerance) * max(
+                1.0, float(incumbent_entry.primary_metric)
+            )
+            if (
+                track == "HOT"
+                and verdict.cand_exceptions == 0
+                and verdict.mean_delta > valley_floor
+            ):
+                self.archive.update_hot_replica(
+                    cand.policy, verdict, generation=gen_idx
+                )
+                hot_updated = True
+
+            self.archive.maybe_insert_diverse_frontier(
+                cand.policy, verdict, generation=gen_idx
+            )
+
+        if not promoted:
+            self.archive.record_no_change(gen_idx)
+
+        # Keep workspace_dir clean and synchronized with the authoritative cold_trunk
+        materialize_policy(self.archive.cold_trunk.to_snapshot(), self.workspace_dir)
+
+        return self._build_summary(
+            gen_idx=gen_idx,
+            mode=mode,
+            track=track,
+            parent_hash=parent_policy.policy_hash,
+            base_mean=base_mean,
+            brief=contract.strategic_brief,
+            inner_iters=inner_iters,
+            exit_reason=exit_reason,
+            checkpoints_evaluated=len(finalists),
+            promoted=promoted,
+            hot_updated=hot_updated,
+            verdicts=verdict_tags,
+        )
+
+    def run_campaign(
+        self, start_gen: int = 1, num_generations: int = 10
+    ) -> list[GenerationSummary]:
+        summaries: list[GenerationSummary] = []
+        for g in range(int(start_gen), int(start_gen) + max(0, int(num_generations))):
+            summary = self.run_generation(g)
+            summaries.append(summary)
+            ui.info(
+                f"[v2 gen={g} done] promoted={summary.promoted} hot_updated={summary.hot_updated} "
+                f"exit={summary.inner_exit_reason} cold={summary.cold_trunk_primary:.3f} "
+                f"verdicts={summary.verdicts}"
+            )
+        return summaries
+
+    def _build_summary(
+        self,
+        *,
+        gen_idx: int,
+        mode: GateMode,
+        track: TrackKind,
+        parent_hash: str,
+        base_mean: float,
+        brief: str,
+        inner_iters: int,
+        exit_reason: str,
+        checkpoints_evaluated: int,
+        promoted: bool,
+        hot_updated: bool,
+        verdicts: list[str],
+    ) -> GenerationSummary:
+        return GenerationSummary(
+            gen_idx=int(gen_idx),
+            mode=mode,
+            track=track,
+            parent_hash=parent_hash,
+            baseline_mean_primary=float(base_mean),
+            contract_brief=brief,
+            inner_iterations=int(inner_iters),
+            inner_exit_reason=exit_reason,
+            checkpoints_evaluated=int(checkpoints_evaluated),
+            promoted=bool(promoted),
+            hot_updated=bool(hot_updated),
+            verdicts=list(verdicts),
+            cold_trunk_hash=self.archive.cold_trunk.policy_hash,
+            cold_trunk_primary=float(self.archive.cold_trunk.primary_metric),
+            hot_replica_hash=self.archive.hot_replica.policy_hash,
+            hot_replica_primary=float(self.archive.hot_replica.primary_metric),
+            gens_since_promotion=int(self.archive.gens_since_promotion),
+        )
+
+
+__all__ = [
+    "GenerationSummary",
+    "OrchestratorV2",
+    "OrchestratorV2Config",
+    "dev_seeds",
+    "materialize_policy",
+    "select_top_checkpoints",
+    "unseen_seeds",
+]

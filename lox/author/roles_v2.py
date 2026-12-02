@@ -1,0 +1,1209 @@
+"""
+LOX v2 2.5-Role Synthesis Agents, Sandboxed Acceptance Contracts, Mechanical
+Differential Diagnosis Gate, and Mechanical Execution Witness Filter
+("Hard Code Nothing").
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import logging
+import math
+import statistics
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from lox.analytics.unsupervised import (
+    HazardCliff,
+    TransitionDAG,
+    audit_belief_consistency,
+    isolate_minimal_window,
+)
+from lox.author.llm_client import (
+    call_llm_api,
+    compact_messages_blockwise,
+    resolve_api_key,
+)
+from lox.author.parsing import parse_tool_args, safe_as_int
+from lox.author.prompts_v2 import (
+    AUDITOR_SYSTEM_PROMPT,
+    AUDITOR_TOOL_SPECS,
+    CODER_SYSTEM_PROMPT,
+    CODER_TOOL_SPECS,
+    STRATEGIST_SYSTEM_PROMPT,
+    STRATEGIST_TOOL_SPECS,
+)
+from lox.author.tools_v2 import WorkspaceTools
+from lox.core.records import RunRecord, compute_policy_hash
+from lox.engine.archive import ArchivedPolicy
+from lox.engine.evalue_gate import GateMode, PolicySnapshot
+from lox.env.harness import NetHackHarness
+from lox.lang.bundle import extract_json_payload, strip_think_tags
+from lox.lang.compiler import _SAFE_STDLIB_MODULES, SAFE_BUILTINS
+from lox.lang.instrument import ExecutionTracer, PolicyInstrumentTransformer
+from lox.lang.sandbox import validate_python_code
+from lox.lang.validate_v2 import ValidationResult
+
+_LOG = logging.getLogger(__name__)
+
+LLMCallable = Callable[
+    [list[dict[str, Any]], list[dict[str, Any]], bool, str], dict[str, Any]
+]
+ExtraToolHandler = Callable[[dict[str, Any]], str]
+
+DEFAULT_CAPABILITY_CONTRACT_CODE = """\
+def evaluate_contract(cohort, baseline):
+    if not cohort:
+        return {"passed": False, "score": -1.0, "details": "empty cohort"}
+    c_mean = sum(float(r["primary_metric"]) for r in cohort) / len(cohort)
+    b_mean = (
+        sum(float(r["primary_metric"]) for r in baseline) / len(baseline)
+        if baseline
+        else 0.0
+    )
+    c_exc = sum(
+        1
+        for r in cohort
+        if str(r.get("terminal_reason", "")).startswith(("policy_error", "loop_guard", "exception"))
+    )
+    delta = c_mean - b_mean
+    passed = (c_exc == 0) and (delta > 0.0)
+    return {
+        "passed": bool(passed),
+        "score": float(delta),
+        "details": f"mean_primary {b_mean:.3f} -> {c_mean:.3f} (delta={delta:+.3f}, exc={c_exc})",
+    }
+"""
+
+DEFAULT_PURIFY_CONTRACT_CODE = """\
+def evaluate_contract(cohort, baseline):
+    if not cohort:
+        return {"passed": False, "score": -1.0, "details": "empty cohort"}
+    c_mean = sum(float(r["primary_metric"]) for r in cohort) / len(cohort)
+    b_mean = (
+        sum(float(r["primary_metric"]) for r in baseline) / len(baseline)
+        if baseline
+        else 0.0
+    )
+    c_exc = sum(
+        1
+        for r in cohort
+        if str(r.get("terminal_reason", "")).startswith(("policy_error", "loop_guard", "exception"))
+    )
+    delta = c_mean - b_mean
+    passed = (c_exc == 0) and (delta >= -0.05 * max(1.0, abs(b_mean)))
+    return {
+        "passed": bool(passed),
+        "score": float(delta),
+        "details": f"purify non-inferiority {b_mean:.3f} -> {c_mean:.3f} (delta={delta:+.3f}, exc={c_exc})",
+    }
+"""
+
+_WRITE_TOOLS = frozenset({"edit_file", "write_file", "delete_file"})
+_EVIDENCE_TOOLS = frozenset(
+    {
+        "trace_window",
+        "isolate_minimal_window",
+        "audit_belief_consistency",
+        "python_slice_logs",
+        "query_runs_sql",
+        "inspect_checkpoint",
+        "run_counterfactual",
+        "counterfactual_replay",
+    }
+)
+
+
+class ContractValidationError(ValueError):
+    """Raised when a Strategist's acceptance contract fails sandbox or interface checks."""
+
+
+@dataclass(frozen=True)
+class ContractScore:
+    """Result of executing a generation's sandboxed `evaluate_contract(cohort, baseline)`."""
+
+    passed: bool
+    score: float
+    details: str
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class GenerationContract:
+    """Output of `ProactiveStrategist.plan(...)` for one generation."""
+
+    strategic_brief: str
+    target_cliff_id: str
+    contract_code: str
+    mode: GateMode = "CAPABILITY"
+
+
+@dataclass(frozen=True)
+class AuditFinding:
+    """Structured execution witness or mechanical feedback item for the inner loop."""
+
+    seed: int | None
+    start_step: int
+    end_step: int
+    observed_behavior: str
+    affected_run_fraction: float
+    kind: str = "execution_witness"
+
+    @classmethod
+    def from_validation_error(cls, val: ValidationResult) -> AuditFinding:
+        return cls(
+            seed=None,
+            start_step=0,
+            end_step=0,
+            observed_behavior=f"Workspace validation failed:\n{val.format_summary()}",
+            affected_run_fraction=1.0,
+            kind="validation_error",
+        )
+
+    @classmethod
+    def from_contract_miss(cls, c_score: ContractScore) -> AuditFinding:
+        err_part = f" (error: {c_score.error})" if c_score.error is not None else ""
+        return cls(
+            seed=None,
+            start_step=0,
+            end_step=0,
+            observed_behavior=(
+                f"Acceptance contract not yet passed (score={c_score.score:.4f}): "
+                f"{c_score.details}{err_part}"
+            ),
+            affected_run_fraction=1.0,
+            kind="contract_miss",
+        )
+
+    def format_for_prompt(self) -> str:
+        if self.kind == "execution_witness" and self.seed is not None:
+            return (
+                f"- [WITNESS seed={self.seed} steps={self.start_step}..{self.end_step} "
+                f"frac={self.affected_run_fraction:.1%}]: {self.observed_behavior}"
+            )
+        return f"- [{self.kind.upper()}]: {self.observed_behavior}"
+
+
+@dataclass(frozen=True)
+class EditSummary:
+    """Outcome of a single `DiagnosticianCoderSession.step(...)` iteration."""
+
+    workspace_changed: bool
+    changed_files: list[str] = field(default_factory=list)
+    hypotheses_recorded: list[str] = field(default_factory=list)
+    evidence_tools_used: list[str] = field(default_factory=list)
+    notes: str = ""
+    turns_used: int = 0
+    policy_hash_before: str = ""
+    policy_hash_after: str = ""
+
+
+@dataclass(frozen=True)
+class InnerCheckpoint:
+    """Snapshot of a validated inner-loop candidate evaluated on full-horizon dev seeds."""
+
+    iteration: int
+    policy: PolicySnapshot
+    policy_hash: str
+    dev_runs: list[RunRecord]
+    contract_score: ContractScore
+    mean_primary: float
+
+
+@dataclass(frozen=True)
+class LLMConfig:
+    """Configuration for live LLM role execution via `lox.author.llm_client.call_llm_api`."""
+
+    provider: str = "openrouter"
+    model: str = "z-ai/glm-5.3-flash:nitro"
+    api_key: str | None = None
+    base_url: str | None = None
+    max_tokens: int = 16384
+    reasoning_effort: str = "medium"
+    routing: str = ""
+
+    def make_caller(self) -> LLMCallable:
+        key = resolve_api_key(self.provider, self.api_key)
+
+        def _call(
+            messages: list[dict[str, Any]],
+            tool_specs: list[dict[str, Any]],
+            allow_tools: bool,
+            agent_role: str,
+        ) -> dict[str, Any]:
+            return call_llm_api(
+                provider=self.provider,
+                model=self.model,
+                api_key=key,
+                base_url=self.base_url,
+                max_tokens=self.max_tokens,
+                reasoning_effort=self.reasoning_effort,
+                routing=self.routing,
+                agent_role=agent_role,
+                messages=messages,
+                allow_tools=allow_tools,
+                tool_specs=tool_specs or None,
+            )
+
+        return _call
+
+
+# ---------------------------------------------------------------------------
+# Sandboxed Contract Validation & Execution
+# ---------------------------------------------------------------------------
+
+
+def _compile_contract_callable(
+    contract_code: str, max_loop_ticks: int = 100_000
+) -> Callable[[list[dict[str, Any]], list[dict[str, Any]]], Any]:
+    src = str(contract_code or "").strip()
+    if not src:
+        raise ContractValidationError("Empty `contract_code`.")
+    try:
+        tree = validate_python_code(src, filename="<contract>")
+    except Exception as exc:
+        raise ContractValidationError(
+            f"Contract failed AST sandbox validation: {type(exc).__name__}: {exc}"
+        ) from exc
+
+    tree = PolicyInstrumentTransformer(is_macro_module=False).visit(tree)
+    ast.fix_missing_locations(tree)
+    code_obj = compile(tree, filename="<contract>", mode="exec")
+
+    tracer = ExecutionTracer(max_loop_ticks=max_loop_ticks)
+    ns: dict[str, Any] = {
+        "__builtins__": dict(SAFE_BUILTINS),
+        "__name__": "lox_contract",
+        "_lox_tracer": tracer.make_proxy(),
+        "math": _SAFE_STDLIB_MODULES["math"],
+        "collections": _SAFE_STDLIB_MODULES["collections"],
+        "itertools": _SAFE_STDLIB_MODULES["itertools"],
+        "functools": _SAFE_STDLIB_MODULES["functools"],
+        "re": _SAFE_STDLIB_MODULES["re"],
+        "np": _SAFE_STDLIB_MODULES["np"],
+        "numpy": _SAFE_STDLIB_MODULES["numpy"],
+        "statistics": statistics,
+        "json": json,
+    }
+    try:
+        exec(code_obj, ns)
+    except Exception as exc:
+        raise ContractValidationError(
+            f"Contract module exec failed: {type(exc).__name__}: {exc}"
+        ) from exc
+
+    fn = ns.get("evaluate_contract")
+    if not callable(fn):
+        raise ContractValidationError(
+            "`contract_code` must define callable `evaluate_contract(cohort, baseline)`."
+        )
+    return fn
+
+
+def _coerce_contract_result(raw: Any) -> ContractScore:
+    if not isinstance(raw, dict):
+        raise ContractValidationError(
+            f"`evaluate_contract` must return a dict, got {type(raw).__name__}."
+        )
+    if "passed" not in raw or "score" not in raw:
+        raise ContractValidationError(
+            "`evaluate_contract` return dict must contain keys `'passed'` and `'score'`."
+        )
+    passed_val = raw["passed"]
+    if not isinstance(passed_val, bool):
+        raise ContractValidationError(
+            f"`passed` must be bool, got {type(passed_val).__name__}."
+        )
+    score_raw = raw["score"]
+    if isinstance(score_raw, bool) or score_raw is None:
+        raise ContractValidationError(
+            f"`score` must be a finite number, got {score_raw!r}."
+        )
+    try:
+        score_f = float(score_raw)
+    except (TypeError, ValueError) as exc:
+        raise ContractValidationError(f"`score` is not numeric: {score_raw!r}") from exc
+    if not math.isfinite(score_f):
+        raise ContractValidationError(f"`score` must be finite, got {score_f!r}.")
+    details_raw = raw.get("details")
+    details = str(details_raw) if details_raw is not None else ""
+    return ContractScore(passed=passed_val, score=score_f, details=details)
+
+
+def validate_contract_callable(
+    contract_code: str,
+    sample_runs: list[RunRecord],
+    max_loop_ticks: int = 100_000,
+) -> ContractScore:
+    """
+    Fail-fast validation of a Strategist's `contract_code`: compiles inside the LOX
+    AST sandbox, runs on `sample_runs` vs `sample_runs`, and checks the return schema.
+    """
+    fn = _compile_contract_callable(contract_code, max_loop_ticks=max_loop_ticks)
+    sample_dicts = [r.to_summary_dict() for r in sample_runs]
+    try:
+        raw = fn(sample_dicts, sample_dicts)
+    except Exception as exc:
+        raise ContractValidationError(
+            f"`evaluate_contract` raised during validation: {type(exc).__name__}: {exc}"
+        ) from exc
+    return _coerce_contract_result(raw)
+
+
+def execute_contract(
+    contract_code: str,
+    cohort: list[RunRecord],
+    baseline: list[RunRecord],
+    max_loop_ticks: int = 100_000,
+) -> ContractScore:
+    """
+    Executes `evaluate_contract(cohort, baseline)` in the LOX sandbox.
+    Never silently passes on runtime exceptions.
+    """
+    try:
+        fn = _compile_contract_callable(contract_code, max_loop_ticks=max_loop_ticks)
+        c_dicts = [r.to_summary_dict() for r in cohort]
+        b_dicts = [r.to_summary_dict() for r in baseline]
+        raw = fn(c_dicts, b_dicts)
+        return _coerce_contract_result(raw)
+    except Exception as exc:
+        _LOG.warning("execute_contract failed: %s: %s", type(exc).__name__, exc)
+        return ContractScore(
+            passed=False,
+            score=-1e9,
+            details="Contract execution failed.",
+            error=f"{type(exc).__name__}: {exc}",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Mechanical Execution Witness Filter (0.5 Auditor Anti-Bloat Guard)
+# ---------------------------------------------------------------------------
+
+
+def filter_by_execution_witness(
+    raw_findings: list[AuditFinding],
+    dev_runs: list[RunRecord],
+    min_frac: float = 0.05,
+) -> list[AuditFinding]:
+    """
+    Mechanically strips static-only complaints, hallucinated seeds, out-of-range step
+    windows, and low-incidence (`< min_frac`) findings.
+    """
+    run_by_seed: dict[int, RunRecord] = {int(r.seed): r for r in dev_runs}
+    verified: list[AuditFinding] = []
+    seen_keys: set[tuple[int, int, int, str]] = set()
+
+    for f in raw_findings:
+        if f.seed is None or isinstance(f.seed, bool):
+            continue
+        seed_i = int(f.seed)
+        run = run_by_seed.get(seed_i)
+        if run is None:
+            continue
+        total_steps = int(run.steps)
+        if total_steps <= 0:
+            continue
+        if f.start_step < 0 or f.end_step < f.start_step or f.end_step >= total_steps:
+            continue
+        behavior = str(f.observed_behavior or "").strip()
+        if not behavior:
+            continue
+        frac = float(f.affected_run_fraction)
+        if not math.isfinite(frac) or frac < float(min_frac) or frac > 1.0:
+            continue
+        dedup_key = (seed_i, int(f.start_step), int(f.end_step), behavior[:80].lower())
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        verified.append(
+            AuditFinding(
+                seed=seed_i,
+                start_step=int(f.start_step),
+                end_step=int(f.end_step),
+                observed_behavior=behavior,
+                affected_run_fraction=frac,
+                kind="execution_witness",
+            )
+        )
+    return verified
+
+
+# ---------------------------------------------------------------------------
+# Shared Formatting & Tool Dispatch Helpers
+# ---------------------------------------------------------------------------
+
+
+def _is_exc_terminal(term: str) -> bool:
+    return str(term or "").startswith(("policy_error", "loop_guard", "exception"))
+
+
+def _format_cohort_table(
+    runs: list[RunRecord], worst_k: int = 8, best_k: int = 2
+) -> str:
+    """
+    Emits a compact 1-line cohort rollup + failure-first sample (worst `worst_k` runs
+    with exceptions/collapses prioritized + top `best_k` runs) to cut table tokens
+    by 35-50% while surfacing actual failures upfront.
+    """
+    if not runs:
+        return "(no runs)"
+    primaries = [float(r.primary_metric) for r in runs]
+    mean_p = float(np.mean(primaries))
+    p50_p = float(np.percentile(primaries, 50))
+    p90_p = float(np.percentile(primaries, 90))
+    exc_cnt = sum(1 for r in runs if _is_exc_terminal(r.terminal_reason))
+    col_cnt = sum(1 for r in runs if r.entropy_collapse_step is not None)
+    term_counts: dict[str, int] = {}
+    for r in runs:
+        k = str(r.terminal_reason or "unknown")
+        term_counts[k] = term_counts.get(k, 0) + 1
+    term_s = ", ".join(
+        f"{k}:{v}"
+        for k, v in sorted(term_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+    )
+    rollup = (
+        f"n={len(runs)} | primary mean={mean_p:.3f} p50={p50_p:.2f} p90={p90_p:.2f} "
+        f"| exc={exc_cnt} collapses={col_cnt} | terms=[{term_s}]"
+    )
+
+    cap = max(1, int(worst_k)) + max(0, int(best_k))
+    if len(runs) <= cap:
+        selected = sorted(
+            runs,
+            key=lambda r: (
+                0 if _is_exc_terminal(r.terminal_reason) else 1,
+                0 if r.entropy_collapse_step is not None else 1,
+                r.primary_metric,
+                r.seed,
+            ),
+        )
+    else:
+        ordered = sorted(
+            runs,
+            key=lambda r: (
+                0 if _is_exc_terminal(r.terminal_reason) else 1,
+                0 if r.entropy_collapse_step is not None else 1,
+                r.primary_metric,
+                r.seed,
+            ),
+        )
+        worst_part = ordered[: max(1, int(worst_k))]
+        seen_ids = {r.run_id for r in worst_part}
+        best_part = [
+            r
+            for r in sorted(runs, key=lambda x: (-x.primary_metric, x.seed))
+            if r.run_id not in seen_ids
+        ][: max(0, int(best_k))]
+        selected = worst_part + best_part
+
+    lines = [
+        rollup,
+        "run_id|seed|primary|steps|terminal|collapse",
+    ]
+    for r in selected:
+        col_s = (
+            str(r.entropy_collapse_step) if r.entropy_collapse_step is not None else "-"
+        )
+        lines.append(
+            f"{r.run_id}|{r.seed}|{r.primary_metric:.2f}|{r.steps}|{r.terminal_reason}|{col_s}"
+        )
+    if len(runs) > len(selected):
+        lines.append(
+            f"... ({len(runs) - len(selected)} more runs; full cohort in `runs` via python_slice_logs)"
+        )
+    return "\n".join(lines)
+
+
+def _build_assistant_message(resp: dict[str, Any]) -> dict[str, Any]:
+    """
+    Constructs an assistant message preserving interleaved-thinking fields
+    (`reasoning_content` / `reasoning_details`) for active tool-call blocks on
+    GLM-5 / DeepSeek / OpenRouter (stripped automatically on block compaction).
+    """
+    msg: dict[str, Any] = {
+        "role": "assistant",
+        "content": str(resp.get("content") or ""),
+    }
+    tcs = resp.get("tool_calls") or []
+    if tcs:
+        msg["tool_calls"] = tcs
+    if resp.get("reasoning_content"):
+        msg["reasoning_content"] = resp["reasoning_content"]
+    if resp.get("reasoning_details"):
+        msg["reasoning_details"] = resp["reasoning_details"]
+    return msg
+
+
+def _parse_audit_findings(raw_list: Any) -> list[AuditFinding]:
+    if not isinstance(raw_list, list):
+        return []
+    out_findings: list[AuditFinding] = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        raw_seed = item.get("seed")
+        seed_val: int | None = None
+        if raw_seed is not None and not isinstance(raw_seed, bool):
+            try:
+                seed_val = int(raw_seed)
+            except (TypeError, ValueError):
+                seed_val = None
+        raw_frac = item.get("affected_run_fraction")
+        try:
+            frac_val = (
+                float(raw_frac)
+                if raw_frac is not None and not isinstance(raw_frac, bool)
+                else 0.0
+            )
+        except (TypeError, ValueError):
+            frac_val = 0.0
+        out_findings.append(
+            AuditFinding(
+                seed=seed_val,
+                start_step=safe_as_int(item.get("start_step"), -1),
+                end_step=safe_as_int(item.get("end_step"), -1),
+                observed_behavior=str(item.get("observed_behavior") or "").strip(),
+                affected_run_fraction=frac_val,
+                kind="execution_witness",
+            )
+        )
+    return out_findings
+
+
+def _find_run_in_lists(
+    run_id: str, tools: WorkspaceTools, extra_runs: list[RunRecord] | None = None
+) -> RunRecord | None:
+    rec = tools.run_store.get_run(run_id)
+    if rec is not None:
+        return rec
+    for r in extra_runs or []:
+        if r.run_id == run_id:
+            return r
+    for r in tools.cohort_runs:
+        if r.run_id == run_id:
+            return r
+    return None
+
+
+def _dispatch_read_tool(
+    name: str,
+    args: dict[str, Any],
+    tools: WorkspaceTools,
+    active_runs: list[RunRecord],
+) -> str:
+    if name == "list_files":
+        return json.dumps(tools.list_files())
+    if name == "read_file":
+        return tools.read_file(
+            path=str(args.get("path", "")),
+            start_line=safe_as_int(args.get("start_line"), 1),
+            end_line=safe_as_int(args.get("end_line"), 200),
+        )
+    if name == "grep_code":
+        hits = tools.grep_code(str(args.get("pattern", "")))
+        return "\n".join(hits) if hits else "(no matches)"
+    if name == "trace_window":
+        inc_raw = args.get("include_policy_fn")
+        include_fn = True if inc_raw is None else bool(inc_raw)
+        return tools.trace_window(
+            run_id=str(args.get("run_id", "")),
+            start_step=safe_as_int(args.get("start_step"), 0),
+            end_step=safe_as_int(args.get("end_step"), 40),
+            include_policy_fn=include_fn,
+        )
+    if name == "isolate_minimal_window":
+        rid = str(args.get("run_id", ""))
+        rec = _find_run_in_lists(rid, tools, active_runs)
+        if rec is None:
+            return f"Error: run `{rid}` not found."
+        w_sz = max(10, min(80, safe_as_int(args.get("window_size"), 40)))
+        harness = NetHackHarness(role=tools.role, max_steps=max(rec.steps + 64, 1000))
+        try:
+            s0, s1 = isolate_minimal_window(
+                rec, harness=harness, window_radius=w_sz // 2, max_window=w_sz
+            )
+        finally:
+            harness.close()
+        return json.dumps({"run_id": rid, "start_step": s0, "end_step": s1})
+    if name == "audit_belief_consistency":
+        rid = str(args.get("run_id", ""))
+        rec = _find_run_in_lists(rid, tools, active_runs)
+        if rec is None:
+            return f"Error: run `{rid}` not found."
+        harness = NetHackHarness(role=tools.role, max_steps=max(rec.steps + 64, 1000))
+        try:
+            metrics = audit_belief_consistency(
+                policy_fn=lambda _st: None,
+                run=rec,
+                harness=harness,
+                lookahead_k=5,
+                max_samples=16,
+            )
+        finally:
+            harness.close()
+        return json.dumps({"run_id": rid, **metrics})
+    if name == "query_runs_sql":
+        return tools.query_runs_sql(str(args.get("sql", "")))
+    if name == "python_slice_logs":
+        return tools.python_slice_logs(str(args.get("code", "")), runs=active_runs)
+    if name == "query_wiki":
+        return tools.query_wiki(
+            query=str(args.get("query", "")),
+            k=max(1, min(10, safe_as_int(args.get("k"), 5))),
+        )
+    if name == "query_real_experts":
+        return tools.query_real_experts(
+            query=str(args.get("query", "")),
+            limit=max(1, min(30, safe_as_int(args.get("limit"), 10))),
+        )
+    return f"Error: unknown read-only tool `{name}`."
+
+
+def _parse_json_object(content: str) -> dict[str, Any] | None:
+    cleaned = strip_think_tags(str(content or "")).strip()
+    if not cleaned:
+        return None
+    try:
+        direct = json.loads(cleaned)
+        if isinstance(direct, dict):
+            return direct
+    except Exception:
+        pass
+    extracted = extract_json_payload(cleaned)
+    if isinstance(extracted, dict):
+        return extracted
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Role 1: ProactiveStrategist (1 call per generation)
+# ---------------------------------------------------------------------------
+
+
+class ProactiveStrategist:
+    """Inspects unsupervised cohort telemetry once per generation and emits a `GenerationContract`."""
+
+    def __init__(self, llm_fn: LLMCallable, max_turns: int = 6) -> None:
+        self.llm_fn = llm_fn
+        self.max_turns = max(1, int(max_turns))
+
+    def plan(
+        self,
+        *,
+        mode: GateMode,
+        parent_policy: ArchivedPolicy,
+        hazard_cliffs: list[HazardCliff],
+        transition_dag: TransitionDAG,
+        tools: WorkspaceTools,
+        base_runs: list[RunRecord],
+        frontier_summary: str = "",
+    ) -> GenerationContract:
+        cliff_block = (
+            "\n".join(f"- {c.format_summary()}" for c in hazard_cliffs)
+            if hazard_cliffs
+            else "(no hazard cliffs detected)"
+        )
+        mean_p = (
+            float(np.mean([r.primary_metric for r in base_runs])) if base_runs else 0.0
+        )
+        files_s = ", ".join(tools.list_files()) or "policy.py"
+        frontier_sec = (
+            f"\n### Frontier Summary\n{frontier_summary}\n"
+            if frontier_summary.strip()
+            else ""
+        )
+
+        user_prompt = (
+            f"Generation Mode: **{mode}**\n"
+            f"Parent Policy: hash=`{parent_policy.policy_hash[:12]}` | "
+            f"total_loc={parent_policy.total_loc} | baseline_mean_primary={mean_p:.3f} | "
+            f"files=[{files_s}]\n\n"
+            f"### Unsupervised Hazard Cliffs\n{cliff_block}\n\n"
+            f"{transition_dag.format_summary()}\n"
+            f"{frontier_sec}\n"
+            f"### Baseline Cohort\n"
+            f"{_format_cohort_table(base_runs, worst_k=8, best_k=2)}\n\n"
+            "Batch any needed inspection calls, then call `submit_contract` "
+            "(or emit JSON `{strategic_brief, target_cliff_id, contract_code}`)."
+        )
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": STRATEGIST_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        fallback_code = (
+            DEFAULT_PURIFY_CONTRACT_CODE
+            if mode == "PURIFY"
+            else DEFAULT_CAPABILITY_CONTRACT_CODE
+        )
+        default_cliff = hazard_cliffs[0].cluster_id if hazard_cliffs else ""
+        prev_compact = 0
+
+        for turn in range(self.max_turns + 1):
+            allow_tools = turn < self.max_turns
+            msg_view, prev_compact = compact_messages_blockwise(
+                messages, prev_compact_asst_idx=prev_compact
+            )
+            resp = self.llm_fn(
+                msg_view, STRATEGIST_TOOL_SPECS, allow_tools, "proactive_strategist"
+            )
+            messages.append(_build_assistant_message(resp))
+            tool_calls = resp.get("tool_calls") or []
+            if tool_calls and allow_tools:
+                for tc in tool_calls:
+                    fn_obj = tc.get("function") or {}
+                    t_name = str(fn_obj.get("name") or "")
+                    t_args, err = parse_tool_args(fn_obj.get("arguments"))
+                    if err is not None:
+                        out = err
+                    elif t_name == "submit_contract":
+                        brief = str(t_args.get("strategic_brief") or "").strip()
+                        cliff_id = str(
+                            t_args.get("target_cliff_id") or default_cliff
+                        ).strip()
+                        code = str(t_args.get("contract_code") or "").strip()
+                        try:
+                            validate_contract_callable(code, base_runs)
+                            return GenerationContract(
+                                strategic_brief=brief
+                                or f"Improve cohort performance in {mode} mode targeting cliff `{cliff_id}`.",
+                                target_cliff_id=cliff_id,
+                                contract_code=code,
+                                mode=mode,
+                            )
+                        except ContractValidationError as exc:
+                            _LOG.warning(
+                                "Strategist submit_contract invalid on turn %d: %s",
+                                turn,
+                                exc,
+                            )
+                            out = (
+                                f"CONTRACT_VALIDATION_ERROR: {exc}\n"
+                                "Fix `contract_code` and call `submit_contract` again."
+                            )
+                    else:
+                        out = _dispatch_read_tool(t_name, t_args, tools, base_runs)
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": str(tc.get("id") or f"strat_{turn}"),
+                            "name": t_name,
+                            "content": str(out),
+                        }
+                    )
+                continue
+
+            parsed = _parse_json_object(str(resp.get("content") or ""))
+            if parsed is None:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Call `submit_contract(strategic_brief, target_cliff_id, contract_code)` "
+                            "or emit JSON with those exact keys."
+                        ),
+                    }
+                )
+                continue
+
+            brief = str(parsed.get("strategic_brief") or "").strip()
+            cliff_id = str(parsed.get("target_cliff_id") or default_cliff).strip()
+            code = str(parsed.get("contract_code") or "").strip()
+            try:
+                validate_contract_callable(code, base_runs)
+            except ContractValidationError as exc:
+                _LOG.warning("Strategist contract invalid on turn %d: %s", turn, exc)
+                if turn < self.max_turns:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Your `contract_code` failed validation: {exc}\n"
+                                "Fix `contract_code` and resubmit via `submit_contract`."
+                            ),
+                        }
+                    )
+                    continue
+                code = fallback_code
+
+            return GenerationContract(
+                strategic_brief=brief
+                or f"Improve cohort performance in {mode} mode targeting cliff `{cliff_id}`.",
+                target_cliff_id=cliff_id,
+                contract_code=code,
+                mode=mode,
+            )
+
+        _LOG.warning(
+            "ProactiveStrategist exhausted turns without valid contract; using fallback."
+        )
+        return GenerationContract(
+            strategic_brief=f"Fallback {mode} contract targeting cliff `{default_cliff}`.",
+            target_cliff_id=default_cliff,
+            contract_code=fallback_code,
+            mode=mode,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Role 2: DiagnosticianCoderSession (Continuous Inner Loop + Differential Gate)
+# ---------------------------------------------------------------------------
+
+
+class DiagnosticianCoderSession:
+    """
+    Continuous multi-turn workspace agent owning root-cause diagnosis and unrestricted
+    cross-module refactoring. Mechanically enforces the differential diagnosis gate
+    (`record_hypotheses` with >= 2 hypotheses + >= 1 evidence tool) before any edit.
+    """
+
+    def __init__(
+        self,
+        contract: GenerationContract,
+        base_runs: list[RunRecord],
+        llm_fn: LLMCallable,
+        max_turns_per_step: int = 12,
+    ) -> None:
+        self.contract = contract
+        self.base_runs = list(base_runs)
+        self.llm_fn = llm_fn
+        self.max_turns_per_step = max(2, int(max_turns_per_step))
+        self._prev_compact = 0
+        self.iteration = 0
+        self.messages: list[dict[str, Any]] = [
+            {"role": "system", "content": CODER_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": (
+                    f"### Generation Mode: {contract.mode}\n"
+                    f"### Strategic Brief\n{contract.strategic_brief}\n\n"
+                    f"### Target Cliff\n`{contract.target_cliff_id}`\n\n"
+                    f"### Acceptance Contract\n```python\n{contract.contract_code}\n```\n\n"
+                    f"### Baseline Cohort\n"
+                    f"{_format_cohort_table(base_runs, worst_k=8, best_k=2)}\n\n"
+                    "Iteration 1: Batch `record_hypotheses` (>=2 hypotheses) with discriminating "
+                    "evidence/read calls, then implement your structural change."
+                ),
+            },
+        ]
+
+    def step(
+        self,
+        *,
+        audit_findings: list[AuditFinding],
+        tools: WorkspaceTools,
+        latest_runs: list[RunRecord] | None = None,
+        extra_tool_specs: list[dict[str, Any]] | None = None,
+        extra_tool_handlers: dict[str, ExtraToolHandler] | None = None,
+    ) -> EditSummary:
+        self.iteration += 1
+        active_runs = list(latest_runs) if latest_runs is not None else self.base_runs
+        pol_before, sk_before = tools.snapshot_workspace()
+        hash_before = compute_policy_hash(pol_before, sk_before)
+
+        # Mechanical differential diagnosis gate is mandatory on every diagnosis/audit
+        # turn; only a pure syntax/lint/smoke `validation_error` repair skips re-hypothesizing.
+        is_pure_validation_repair = bool(audit_findings) and all(
+            f.kind == "validation_error" for f in audit_findings
+        )
+        require_diagnosis = not is_pure_validation_repair
+
+        # Avoid consecutive `role="user"` messages on Iteration 1 (breaks strict chat templates).
+        if not (self.iteration == 1 and not audit_findings):
+            fb_text = (
+                "\n".join(f.format_for_prompt() for f in audit_findings)
+                if audit_findings
+                else "(no findings)"
+            )
+            step_prompt = (
+                f"Iteration {self.iteration} Feedback:\n{fb_text}\n\n"
+                f"Latest Cohort:\n"
+                f"{_format_cohort_table(active_runs, worst_k=8, best_k=2)}\n\n"
+                + (
+                    "Fix the validation errors above so `validate_workspace` passes."
+                    if is_pure_validation_repair
+                    else "Batch `record_hypotheses` + discriminating evidence calls before editing."
+                )
+            )
+            self.messages.append({"role": "user", "content": step_prompt})
+
+        tool_specs = list(CODER_TOOL_SPECS)
+        if extra_tool_specs:
+            tool_specs.extend(extra_tool_specs)
+        extra_map = dict(extra_tool_handlers or {})
+
+        hypotheses: list[str] = []
+        evidence_used: list[str] = []
+        changed_files: list[str] = []
+        final_notes = ""
+        turns_used = 0
+
+        for turn in range(self.max_turns_per_step):
+            turns_used += 1
+            allow_tools = turn < (self.max_turns_per_step - 1)
+            msg_view, self._prev_compact = compact_messages_blockwise(
+                self.messages, prev_compact_asst_idx=self._prev_compact
+            )
+            resp = self.llm_fn(
+                msg_view,
+                tool_specs,
+                allow_tools,
+                f"diagnostician_coder_it{self.iteration}",
+            )
+            content = str(resp.get("content") or "")
+            tool_calls = resp.get("tool_calls") or []
+            self.messages.append(_build_assistant_message(resp))
+            if not tool_calls or not allow_tools:
+                final_notes = strip_think_tags(content).strip()
+                break
+
+            for tc in tool_calls:
+                fn_obj = tc.get("function") or {}
+                t_name = str(fn_obj.get("name") or "")
+                t_args, err = parse_tool_args(fn_obj.get("arguments"))
+                if err is not None:
+                    out = err
+                else:
+                    out = self._handle_coder_tool(
+                        t_name=t_name,
+                        t_args=t_args,
+                        tools=tools,
+                        active_runs=active_runs,
+                        require_diagnosis=require_diagnosis,
+                        hypotheses=hypotheses,
+                        evidence_used=evidence_used,
+                        changed_files=changed_files,
+                        extra_map=extra_map,
+                    )
+                self.messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": str(
+                            tc.get("id") or f"coder_{self.iteration}_{turn}"
+                        ),
+                        "name": t_name,
+                        "content": str(out),
+                    }
+                )
+
+        pol_after, sk_after = tools.snapshot_workspace()
+        hash_after = compute_policy_hash(pol_after, sk_after)
+        return EditSummary(
+            workspace_changed=(hash_after != hash_before),
+            changed_files=sorted(set(changed_files)),
+            hypotheses_recorded=hypotheses,
+            evidence_tools_used=evidence_used,
+            notes=final_notes,
+            turns_used=turns_used,
+            policy_hash_before=hash_before,
+            policy_hash_after=hash_after,
+        )
+
+    def _handle_coder_tool(
+        self,
+        *,
+        t_name: str,
+        t_args: dict[str, Any],
+        tools: WorkspaceTools,
+        active_runs: list[RunRecord],
+        require_diagnosis: bool,
+        hypotheses: list[str],
+        evidence_used: list[str],
+        changed_files: list[str],
+        extra_map: dict[str, ExtraToolHandler],
+    ) -> str:
+        if t_name == "record_hypotheses":
+            raw_h = t_args.get("hypotheses")
+            if not isinstance(raw_h, list):
+                return "Error: `hypotheses` must be a list of >= 2 distinct strings."
+            cleaned = [str(x).strip() for x in raw_h if str(x).strip()]
+            # Deduplicate preserving order
+            unique_h: list[str] = []
+            seen_l: set[str] = set()
+            for h in cleaned:
+                low = h.lower()
+                if low not in seen_l:
+                    seen_l.add(low)
+                    unique_h.append(h)
+            if len(unique_h) < 2:
+                return (
+                    f"Error: Differential diagnosis requires >= 2 distinct hypotheses "
+                    f"(got {len(unique_h)})."
+                )
+            hypotheses.clear()
+            hypotheses.extend(unique_h)
+            return (
+                f"Recorded {len(hypotheses)} hypotheses. Now call a discriminating "
+                "evidence tool (`trace_window`, `isolate_minimal_window`, "
+                "`audit_belief_consistency`, `python_slice_logs`, or `query_runs_sql`) "
+                "before editing files."
+            )
+
+        if t_name in _WRITE_TOOLS:
+            if require_diagnosis:
+                missing: list[str] = []
+                if len(hypotheses) < 2:
+                    missing.append(
+                        "call `record_hypotheses` with >= 2 competing hypotheses"
+                    )
+                if not evidence_used:
+                    missing.append(
+                        "call a discriminating evidence tool (`trace_window`, "
+                        "`isolate_minimal_window`, `audit_belief_consistency`, "
+                        "`python_slice_logs`, or `query_runs_sql`)"
+                    )
+                if missing:
+                    return (
+                        "DIFFERENTIAL_DIAGNOSIS_GATE_BLOCKED: Refusing file edit `"
+                        f"{t_name}` until you: " + " AND ".join(missing) + "."
+                    )
+            path = str(t_args.get("path", ""))
+            if t_name == "edit_file":
+                res = tools.edit_file(
+                    path=path,
+                    old_str=str(t_args.get("old_str", "")),
+                    new_str=str(t_args.get("new_str", "")),
+                )
+            elif t_name == "write_file":
+                res = tools.write_file(
+                    path=path,
+                    content=str(t_args.get("content", "")),
+                )
+            else:
+                res = tools.delete_file(path=path)
+            if path:
+                changed_files.append(path)
+            return f"validate_workspace ok={res.ok}\n{res.format_summary()}"
+
+        if t_name in extra_map:
+            if t_name in _EVIDENCE_TOOLS:
+                evidence_used.append(t_name)
+            return extra_map[t_name](t_args)
+
+        if t_name in _EVIDENCE_TOOLS:
+            evidence_used.append(t_name)
+        return _dispatch_read_tool(t_name, t_args, tools, active_runs)
+
+
+# ---------------------------------------------------------------------------
+# Role 3 (0.5): Evidence-Gated ExecutionAuditor
+# ---------------------------------------------------------------------------
+
+
+class ExecutionAuditor:
+    """
+    Lightweight evidence-gated execution auditor (0.5 role) with explicit Default-to-PASS
+    prior when `contract_score.passed` is True. Raw findings are always filtered through
+    `filter_by_execution_witness` by the caller.
+    """
+
+    def __init__(self, llm_fn: LLMCallable, max_turns: int = 4) -> None:
+        self.llm_fn = llm_fn
+        self.max_turns = max(1, int(max_turns))
+
+    def audit(
+        self,
+        *,
+        contract: GenerationContract,
+        contract_score: ContractScore,
+        dev_runs: list[RunRecord],
+        base_runs: list[RunRecord],
+        tools: WorkspaceTools,
+    ) -> list[AuditFinding]:
+        dev_mean = (
+            float(np.mean([r.primary_metric for r in dev_runs])) if dev_runs else 0.0
+        )
+        base_mean = (
+            float(np.mean([r.primary_metric for r in base_runs])) if base_runs else 0.0
+        )
+        prior_note = (
+            "Contract PASSED: Call `submit_audit(findings=[])` immediately unless you verify a "
+            "systemic runtime defect affecting >=5% of `dev_runs`."
+            if contract_score.passed
+            else "Contract NOT passed: Inspect worst runs and submit verified execution witnesses."
+        )
+        # Debiasing (EGDP): omit Strategist prose narrative when contract passed to prevent framing bias.
+        brief_line = (
+            ""
+            if contract_score.passed
+            else f"- Objective: {contract.strategic_brief[:240]}\n"
+        )
+        user_prompt = (
+            f"### Audit Context\n"
+            f"{brief_line}"
+            f"- Contract Passed: **{contract_score.passed}** | score={contract_score.score:.4f} | "
+            f"details={contract_score.details}\n"
+            f"- Baseline mean primary: {base_mean:.3f} -> Candidate dev mean primary: {dev_mean:.3f}\n"
+            f"- Prior: {prior_note}\n\n"
+            f"### Candidate Dev Runs (worst-first)\n"
+            f"{_format_cohort_table(dev_runs, worst_k=10, best_k=2)}\n\n"
+            "Call `submit_audit(findings=...)` directly (or inspect traces first only if warranted)."
+        )
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": AUDITOR_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        for turn in range(self.max_turns):
+            allow_tools = turn < (self.max_turns - 1)
+            resp = self.llm_fn(
+                messages, AUDITOR_TOOL_SPECS, allow_tools, "execution_auditor"
+            )
+            content = str(resp.get("content") or "")
+            tool_calls = resp.get("tool_calls") or []
+            messages.append(_build_assistant_message(resp))
+            if tool_calls and allow_tools:
+                for tc in tool_calls:
+                    fn_obj = tc.get("function") or {}
+                    t_name = str(fn_obj.get("name") or "")
+                    t_args, err = parse_tool_args(fn_obj.get("arguments"))
+                    if err is not None:
+                        out = err
+                    elif t_name == "submit_audit":
+                        return _parse_audit_findings(t_args.get("findings"))
+                    else:
+                        out = _dispatch_read_tool(t_name, t_args, tools, dev_runs)
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": str(tc.get("id") or f"aud_{turn}"),
+                            "name": t_name,
+                            "content": str(out),
+                        }
+                    )
+                continue
+
+            parsed = _parse_json_object(content)
+            if parsed is None:
+                _LOG.warning(
+                    "ExecutionAuditor returned non-JSON output; treating as no findings."
+                )
+                return []
+            return _parse_audit_findings(parsed.get("findings"))
+        return []
+
+
+__all__ = [
+    "AuditFinding",
+    "ContractScore",
+    "ContractValidationError",
+    "DEFAULT_CAPABILITY_CONTRACT_CODE",
+    "DEFAULT_PURIFY_CONTRACT_CODE",
+    "DiagnosticianCoderSession",
+    "EditSummary",
+    "ExecutionAuditor",
+    "GenerationContract",
+    "InnerCheckpoint",
+    "LLMCallable",
+    "LLMConfig",
+    "ProactiveStrategist",
+    "execute_contract",
+    "filter_by_execution_witness",
+    "validate_contract_callable",
+]

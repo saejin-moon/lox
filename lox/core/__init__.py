@@ -1,21 +1,33 @@
-"""Core typed domain contracts and invariant checks for LOX."""
+"""Core v2 data structures: lean episode records and adapter-agnostic checkpoints."""
 
-from lox.core.contracts import (
-    KNOWN_EPISODE_KEYS,
-    BatchEvaluation,
-    CandidatePackage,
-    EpisodeRun,
-    assert_baseline_invariants,
-    normalize_episode_run,
-    split_full_and_shard_runs,
+from __future__ import annotations
+
+from lox.core.checkpoints import (
+    CheckpointPayload,
+    CheckpointSource,
+    FrontierCheckpoint,
+    PayloadKind,
+    compress_blob,
+    decompress_blob,
+)
+from lox.core.records import (
+    RunRecord,
+    compute_policy_hash,
+    detect_entropy_collapse,
+    pack_step_offsets,
+    unpack_step_offsets,
 )
 
 __all__ = [
-    "KNOWN_EPISODE_KEYS",
-    "BatchEvaluation",
-    "CandidatePackage",
-    "EpisodeRun",
-    "assert_baseline_invariants",
-    "normalize_episode_run",
-    "split_full_and_shard_runs",
+    "CheckpointPayload",
+    "CheckpointSource",
+    "FrontierCheckpoint",
+    "PayloadKind",
+    "RunRecord",
+    "compress_blob",
+    "compute_policy_hash",
+    "decompress_blob",
+    "detect_entropy_collapse",
+    "pack_step_offsets",
+    "unpack_step_offsets",
 ]

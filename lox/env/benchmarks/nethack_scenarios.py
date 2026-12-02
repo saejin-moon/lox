@@ -321,7 +321,11 @@ class NetHackScenarioHarness(NetHackHarness):
         recorded_bytes: bytes | bytearray | None = None,
         stop_at_byte_idx: int | None = None,
         action_bytes: bytes | bytearray | None = None,
+        exact_mem: bool = False,
+        settle_prompts: bool = True,
+        step_count_override: int | None = None,
     ) -> GameState:
+        _ = (exact_mem, settle_prompts)
         self.reset(seed=seed)
         buf = bytes(
             recorded_bytes if recorded_bytes is not None else (action_bytes or b"")
