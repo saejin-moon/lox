@@ -22,6 +22,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 from lox.core.checkpoints import CheckpointPayload, compress_blob
 from lox.db.schema import DEFAULT_DB_PATH
 from lox.engine.frontier_store import FrontierCheckpointStore
