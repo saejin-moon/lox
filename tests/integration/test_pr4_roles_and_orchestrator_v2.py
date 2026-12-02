@@ -741,11 +741,79 @@ def test_orchestrator_v2_capability_hot_valley_and_purify(tmp_path: Path) -> Non
     assert arch2.cold_trunk.policy_hash == compute_policy_hash(POLICY_BLOATED)
     assert arch2.hot_replica.policy_hash == compute_policy_hash(hot_valley_code)
 
-    # --- Case C: Gen 5 triggers PURIFY mode & promotes >=20% LOC reduction ---
+    # --- Case C1: Gen 5 skips PURIFY if cold_trunk is still unpromoted Gen 0 (generation == 0) ---
+    arch_gen0 = TemperingArchive(
+        PolicySnapshot(policy_code=POLICY_BLOATED),
+        db_path=str(tmp_path / "orch_gen0_g5.duckdb"),
+        initial_primary=4.0,
+    )
+    assert arch_gen0.cold_trunk.generation == 0
+    target_policy_box["code"] = POLICY_BETTER
+    orch_gen0_g5 = OrchestratorV2(
+        archive=arch_gen0,
+        run_store=RunStore(db_path=str(tmp_path / "orch_gen0_g5.duckdb")),
+        eval_pool=pool,  # type: ignore[arg-type]
+        strategist=ProactiveStrategist(strategist_llm),
+        auditor=ExecutionAuditor(auditor_llm),
+        coder_llm_fn=make_coder_llm(),
+        workspace_dir=tmp_path / "ws_gen0_g5",
+        config=OrchestratorV2Config(
+            max_inner_iters=1,
+            base_seeds_n=8,
+            dev_seeds_n=8,
+            max_steps=200,
+            evalue_batch_size=32,
+            evalue_max_n=256,
+            smoke_steps=20,
+        ),
+    )
+    sum_gen0_g5 = orch_gen0_g5.run_generation(5)
+    assert sum_gen0_g5.mode == "CAPABILITY"
+
+    # --- Case C2: Gen 5 triggers PURIFY when cold_trunk has prior promotions & preserves stronger hot_replica ---
     arch_purify = TemperingArchive(
         PolicySnapshot(policy_code=POLICY_BLOATED),
         db_path=str(tmp_path / "orch_purify.duckdb"),
         initial_primary=4.0,
+    )
+    arch_purify.promote_to_cold_trunk(
+        PolicySnapshot(policy_code=POLICY_BLOATED),
+        EValueVerdict(
+            status="PROMOTE",
+            wealth=25.0,
+            reverse_wealth=0.1,
+            n_pairs=32,
+            wins=25,
+            losses=0,
+            ties=7,
+            mean_delta=1.0,
+            cand_mean_primary=4.0,
+            inc_mean_primary=3.0,
+            cand_exceptions=0,
+            inc_exceptions=0,
+            reason="prior capability win",
+        ),
+        generation=3,
+    )
+    strong_hot = PolicySnapshot(policy_code=POLICY_BETTER)
+    arch_purify.update_hot_replica(
+        strong_hot,
+        EValueVerdict(
+            status="REJECT_MAX_N",
+            wealth=5.0,
+            reverse_wealth=1.0,
+            n_pairs=64,
+            wins=15,
+            losses=0,
+            ties=49,
+            mean_delta=2.0,
+            cand_mean_primary=6.0,
+            inc_mean_primary=4.0,
+            cand_exceptions=0,
+            inc_exceptions=0,
+            reason="strong hot exploration branch",
+        ),
+        generation=4,
     )
     target_policy_box["code"] = POLICY_PURIFIED
     orch_purify = OrchestratorV2(
@@ -772,6 +840,8 @@ def test_orchestrator_v2_capability_hot_valley_and_purify(tmp_path: Path) -> Non
     assert sum_purify.promoted is True
     assert arch_purify.cold_trunk.policy_hash == compute_policy_hash(POLICY_PURIFIED)
     assert arch_purify.cold_trunk.total_loc < PolicySnapshot(POLICY_BLOATED).total_loc
+    # Stronger hot_replica (6.0) MUST NOT be overwritten by PURIFY cold_trunk promotion (~4.1)!
+    assert arch_purify.hot_replica.policy_hash == compute_policy_hash(POLICY_BETTER)
 
 
 # ---------------------------------------------------------------------------

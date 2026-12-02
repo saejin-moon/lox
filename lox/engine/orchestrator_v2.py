@@ -236,8 +236,13 @@ class OrchestratorV2:
 
     def _select_mode_and_track(self, gen_idx: int) -> tuple[GateMode, TrackKind]:
         interval = max(1, int(self.config.purify_interval))
+        # Never enter PURIFY until cold_trunk has at least one capability promotion
+        # (prevents compressing an unpromoted Gen-0 starter into an idle stub).
+        has_promoted_trunk = int(self.archive.cold_trunk.generation) > 0
         mode: GateMode = (
-            "PURIFY" if (gen_idx > 0 and gen_idx % interval == 0) else "CAPABILITY"
+            "PURIFY"
+            if (gen_idx > 0 and gen_idx % interval == 0 and has_promoted_trunk)
+            else "CAPABILITY"
         )
         track: TrackKind = (
             "HOT"

@@ -286,6 +286,25 @@ def test_evalue_gate_type1_error_under_null_and_power_under_alternative() -> Non
     assert ep.update(1.0) >= 1.0
     assert ep.update(-1.0) > 0.0
 
+    # Default calibration (scale_r=3.0, max_bet=0.75): left-skewed null stays <= alpha
+    # AND sparse early-gen wins (15/256 seeds +1..+3 depth, 0 losses) promote cleanly
+    fp_left = 0
+    for _ in range(n_trials):
+        deltas = rng.choice([1.0, -3.0], size=max_n, p=[0.75, 0.25])
+        st, _, _, _ = evaluate_eprocess_deltas(deltas, alpha=alpha, beta=0.05)
+        if st == "PROMOTE":
+            fp_left += 1
+    assert fp_left / n_trials <= alpha + 0.005, (
+        f"Left-skewed null FPR too high: {fp_left}/{n_trials}"
+    )
+    sparse_wins = [0.0] * 256
+    for idx in range(0, 256, 17):
+        sparse_wins[idx] = 1.0 if (idx % 34 == 0) else 2.0
+    st_sp, w_sp, _, n_sp = evaluate_eprocess_deltas(sparse_wins, alpha=alpha, beta=0.05)
+    assert st_sp == "PROMOTE"
+    assert w_sp >= 20.0
+    assert n_sp <= 256
+
 
 def test_sequential_evalue_gate_modes_safety_and_zero_outer_leakage() -> None:
     """Verifies zero checkpoint/reference params, CAPABILITY/PURIFY/SAFETY verdicts, and live NLE pool."""

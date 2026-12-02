@@ -188,15 +188,16 @@ class TemperingArchive:
             label=f"promoted_g{generation}_W{verdict.wealth:.1f}",
         )
         self.cold_trunk = promoted
-        # Re-anchor hot_replica onto the new cold_trunk after a promotion
-        self.hot_replica = ArchivedPolicy.from_snapshot(
-            policy,
-            primary_metric=verdict.cand_mean_primary,
-            p95_primary=p95,
-            generation=generation,
-            track="HOT",
-            label=f"hot_synced_g{generation}",
-        )
+        # Sync hot_replica onto promoted only if it equals/improves over existing hot_replica
+        if promoted.primary_metric >= self.hot_replica.primary_metric:
+            self.hot_replica = ArchivedPolicy.from_snapshot(
+                policy,
+                primary_metric=verdict.cand_mean_primary,
+                p95_primary=p95,
+                generation=generation,
+                track="HOT",
+                label=f"hot_synced_g{generation}",
+            )
         self.gens_since_promotion = 0
         self._insert_frontier_entry(promoted)
         self.persist()

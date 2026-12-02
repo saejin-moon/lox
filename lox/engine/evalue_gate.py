@@ -120,9 +120,9 @@ def evaluate_eprocess_deltas(
     *,
     alpha: float = 0.05,
     beta: float = 0.05,
-    scale_r: float = 5.0,
+    scale_r: float = 3.0,
     margin: float = 0.0,
-    max_bet: float = 0.5,
+    max_bet: float = 0.75,
 ) -> tuple[GateStatus, float, float, int]:
     """
     Pure statistical sequential e-process evaluator over paired deltas `d_i = m_cand - m_inc`.
@@ -190,7 +190,8 @@ def run_sequential_evalue_gate(
     batch_size: int = 16,
     max_n: int = 256,
     max_steps: int = 10_000,
-    scale_r: float = 5.0,
+    scale_r: float = 3.0,
+    max_bet: float = 0.75,
     non_inferiority_margin: float = 0.15,
     min_purify_loc_reduction: float = 0.20,
     store_replay_bytes: bool = False,
@@ -235,8 +236,8 @@ def run_sequential_evalue_gate(
     step_bs = max(1, int(batch_size))
     cap_n = max(1, int(max_n))
 
-    fwd = BettingEProcess(max_bet=0.5)
-    rev = BettingEProcess(max_bet=0.5)
+    fwd = BettingEProcess(max_bet=max_bet)
+    rev = BettingEProcess(max_bet=max_bet)
     seed_iter = iter(unseen_seed_stream)
 
     all_cand: list[RunRecord] = []

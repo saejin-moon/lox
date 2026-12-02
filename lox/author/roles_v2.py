@@ -47,6 +47,7 @@ from lox.lang.compiler import _SAFE_STDLIB_MODULES, SAFE_BUILTINS
 from lox.lang.instrument import ExecutionTracer, PolicyInstrumentTransformer
 from lox.lang.sandbox import validate_python_code
 from lox.lang.validate_v2 import ValidationResult
+from lox.ui.console import ui
 
 _LOG = logging.getLogger(__name__)
 
@@ -946,7 +947,7 @@ class DiagnosticianCoderSession:
 
         for turn in range(self.max_turns_per_step):
             turns_used += 1
-            allow_tools = turn < (self.max_turns_per_step - 1)
+            allow_tools = True
             msg_view, self._prev_compact = compact_messages_blockwise(
                 self.messages, prev_compact_asst_idx=self._prev_compact
             )
@@ -959,7 +960,7 @@ class DiagnosticianCoderSession:
             content = str(resp.get("content") or "")
             tool_calls = resp.get("tool_calls") or []
             self.messages.append(_build_assistant_message(resp))
-            if not tool_calls or not allow_tools:
+            if not tool_calls:
                 final_notes = strip_think_tags(content).strip()
                 break
 
@@ -992,10 +993,32 @@ class DiagnosticianCoderSession:
                     }
                 )
 
+            if (
+                not changed_files
+                and self.max_turns_per_step >= 4
+                and turn == (self.max_turns_per_step - 3)
+            ):
+                self.messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Budget notice: only 2 turns remain in this iteration. "
+                            "Apply your workspace edit now (`edit_file` / `write_file`) if diagnosis is ready."
+                        ),
+                    }
+                )
+
         pol_after, sk_after = tools.snapshot_workspace()
         hash_after = compute_policy_hash(pol_after, sk_after)
+        changed = hash_after != hash_before
+        if not changed:
+            ui.warn(
+                f"[coder it={self.iteration}] exited with no workspace change "
+                f"(turns={turns_used}/{self.max_turns_per_step}, hyp={len(hypotheses)}, "
+                f"ev={evidence_used}, notes={final_notes[:140]!r})"
+            )
         return EditSummary(
-            workspace_changed=(hash_after != hash_before),
+            workspace_changed=changed,
             changed_files=sorted(set(changed_files)),
             hypotheses_recorded=hypotheses,
             evidence_tools_used=evidence_used,
