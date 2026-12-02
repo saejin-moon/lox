@@ -224,56 +224,6 @@ class TheoryDocumentStore:
             finally:
                 con.close()
 
-    def get_latest_reports(
-        self,
-        generation: int | None = None,
-    ) -> dict[str, dict[str, Any]]:
-        """
-        Retrieves the latest REFLECTION_REPORT for each agent_role.
-        Returns a mapping of `{agent_role: doc_dict}`.
-        """
-        with _THEORY_LOCK:
-            con = connect_db(self.db_path, read_only=True)
-            try:
-                rows: list[tuple[Any, ...]] = []
-                cols: list[str] = []
-                if generation is not None:
-                    cur = con.execute(
-                        """
-                        SELECT doc_id, generation, agent_role, doc_type, title, content,
-                               tags, verified_c_rule, metrics_json, created_at
-                        FROM theories
-                        WHERE doc_type = 'REFLECTION_REPORT' AND generation = ?
-                        ORDER BY created_at DESC
-                        """,
-                        [int(generation)],
-                    )
-                    cols = [d[0] for d in cur.description]
-                    rows = cur.fetchall()
-                if not rows:
-                    cur = con.execute(
-                        """
-                        SELECT doc_id, generation, agent_role, doc_type, title, content,
-                               tags, verified_c_rule, metrics_json, created_at
-                        FROM theories
-                        WHERE doc_type = 'REFLECTION_REPORT'
-                        ORDER BY generation DESC, created_at DESC
-                        """
-                    )
-                    cols = [d[0] for d in cur.description]
-                    rows = cur.fetchall()
-                latest_by_role: dict[str, dict[str, Any]] = {}
-                for row in rows:
-                    r = dict(zip(cols, row))
-                    role = str(r.get("agent_role", ""))
-                    if role and role not in latest_by_role:
-                        latest_by_role[role] = r
-                return latest_by_role
-            except Exception:
-                return {}
-            finally:
-                con.close()
-
     def count(self) -> int:
         with _THEORY_LOCK:
             con = connect_db(self.db_path, read_only=True)

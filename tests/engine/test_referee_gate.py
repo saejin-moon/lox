@@ -705,7 +705,7 @@ def test_swarm_referee_stall_tol_holdout_telemetry_and_experiments_discoveries(
 
     from lox.author.swarm_deficits import DeficitAnalyzer
     from lox.author.swarm_peer import PeerCandidate
-    from lox.db.schema import connect_db, init_db
+    from lox.db.schema import connect_db
     from lox.engine.swarm_orchestrator import SwarmCampaignOrchestrator
     from lox.engine.swarm_referee import SwarmReferee
 
@@ -960,8 +960,6 @@ def test_swarm_referee_promotes_explorer_over_wait_zombie_incumbent_and_preserve
     tmp_path,
 ):
     from lox.author.swarm_peer import PeerCandidate
-    from lox.author.tools import AuthorToolRegistry
-    from lox.db.schema import connect_db
     from lox.engine.swarm_referee import SwarmReferee, _clone_incumbent_eval
 
     base_pol = (
@@ -1043,33 +1041,6 @@ def test_swarm_referee_promotes_explorer_over_wait_zombie_incumbent_and_preserve
     cloned = _clone_incumbent_eval(verdict.incumbent_batch_eval, generation=3)
     assert len(cloned["runs"]) == 64
     assert cloned["runs"][0]["ticks"][0]["run_id"] == cloned["runs"][0]["run_id"]
-
-    # AuthorToolRegistry.read_policy / read_skill resolves MAP-Elites cells from archive_policies
-    db_p = str(tmp_path / "map_elites.duckdb")
-    init_db(db_p)
-    con = connect_db(db_p, read_only=False)
-    try:
-        con.execute(
-            """
-            INSERT INTO archive_policies (
-                cell_id, depth_bin, caution_bin, resource_bin, fitness,
-                policy_code, skills_json, batch_id, generation, metrics_json
-            ) VALUES (
-                'cell_v2_d0_v1_t0', 0, 1, 0, 1.5,
-                'class Policy:\n    pass\n', '{"exploration": "def go(): pass"}',
-                'batch_swarm_g3_peer_1_1794946810', 3, '{"avg_depth": 1.2, "max_depth": 4}'
-            )
-            """
-        )
-    finally:
-        con.close()
-
-    reg = AuthorToolRegistry(db_path=db_p)
-    p_text, _ = reg.read_policy("cell_v2_d0_v1_t0")
-    assert "MAP_ELITES" in p_text
-    assert "class Policy:" in p_text
-    s_text, _ = reg.read_skill("exploration", policy_id="cell_v2_d0_v1_t0")
-    assert "def go():" in s_text
 
 
 def test_stepping_stone_hybrid_metric_and_select_record_ticks():
@@ -1479,7 +1450,6 @@ def test_v5_gate_outlier_winsorization_auto_esc_rank_tier_and_branch_persistence
     import numpy as np
 
     from lox.db.logger import BatchDatabaseLogger
-    from lox.db.schema import init_db
     from lox.engine.hypothesis import (
         evaluate_tournament_pair,
         exact_sign_permutation_p,

@@ -20,8 +20,6 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 from lox.author.directives import SwarmDirectivePlanner, prune_unused_skills
 from lox.author.swarm_deficits import DeficitAnalyzer
 from lox.author.swarm_peer import PeerCandidate, SwarmPeerAgent
@@ -37,17 +35,13 @@ from lox.engine.lifecycle import (
     update_proactive_branch_lifecycle,
     update_stepping_stone_lifecycle,
 )
-from lox.engine.map_elites import MAPElitesArchive
 from lox.engine.referee_gates import (
-    _assemble_batch_eval,
     _package_fingerprint,
     opt_float,
-    opt_int,
 )
 from lox.engine.reporting import compute_adaptive_max_steps, write_status_report
 from lox.engine.swarm_referee import SwarmReferee
 from lox.lang.bundle import load_skills_dir, write_skills_dir
-from lox.lang.modularize import run_side_cohesion_refactor
 from lox.lang.starter import build_clean_option_a_starter
 from lox.runner.pool import PersistentEvalPool
 from lox.ui.console import ui
@@ -139,17 +133,6 @@ class SwarmCampaignOrchestrator:
         # Initialize Unified DuckDB Theory Store & Frontier Archive
         self.theories = TheoryDocumentStore(db_path=self.db_path)
         self.frontier = FrontierArchive(frontier_dir=self.frontier_dir)
-
-        # Initialize MAP-Elites Diversity Archive
-        self.map_elites = MAPElitesArchive()
-        try:
-            _con_init = connect_db(self.db_path, read_only=True)
-            try:
-                self.map_elites.load_from_db(_con_init)
-            finally:
-                _con_init.close()
-        except Exception as exc:
-            ui.warn(f"Initial MAP-Elites load warning: {exc}")
 
         # Initialize Deficit Analyzer, Directive Planner, & Deterministic Referee
         self.deficit_analyzer = DeficitAnalyzer(db_path=self.db_path)
@@ -267,46 +250,7 @@ class SwarmCampaignOrchestrator:
                 policy_path, skills_dir, current_policy, initial_skills
             )
 
-        # 0. Mandatory Pre-Gen Side Cohesion Refactor (outside promotion gating)
         cur_fp = _package_fingerprint(current_policy, initial_skills)
-        pol_loc_now = len(current_policy.splitlines())
-        needs_side_refactor = (
-            (not initial_skills and pol_loc_now >= 200)
-            or pol_loc_now >= 500
-            or any(len(v.splitlines()) >= 500 for v in initial_skills.values())
-        )
-        if cur_fp not in self._attempted_ast_modular_fps and needs_side_refactor:
-            self._attempted_ast_modular_fps.add(cur_fp)
-            ref_changed, ref_pol, ref_skills, ref_msg = run_side_cohesion_refactor(
-                current_policy,
-                initial_skills,
-                max_loc=500,
-                verify_seeds=[10_000 + int(generation) * 100 + i for i in range(6)],
-                verify_steps=250,
-            )
-            if ref_changed:
-                old_fp = cur_fp
-                ui.info(f"Gen {generation} Pre-Gen Side Refactor: {ref_msg}")
-                current_policy = ref_pol
-                initial_skills = ref_skills
-                self._write_workspace_package(
-                    policy_path, skills_dir, current_policy, initial_skills
-                )
-                # Fix H-12: Recompute `cur_fp` immediately after pre-gen side cohesion refactor!
-                cur_fp = _package_fingerprint(current_policy, initial_skills)
-                self._attempted_ast_modular_fps.add(cur_fp)
-                if cur_fp != old_fp:
-                    try:
-                        self.db_logger.retire_stepping_stones_for_parent(
-                            old_fp, new_status="superseded"
-                        )
-                        self.db_logger.retire_proactive_branches_for_champion(
-                            old_fp, new_status="superseded"
-                        )
-                    except Exception as ret_exc:
-                        ui.warn(
-                            f"Pre-gen refactor lifecycle retirement warning: {ret_exc}"
-                        )
 
         # 1. Deterministic Deficit Discovery + Organic Scenario Bank + Adaptive Horizon
         active_max_steps = self._compute_active_max_steps()
@@ -689,53 +633,6 @@ class SwarmCampaignOrchestrator:
             scenario_gate=self.scenario_gate,
         )
 
-        # 4b. Post-Promotion Side Cohesion Refactor (Fix M-13: filter OBF runs to `set(seeds)` before caching!)
-        win_pol_loc = len(str(verdict.winner_policy_code or "").splitlines())
-        win_skills_dict = dict(verdict.winner_skills or {})
-        needs_post_refactor = (
-            (not win_skills_dict and win_pol_loc >= 200)
-            or win_pol_loc >= 500
-            or any(len(v.splitlines()) >= 500 for v in win_skills_dict.values())
-        )
-        if verdict.promoted and needs_post_refactor:
-            ref_changed, ref_pol, ref_skills, ref_msg = run_side_cohesion_refactor(
-                verdict.winner_policy_code,
-                win_skills_dict,
-                max_loc=500,
-                verify_seeds=seeds[:6],
-                verify_steps=250,
-            )
-            if ref_changed:
-                ui.info(f"Gen {generation} Post-Promotion Side Refactor: {ref_msg}")
-                verdict.winner_policy_code = ref_pol
-                verdict.winner_skills = ref_skills
-                verdict.reason = f"{verdict.reason} | {ref_msg}"
-                if verdict.winner_batch_eval is not None:
-                    seed_set = {int(s) for s in seeds}
-                    all_w_runs = list(verdict.winner_batch_eval.get("runs", []) or [])
-                    filtered_runs = [
-                        r for r in all_w_runs if int(r.get("seed", -1)) in seed_set
-                    ]
-                    cache_be = (
-                        _assemble_batch_eval(
-                            str(verdict.winner_batch_eval.get("batch_id", "")),
-                            filtered_runs,
-                        )
-                        if len(filtered_runs) == len(seeds)
-                        else verdict.winner_batch_eval
-                    )
-                    if len(filtered_runs) == len(seeds) or len(all_w_runs) == len(
-                        seeds
-                    ):
-                        self.referee.cache_incumbent(
-                            eval_pool=self.eval_pool,
-                            policy_code=ref_pol,
-                            skills=ref_skills,
-                            seeds=seeds,
-                            max_steps=active_max_steps,
-                            batch_eval=cache_be,
-                        )
-
         # Update Near-Miss Crossover buffer (Fix M-9: cleared immediately on promotion)
         update_near_misses(
             self._near_misses,
@@ -932,15 +829,10 @@ class SwarmCampaignOrchestrator:
                 f"Gen {generation}: experiment/discovery persistence failed ({exc})"
             )
 
-        # 5. Extract Frontier Checkpoints & Ingest into MAP-Elites v2 Archive
-        new_cps = self._ingest_frontier_and_map_elites(
+        # 5. Extract Frontier Checkpoints
+        new_cps = self._ingest_frontier_checkpoints(
             generation=generation,
             runs=runs,
-            batch_eval=batch_eval,
-            policy_code=verdict.winner_policy_code,
-            skills=verdict.winner_skills,
-            batch_id=batch_id,
-            runner_ups=verdict.all_runner_up_batches,
             allow_frontier=bool(verdict.promoted or generation <= 2 or runs),
         )
         self._sync_batch_cost(batch_id, generation)
@@ -992,7 +884,7 @@ class SwarmCampaignOrchestrator:
                 active_max_steps=active_max_steps,
                 current_policy=verdict.winner_policy_code,
                 skills_count=len(verdict.winner_skills),
-                niches=sorted(getattr(self.map_elites, "cells", {}).keys()) or ["peer"],
+                niches=["peer"],
             )
         except Exception as exc:
             ui.warn(f"Gen {generation}: status report write failed ({exc})")
@@ -1082,15 +974,10 @@ class SwarmCampaignOrchestrator:
             ui.warn(f"Adaptive max_steps lookup warning: {exc}")
         return self.max_steps
 
-    def _ingest_frontier_and_map_elites(
+    def _ingest_frontier_checkpoints(
         self,
         generation: int,
         runs: list[Any],
-        batch_eval: BatchEvaluation,
-        policy_code: str,
-        batch_id: str,
-        runner_ups: list[dict[str, Any]] | None = None,
-        skills: dict[str, str] | None = None,
         allow_frontier: bool = True,
     ) -> int:
         new_cps = 0
@@ -1135,79 +1022,6 @@ class SwarmCampaignOrchestrator:
                         )
                         depth_tier_counts[depth] = depth_tier_counts.get(depth, 0) + 1
                         new_cps += 1
-
-        metrics = {
-            "avg_depth": opt_float(batch_eval, "avg_depth", 1.0),
-            "max_depth": opt_int(batch_eval, "max_depth", 1),
-            "avg_score": opt_float(batch_eval, "avg_score", 0.0),
-            "avg_ac": float(
-                np.mean(
-                    [
-                        r.get("final_ac", 10) if r.get("final_ac") is not None else 10
-                        for r in runs
-                    ]
-                )
-            )
-            if runs
-            else 10.0,
-            "avg_xp_level": float(
-                np.mean([opt_float(r, "xp_level", 1.0) for r in runs])
-            )
-            if runs
-            else 1.0,
-            "avg_unique_tiles": float(
-                np.mean([opt_float(r, "unique_tiles", 0.0) for r in runs])
-            )
-            if runs
-            else 0.0,
-            "avg_branches": float(
-                np.mean([opt_float(r, "dungeons_visited", 1.0) for r in runs])
-            )
-            if runs
-            else 1.0,
-            "pct_wait": float(np.mean([opt_float(r, "pct_wait", 0.0) for r in runs]))
-            if runs
-            else 0.0,
-            "pct_search": float(
-                np.mean([opt_float(r, "pct_search", 0.0) for r in runs])
-            )
-            if runs
-            else 0.0,
-            "avg_turns": float(np.mean([opt_float(r, "turns", 0.0) for r in runs]))
-            if runs
-            else 100.0,
-        }
-        con = None
-        try:
-            con = connect_db(self.db_path, read_only=False)
-            self.map_elites.add_candidate(
-                policy_code=policy_code,
-                metrics=metrics,
-                batch_id=batch_id,
-                generation=generation,
-                con=con,
-                skills=skills,
-            )
-            for ru in runner_ups or []:
-                ru_code = str(ru.get("policy_code", "") or "")
-                ru_metrics = ru.get("metrics") or {}
-                if ru_code.strip() and ru_metrics:
-                    self.map_elites.add_candidate(
-                        policy_code=ru_code,
-                        metrics=ru_metrics,
-                        batch_id=str(ru.get("batch_id", batch_id)),
-                        generation=generation,
-                        con=con,
-                        skills=ru.get("skills"),
-                    )
-        finally:
-            if con is not None:
-                try:
-                    con.close()
-                except Exception as exc:
-                    ui.warn(
-                        f"Gen {generation}: incubate_baseline persistence failed ({exc})"
-                    )
         return new_cps
 
     def run(self, generations: int = 5) -> list[dict[str, Any]]:

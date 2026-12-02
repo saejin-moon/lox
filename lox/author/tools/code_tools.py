@@ -246,7 +246,7 @@ class CodeToolsMixin:
     def _lookup_policy_snapshot(
         con: Any, pid: str
     ) -> tuple[int, str, float, int, bool, str, str] | None:
-        """Looks up a policy snapshot by `policy_id` in `policies`, falling back to `archive_policies`."""
+        """Looks up a policy snapshot by `policy_id` in `policies`."""
         try:
             row = con.execute(
                 "SELECT generation, mode, avg_depth, max_depth, is_promoted, policy_code, skills_json FROM policies WHERE policy_id = ?",
@@ -261,37 +261,7 @@ class CodeToolsMixin:
                 row = (*row_legacy, "{}") if row_legacy else None
             except Exception:
                 row = None
-        if row is not None:
-            return row
-        try:
-            arow = con.execute(
-                """
-                SELECT generation, policy_code, skills_json, metrics_json
-                FROM archive_policies
-                WHERE cell_id = ? OR batch_id = ?
-                ORDER BY updated_at DESC
-                LIMIT 1
-                """,
-                [pid, pid],
-            ).fetchone()
-        except Exception:
-            arow = None
-        if not arow:
-            return None
-        gen, p_code, s_json, m_json = arow
-        try:
-            metrics = json.loads(m_json or "{}") if isinstance(m_json, str) else {}
-        except Exception:
-            metrics = {}
-        return (
-            int(gen or 0),
-            "MAP_ELITES",
-            float(metrics.get("avg_depth", 1.0) or 1.0),
-            int(metrics.get("max_depth", 1) or 1),
-            False,
-            str(p_code or ""),
-            str(s_json or "{}"),
-        )
+        return row
 
     def read_skill(
         self,
@@ -770,6 +740,17 @@ class CodeToolsMixin:
                     matched_key = key
                     sym_name = q_dot[len(dot_key) + 1 :]
                     break
+            if not matched_key:
+                # Allow short leaf skill names like `explore._search_fallback` -> `goals/explore`
+                first_part, rest_part = q_dot.split(".", 1)
+                leaf_matches = [
+                    key
+                    for key in sorted(known_keys.keys())
+                    if key == first_part or key.endswith("/" + first_part)
+                ]
+                if len(leaf_matches) == 1:
+                    matched_key = leaf_matches[0]
+                    sym_name = rest_part
             if matched_key:
                 mod_hint = matched_key
             elif q_norm.count(".") >= 2:
@@ -846,6 +827,23 @@ class CodeToolsMixin:
                     matches.append(
                         f"### {rel_path}:{s_l}-{e_l} (`{sym_name}`)\n{body}{edges_s}"
                     )
+                elif not cls_hint and isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    assign_names: list[str] = []
+                    if isinstance(node, ast.Assign):
+                        for tgt in node.targets:
+                            if isinstance(tgt, ast.Name):
+                                assign_names.append(tgt.id)
+                    elif isinstance(node.target, ast.Name):
+                        assign_names.append(node.target.id)
+                    if sym_name in assign_names:
+                        s_l = int(node.lineno)
+                        e_l = int(getattr(node, "end_lineno", s_l) or s_l)
+                        body = "\n".join(
+                            f"{i}: {src_lines[i - 1]}" for i in range(s_l, e_l + 1)
+                        )
+                        matches.append(
+                            f"### {rel_path}:{s_l}-{e_l} (`{sym_name}`)\n{body}"
+                        )
         if not matches:
             return f"Symbol `{q}` not found in `policy.py` or `skills/`.", "not_found"
         return "\n\n".join(matches[:4]), f"{len(matches)} match(es)"

@@ -9,7 +9,6 @@ from lox.author.swarm_deficits import DeficitCluster
 from lox.author.tools import AuthorToolRegistry
 from lox.db.schema import init_db
 from lox.env.actions import Action
-from lox.lang.validator import extract_module_outline
 
 
 def test_query_db_untruncated_long_strings_for_small_rowsets(tmp_path):
@@ -281,7 +280,7 @@ def test_author_tools_symbol_queries(tmp_path):
     assert "num\n1" in res
 
 
-def test_extract_module_outline_and_read_skill_tool(tmp_path):
+def test_read_skill_tool(tmp_path):
     skill_code = """
 class CombatManager:
     \"\"\"Handles melee and ranged tactical decisions.\"\"\"
@@ -293,12 +292,6 @@ def emergency_escape(state):
     \"\"\"Calculates fastest escape path to corridor.\"\"\"
     return (0, 0)
 """
-
-    outline = extract_module_outline(skill_code, module_name="combat")
-    assert "# Module: combat" in outline
-    assert "class CombatManager:" in outline
-    assert "def engage(self, state, target_id):" in outline
-    assert "def emergency_escape(state):" in outline
 
     # Test read_skill tool in AuthorToolRegistry
     tools = AuthorToolRegistry(db_path=":memory:")

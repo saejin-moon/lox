@@ -37,7 +37,7 @@ CORE_HARNESS_DOCS = r"""### 1-to-1 NetHack API & `GameState`
 - `state.in_getobj_prompt` / `state.in_getdir_prompt`: item-letter (`[?*]`) or direction prompts -> item letter, `DIR_DELTAS[(dy,dx)]`, or `Action.ESC`.
 - `state.in_text_prompt`: text/naming prompt -> `Action.ESC`.
 - `state.in_menu`: selection/pager (`tty_lines`) -> item `key('a')`, `Action.SPACE`, or `Action.ESC` (check `in_menu` BEFORE `waiting_for_space`!).
-- Allowed modules: `lox.env.actions`, `lox.env.state`, `lox.lang.contracts`, `skills.*`, `numpy as np`, stdlib (`math`, `collections`, `heapq`, `itertools`, `functools`, `re`, `enum`, `dataclasses`, `random`, `copy`, `bisect`, `typing`).
+- Allowed modules: `lox.env.actions`, `lox.env.state`, `skills.*`, `numpy as np`, stdlib (`math`, `collections`, `heapq`, `itertools`, `functools`, `re`, `enum`, `dataclasses`, `random`, `copy`, `bisect`, `typing`).
 
 #### 2. 1-to-1 Actions (`Action`, `key`, `seq`, `repeat`, `extcmd`, `DIR_DELTAS`)
 - Compass (`DIR_DELTAS: dict[tuple[int, int], Action]`, keys `(dy, dx)` -> values `Action`, e.g. `DIR_DELTAS[(-1, 0)] == Action.N`): `Action.N` `(-1,0)`, `Action.S` `(1,0)`, `Action.E` `(0,1)`, `Action.W` `(0,-1)`, `Action.NE` `(-1,1)`, `Action.NW` `(-1,-1)`, `Action.SE` `(1,1)`, `Action.SW` `(1,-1)`. Never iterate `DIR_DELTAS.values()` expecting `(dy, dx)`.

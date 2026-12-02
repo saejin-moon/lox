@@ -106,7 +106,6 @@ def reset_clean(
                 "synthesis_logs",
                 "theories",
                 "tournament_attempts",
-                "archive_policies",
                 "stepping_stones",
                 "proactive_branches",
             ]:

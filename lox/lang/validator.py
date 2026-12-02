@@ -6,14 +6,10 @@ Re-exports all public APIs from `lox.lang.sandbox`, `lox.lang.splicer`, and `lox
 from __future__ import annotations
 
 from lox.lang.contracts_check import (
-    _build_class_stub,
     _collect_scope_locals,
     _extract_module_exports,
-    _get_lox_stub_files,
-    _insert_prelude_after_future,
     _walk_with_shadowed,
     check_undefined_symbols,
-    run_pyright_on_package,
     validate_cross_module_contracts,
 )
 from lox.lang.sandbox import (
@@ -42,10 +38,6 @@ from lox.lang.sandbox import (
 )
 from lox.lang.splicer import (
     audit_policy_ast_hygiene,
-    check_evolve_block_bounds,
-    extract_evolve_blocks,
-    extract_module_outline,
-    prune_extracted_skill_functions,
     splice_functions_into_policy,
     three_way_ast_merge,
 )
@@ -64,18 +56,13 @@ __all__ = [
     "PolicyValidationError",
     "SandboxASTVisitor",
     "audit_policy_ast_hygiene",
-    "check_evolve_block_bounds",
     "check_undefined_symbols",
     "expand_leading_tabs",
-    "extract_evolve_blocks",
-    "extract_module_outline",
     "format_code_with_line_numbers",
     "is_ast_equivalent",
     "normalize_mode",
     "normalize_skill_key",
-    "prune_extracted_skill_functions",
     "resolve_skill_import",
-    "run_pyright_on_package",
     "skill_key_to_module",
     "skill_key_to_relpath",
     "smart_dedent",
@@ -83,10 +70,7 @@ __all__ = [
     "three_way_ast_merge",
     "validate_cross_module_contracts",
     "validate_python_code",
-    "_build_class_stub",
     "_collect_scope_locals",
     "_extract_module_exports",
-    "_get_lox_stub_files",
-    "_insert_prelude_after_future",
     "_walk_with_shadowed",
 ]

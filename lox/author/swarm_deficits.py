@@ -430,7 +430,7 @@ class DeficitAnalyzer:
                 report.vital_summary = (
                     f"gen={lat_gen} (N={n_r}): avg_ac={row[1]}, avg_xl={row[2]}, "
                     f"avg_tiles={int(row[3] or 0)}, pct_wait={row[4]}%, pct_search={row[5]}%, "
-                    f"starved_with_food={int(row[6] or 0)}, unworn_armor_deaths={int(row[7] or 0)}, "
+                    f"starved_with_food={int(row[6] or 0)}, unworn_armor_deaths={int(row[7] or 0)} (SQL: died_unarmored), "
                     f"auto_esc={int(row[8] or 0)}, policy_exc={int(row[9] or 0)}"
                 )
         except Exception as exc:

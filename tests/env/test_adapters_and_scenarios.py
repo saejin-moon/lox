@@ -1,12 +1,9 @@
-"""Domain-scoped tests for NetHack adapters, scenarios, and contracts."""
+"""Domain-scoped tests for NetHack adapters and scenarios."""
 
 from __future__ import annotations
 
 from lox.core.contracts import EpisodeRun
-from lox.engine.hypothesis import (
-    progression_metric,
-    should_stop_early_for_futility,
-)
+from lox.engine.hypothesis import progression_metric
 from lox.env import (
     NetHackHarness,
     get_adapter,
@@ -21,8 +18,6 @@ from lox.env.benchmarks.nethack_scenarios import (
     run_scenario_gate,
 )
 from lox.env.nethack.adapter import NetHackAdapter
-from lox.lang.compiler import compile_policy_package
-from lox.lang.contracts import GoalIntent, SafetyReport, validate_contract_instance
 from lox.lang.validator import (
     audit_policy_ast_hygiene,
     smart_dedent,
@@ -101,7 +96,6 @@ def test_nethack_scenario_contracts_and_ast_fixes():
         "final_ac": None,
     }
     assert isinstance(progression_metric(raw_bad), float)
-    assert should_stop_early_for_futility([raw_bad], [raw_bad], min_pairs=5) is False
 
     # Scenario harness reset/replay_bytes + run_scenario_gate
     sh = NetHackScenarioHarness(scenario="prompt_torture_fountain", max_steps=15)
@@ -130,7 +124,7 @@ def test_nethack_scenario_contracts_and_ast_fixes():
     assert len(hyg) >= 2
 
 
-def test_phase5_scenarios_and_contracts():
+def test_phase5_scenarios_and_prompt_handling():
     assert len(SCENARIO_ARCHETYPES) == 7
     assert len(PROMPT_TORTURE_SUITES) == 4
     assert len(ALL_SCENARIOS) == 11
@@ -157,21 +151,3 @@ def test_phase5_scenarios_and_contracts():
     assert res["exceptions"] == 0
     assert res["prompt_livelocks"] == 0
     assert res["passed_count"] == len(ALL_SCENARIOS)
-
-    # Contracts check
-    gi = GoalIntent(goal_id="descend", priority=1.0, target_pos=(4, 5))
-    sr = SafetyReport(safe_to_continue=True, risk_score=0.1)
-    assert gi.goal_id == "descend" and sr.safe_to_continue
-    assert validate_contract_instance(object()) == []
-
-    # Policy compiling & importing contracts inside LOX sandbox
-    sandbox_pol = """from lox.lang.contracts import GoalIntent
-class Policy:
-    def __init__(self):
-        self.intent = GoalIntent(goal_id="explore", priority=1.0)
-    def step(self, state):
-        return Action.WAIT
-"""
-    compiled = compile_policy_package(sandbox_pol)
-    runner = compiled.create_runner()
-    assert runner is not None

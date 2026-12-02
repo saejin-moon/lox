@@ -6,7 +6,6 @@ from lox.author.tools import AuthorToolRegistry
 from lox.db.logger import BatchDatabaseLogger
 from lox.db.schema import connect_db, init_db
 from lox.db.summarizer import (
-    build_batch_contrast_digest,
     compute_function_stats,
     mark_outlier_good_runs,
     summarize_episode_ticks,
@@ -190,72 +189,6 @@ def test_stall_cause_classification_and_progression_metrics():
     assert progression_metric(run_explored) > progression_metric(run_stalled) + 0.15
 
 
-def test_dynamic_failure_telemetry_digest():
-    from lox.db.summarizer import build_batch_contrast_digest
-
-    batch_stats = {
-        "batch_id": "b_test_01",
-        "max_depth": 1,
-        "avg_depth": 1.0,
-        "p90_depth": 1.0,
-        "episodes_discarded": 0,
-    }
-    runs = [
-        {
-            "run_id": "r1",
-            "seed": 42,
-            "max_depth": 1,
-            "score": 0,
-            "turns": 1000,
-            "steps": 1000,
-            "end_reason": "max_steps",
-            "unique_tiles": 15,
-            "stairs_down_found": False,
-            "summary_digest": "Stalls: fn=explore on Dlvl 1 [locked door stall] (T10..T100)\nOverview: Depth=1",
-        },
-        {
-            "run_id": "r2",
-            "seed": 43,
-            "max_depth": 1,
-            "score": 0,
-            "turns": 1000,
-            "steps": 1000,
-            "end_reason": "max_steps",
-            "unique_tiles": 22,
-            "stairs_down_found": True,
-            "summary_digest": "Stalls: fn=explore on Dlvl 1 [pet displacement loop] (T50..T150)\nOverview: Depth=1",
-        },
-    ]
-    fn_stats = [
-        {
-            "function_name": "explore",
-            "trigger_rate": 1.0,
-            "total_turns_active": 2000,
-            "avg_depth_when_triggered": 1.0,
-            "death_rate_while_active": 0.0,
-            "ochiai_good_run_score": 0.0,
-            "liblit_failure_score": 0.0,
-        }
-    ]
-
-    digest = build_batch_contrast_digest(batch_stats, runs, fn_stats)
-
-    # Must contain dynamic telemetry
-    assert "Dynamic Failure Telemetry" in digest
-    assert "locked door stall" in digest
-    assert "pet displacement loop" in digest
-    assert "Down Stairs (`>`) Discovery Rate" in digest
-    assert "Avg 18.5 unique tiles mapped" in digest
-    assert "Floor Residence (Turns per Depth)" in digest
-    assert "Downstairs Conversion Rate" in digest
-    assert "Staircase Utilization at Step Limit" in digest
-
-    # Must NOT contain old misleading hardcoded text
-    assert "Cyclic Positional Oscillations (Ping-Pong Loops)" not in digest
-    assert "Stuck Detector Blindness" not in digest
-    assert "Use a ring buffer of recent positions" not in digest
-
-
 def test_domain_agnostic_stagnation_ratio():
     """Verify that Tail Stagnation Ratio correctly measures post-progress stalls."""
     # Run progresses up to turn 20, then stalls from turn 21 to 100 on existing coordinates
@@ -365,176 +298,13 @@ def test_livelock_failure_attribution():
     assert nutrition_stat["liblit_failure_score"] == 0.0
 
 
-def test_floor_residence_and_staircase_utilization_telemetry():
-    """Verify that floor residence distribution and staircase utilization at timeout are accurately computed."""
-    from lox.db.summarizer import build_batch_contrast_digest
-
-    batch_stats = {
-        "batch_id": "b_residence_test",
-        "max_depth": 3,
-        "avg_depth": 2.0,
-        "p90_depth": 3.0,
-        "episodes_discarded": 0,
-    }
-    runs = [
-        {
-            "run_id": "r1",
-            "seed": 101,
-            "max_depth": 3,
-            "turns": 500,
-            "steps": 500,
-            "end_reason": "died",
-            "milestones": {
-                "depth_first_turn": {"1": 0, "2": 100, "3": 300},
-                "stairs_down_found": True,
-            },
-            "stairs_down_found": True,
-            "summary_digest": "Overview: Depth=3 | Turns=500",
-        },
-        {
-            "run_id": "r2",
-            "seed": 102,
-            "max_depth": 1,
-            "turns": 1000,
-            "steps": 1000,
-            "end_reason": "max_steps",
-            "milestones": {
-                "depth_first_turn": {"1": 0},
-                "stairs_down_found": True,
-            },
-            "stairs_down_found": True,
-            "summary_digest": "Overview: Depth=1 | Turns=1000",
-        },
-    ]
-
-    digest = build_batch_contrast_digest(batch_stats, runs, [])
-
-    # Floor residence:
-    # r1: D1=100 turns, D2=200 turns, D3=200 turns
-    # r2: D1=1000 turns
-    # D1 avg = (100 + 1000)/2 = 550 turns
-    # D2 avg = 200 turns
-    assert "Dlvl 1 avg=550 turns" in digest
-    assert "Dlvl 2 avg=200 turns" in digest
-    assert "Human Expert Reference" not in digest
-
-    # Downstairs conversion: 1 of 2 runs with stairs descended to Dlvl 2+ (50.0%)
-    assert "**Downstairs Conversion Rate**: 1/2 runs (50.0%)" in digest
-    assert (
-        "1 run located stairs but died or timed out on Dlvl 1 without descending"
-        in digest
-    )
-
-    # Staircase utilization at step limit: 1 of 1 timeout runs had stairs (100.0%)
-    assert (
-        "**Staircase Utilization at Step Limit**: 1/1 timeout runs (100.0%)" in digest
-    )
-
-
-def test_full_ascension_telemetry_digest():
-    """Verify that complete ascension telemetry (branch traversal, descent readiness, hazard blunders, endgame milestones) renders cleanly."""
-    from lox.db.summarizer import build_batch_contrast_digest
-
-    batch_stats = {
-        "batch_id": "b_ascension_test",
-        "max_depth": 10,
-        "avg_depth": 5.0,
-        "p90_depth": 9.0,
-        "episodes_discarded": 0,
-    }
-    runs = [
-        {
-            "run_id": "r_deep",
-            "seed": 201,
-            "max_depth": 10,
-            "final_ac": -4,
-            "turns": 3000,
-            "steps": 3000,
-            "end_reason": "You kill the gas spore!  You are caught in the gas spore's explosion",
-            "death_message": "You kill the gas spore!  You are caught in the gas spore's explosion",
-            "milestones": {
-                "depth_first_turn": {"1": 0, "2": 50, "3": 120, "4": 250},
-                "depth_first_xl": {"1": 1, "2": 2, "3": 3, "4": 5},
-                "depth_first_hp": {
-                    "1": [16, 16],
-                    "2": [16, 16],
-                    "3": [28, 28],
-                    "4": [45, 45],
-                },
-                "dungeons_visited": [0, 2, 4],  # DoD, Gnomish Mines, Sokoban
-                "hazard_events": ["gas_spore_explosion"],
-                "ascension_milestones": ["altar_found", "castle_drawbridge"],
-                "stairs_down_found": True,
-            },
-            "stairs_down_found": True,
-            "starved_with_food": False,
-            "died_unarmored": False,
-            "summary_digest": "Overview: Depth=10 | Turns=3000",
-        },
-        {
-            "run_id": "r_early",
-            "seed": 202,
-            "max_depth": 2,
-            "final_ac": 8,
-            "turns": 1500,
-            "steps": 1500,
-            "end_reason": "You faint from lack of food",
-            "death_message": "You faint from lack of food",
-            "milestones": {
-                "depth_first_turn": {"1": 0, "2": 1000},
-                "depth_first_xl": {"1": 1, "2": 1},
-                "depth_first_hp": {"1": [16, 16], "2": [16, 16]},
-                "dungeons_visited": [0],
-                "hazard_events": ["floating_eye_paralysis"],
-                "stairs_down_found": True,
-            },
-            "stairs_down_found": True,
-            "starved_with_food": True,
-            "died_unarmored": True,
-            "summary_digest": "Overview: Depth=2 | Turns=1500",
-        },
-    ]
-
-    digest = build_batch_contrast_digest(batch_stats, runs, [])
-
-    # 1. Descent readiness
-    assert "Descent Readiness (Preparation at Floor Entry)" in digest
-    assert "Dlvl 2: XL=1.5 HP=16" in digest
-    assert "Dlvl 4: XL=5.0 HP=45" in digest
-    assert "(Exp:" not in digest
-
-    # 2. Branch traversal
-    assert "Dungeon Branch Traversal" in digest
-    assert "Dungeons of Doom: 2/2 (100.0%)" in digest
-    assert "Gnomish Mines: 1/2 (50.0%)" in digest
-    assert "Sokoban: 1/2 (50.0%)" in digest
-
-    # 3. Tactical Hazard Blunders
-    assert "Tactical Hazard Blunders" in digest
-    assert "Gas Spore Explosions: 1 runs" in digest
-    assert "Eye Paralysis Deaths: 1 runs" in digest
-    assert "Starved with Carried Food: 1 runs" in digest
-    assert "Died Unarmored: 1 runs" in digest
-
-    # 4. Armor & Defense progression
-    assert "Armor & Defense Progression" in digest
-    assert "Avg AC=2.0 | Best AC=-4" in digest
-    assert "1/2 runs (50.0%) achieved fortified armor (AC <= 0)" in digest
-
-    # 5. Endgame & Ascension milestones
-    assert "Ascension & Endgame Milestones" in digest
-    assert "Minetown Altar Found: 1 runs" in digest
-    assert "Castle Drawbridge: 1 runs" in digest
-
-
 def test_autonomous_intelligence_and_deductive_parity_overhaul(tmp_path):
-    """Verify all 10 components of the Autonomous Intelligence & Deductive Parity Overhaul."""
+    """Verify core tracer attribution, skill isolation, AST splicing, and lossless ticks persistence."""
 
     from lox.db.schema import connect_db, init_db
-    from lox.db.summarizer import build_batch_contrast_digest, summarize_episode_ticks
+    from lox.db.summarizer import summarize_episode_ticks
     from lox.lang.validator import (
         normalize_mode,
-        prune_extracted_skill_functions,
         splice_functions_into_policy,
     )
 
@@ -581,7 +351,7 @@ class Policy:
     finally:
         h.close()
 
-    # 3. sys.modules["skills.*"] cache purge across runner instances & prune_extracted_skill_functions
+    # 3. Scoped skills isolation across runner instances
     skill_v1 = """
 def custom_skill_step(policy, state):
     return Action.WAIT
@@ -594,19 +364,12 @@ def custom_skill_step(policy, state):
 from skills.nav_mod import custom_skill_step
 
 class Policy:
-    def custom_skill_step(self, state):
-        return Action.WAIT
-
     def run(self, state):
         while True:
             state = yield custom_skill_step(self, state)
 """
-    pruned_pol, pruned_names = prune_extracted_skill_functions(pol_with_skill, skill_v1)
-    assert "custom_skill_step" in pruned_names
-    assert "def custom_skill_step" not in pruned_pol
-
-    comp1 = compile_policy_package(pruned_pol, skills={"nav_mod": skill_v1})
-    comp2 = compile_policy_package(pruned_pol, skills={"nav_mod": skill_v2})
+    comp1 = compile_policy_package(pol_with_skill, skills={"nav_mod": skill_v1})
+    comp2 = compile_policy_package(pol_with_skill, skills={"nav_mod": skill_v2})
     h = NetHackHarness(max_steps=10)
     try:
         st = h.reset(seed=42)
@@ -649,7 +412,7 @@ def run(self, state):
     assert spliced_const.count("SAFE_LIST =") == 1
     assert "gecko" in spliced_const
 
-    # 5. Macro-Category Rollup, Depth-Tier Mortality Matrix, Capability Audit & Pre-Mortem Exemplars
+    # 5. Episode tick summarization & lossless ticks persistence
     raw_ticks = [
         {
             "turn": i,
@@ -696,45 +459,31 @@ def run(self, state):
             "ticks": raw_ticks,
         }
     ]
-    b_digest = build_batch_contrast_digest(
-        {"batch_id": "b_test_new", "max_depth": 2, "avg_depth": 2.0, "p90_depth": 2.0},
-        sample_runs,
-        [],
-    )
-    assert "Macro-Category Binding Constraints Rollup" in b_digest
-    assert "**Combat / Monster Deaths**: 1/1" in b_digest
-    assert "Depth-Tier Mortality Matrix" in b_digest
-    assert "Action Primitive & Terminal Inventory Capability Audit" in b_digest
-    assert "`QUAFF` (0 turns)" in b_digest
-    assert "Potions held at death: 1/1 deaths" in b_digest
-    assert "Concrete Lethal Pre-Mortem Trace Exemplars" in b_digest
-
-    # 6. Lossless ticks persistence & latest_pilot_ticks view
     db_file = str(tmp_path / "lossless.duckdb")
     con = init_db(db_file)
     con.close()
     logger = BatchDatabaseLogger(db_file)
     logger.save_batch(
-        batch_id="pilot_test_01",
+        batch_id="champ_test_01",
         generation=1,
-        mode="PILOT",
+        mode="SWARM",
         parent_policy_id="none",
-        candidate_policy_id="pol_pilot_01",
+        candidate_policy_id="pol_champ_01",
         target_functions=["handle_combat"],
         runs=sample_runs,
         episodes_discarded=0,
         batch_metrics={"avg_depth": 2.0, "max_depth": 2},
-        verdict={"passed": False, "mean_delta": -0.1},
+        verdict={"passed": True, "mean_delta": 0.1},
     )
     con = connect_db(db_file, read_only=True)
     try:
-        pilot_ticks_cnt = con.execute(
-            "SELECT COUNT(*) FROM latest_pilot_ticks"
-        ).fetchone()[0]
+        champ_ticks_cnt = con.execute("SELECT COUNT(*) FROM champion_ticks").fetchone()[
+            0
+        ]
         inv_val = con.execute(
-            "SELECT inventory_summary FROM latest_pilot_ticks LIMIT 1"
+            "SELECT inventory_summary FROM champion_ticks LIMIT 1"
         ).fetchone()[0]
-        assert pilot_ticks_cnt == 5
+        assert champ_ticks_cnt == 5
         assert "potion of healing" in inv_val
     finally:
         con.close()
@@ -811,76 +560,6 @@ def test_floor_aware_summarizer_and_killers():
     digest, _log, ms = summarize_episode_ticks(ticks)
     assert "CONFINEMENT_STALL" not in digest
     assert ms["max_depth"] == 2
-
-    contrast = build_batch_contrast_digest(
-        {"batch_id": "b1", "avg_depth": 1.0, "p90_depth": 1.0, "max_depth": 1},
-        [
-            {
-                "run_id": "r_kill_1",
-                "seed": 42,
-                "max_depth": 1,
-                "score": 10,
-                "turns": 20,
-                "end_reason": "killed by a jackal",
-                "death_message": "Killed by a jackal.",
-                "summary_digest": "",
-            }
-        ],
-        [],
-    )
-    assert "Top Lethal Monsters/Hazards" in contrast
-    assert "Killed by a jackal." in contrast
-
-
-def test_summarizer_level_stall_vs_livelock():
-    """Verify that build_batch_contrast_digest attributes level stalls to stair descent rather than innocent prompt handlers."""
-    from lox.db.summarizer import build_batch_contrast_digest
-
-    batch_stats = {
-        "batch_id": "gen_018_champ",
-        "avg_depth": 1.1,
-        "p90_depth": 2.0,
-        "max_depth": 6,
-        "episodes_recorded": 100,
-    }
-    # 50 runs end in max_steps, but explored multiple tiles (recurrence < 0.85)
-    runs = [
-        {
-            "run_id": f"r_{i}",
-            "seed": i,
-            "max_depth": 1,
-            "steps": 5000,
-            "turns": 5000,
-            "score": 100,
-            "end_reason": "max_steps",
-            "milestones": {
-                "stagnation_ratio": 0.8,
-                "recurrence_rate": 0.35,  # Low recurrence = wandering across level
-            },
-        }
-        for i in range(50)
-    ]
-    fn_stats = [
-        {
-            "function_name": "handle_prompt",
-            "trigger_rate": 0.9,
-            "total_turns_active": 30000,
-            "avg_depth_when_triggered": 1.0,
-            "death_rate_while_active": 0.0,
-            "ochiai_good_run_score": 0.1,
-            "liblit_failure_score": 0.0,
-            "stagnation_turns": 25000,
-            "stagnation_share": 0.5,
-            "livelock_score": 0.45,
-        }
-    ]
-
-    digest = build_batch_contrast_digest(batch_stats, runs, fn_stats)
-    assert "Chronic Stagnation Rate" in digest
-    assert "Max-Steps Timeout Rate" in digest
-    assert "State Recurrence Rate during Stagnation" in digest
-    assert "handle_prompt" in digest
-    assert "PRIMARY BOTTLENECK" not in digest
 
 
 def test_benchmark_expert_parity_populated_db(tmp_path):

@@ -28,7 +28,6 @@ from lox.engine.hypothesis import (
     evaluate_tournament_pair,
 )
 from lox.engine.lifecycle import update_near_misses, update_stepping_stone_lifecycle
-from lox.engine.map_elites import MAPElitesArchive
 from lox.engine.referee_gates import (
     TournamentVerdict,
     _binomial_sign_p,
@@ -305,15 +304,6 @@ def test_c4_bootstrap_failure_never_promotes():
 
 
 def test_h14_m10_m11_m16_m17_truthiness_and_boundaries():
-    # H-14: avg_ac == 0.0 must be preserved (better armor than AC 10!)
-    f_ac0 = MAPElitesArchive.compute_fitness(
-        {"avg_depth": 2.0, "max_depth": 3, "avg_ac": 0.0}
-    )
-    f_ac10 = MAPElitesArchive.compute_fitness(
-        {"avg_depth": 2.0, "max_depth": 3, "avg_ac": 10.0}
-    )
-    assert f_ac0 > f_ac10 + 1000.0
-
     # M-10: seed == 0 shards pair properly
     pair = evaluate_tournament_pair(
         [

@@ -361,22 +361,6 @@ CREATE TABLE IF NOT EXISTS llm_cost_rates (
     reasoning_usd_per_m DOUBLE
 );
 
-CREATE TABLE IF NOT EXISTS archive_policies (
-    cell_id VARCHAR PRIMARY KEY,
-    depth_bin INTEGER,
-    caution_bin INTEGER,
-    resource_bin INTEGER,
-    fitness DOUBLE,
-    policy_code TEXT,
-    skills_json TEXT DEFAULT '{}',
-    batch_id VARCHAR,
-    generation INTEGER,
-    metrics_json VARCHAR,
-    selections INTEGER DEFAULT 0,
-    promotions INTEGER DEFAULT 0,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
 CREATE TABLE IF NOT EXISTS theories (
     doc_id VARCHAR PRIMARY KEY,
     generation INTEGER,
@@ -515,21 +499,6 @@ WHERE batch_id = (
 CREATE OR REPLACE VIEW champion_ticks AS
 SELECT * FROM ticks
 WHERE run_id IN (SELECT run_id FROM champion_runs);
-
-CREATE OR REPLACE VIEW latest_pilot_runs AS
-SELECT * FROM runs
-WHERE batch_id = (
-    SELECT batch_id FROM batches
-    WHERE mode = 'PILOT'
-    ORDER BY created_at DESC
-    LIMIT 1
-)
-AND COALESCE(is_shard, FALSE) = FALSE
-AND COALESCE(run_id, '') NOT LIKE 'shard_%';
-
-CREATE OR REPLACE VIEW latest_pilot_ticks AS
-SELECT * FROM ticks
-WHERE run_id IN (SELECT run_id FROM latest_pilot_runs);
 
 CREATE OR REPLACE VIEW peer_runs AS
 SELECT * FROM runs
@@ -755,25 +724,6 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> duckdb.DuckDBPyConnection:
                             )
                         except Exception:
                             pass
-            if "archive_policies" in tables:
-                cols_ap = [
-                    r[1]
-                    for r in con.execute(
-                        "PRAGMA table_info('archive_policies')"
-                    ).fetchall()
-                ]
-                for c_name, c_typ in [
-                    ("skills_json", "TEXT DEFAULT '{}'"),
-                    ("selections", "INTEGER DEFAULT 0"),
-                    ("promotions", "INTEGER DEFAULT 0"),
-                ]:
-                    if c_name not in cols_ap:
-                        try:
-                            con.execute(
-                                f"ALTER TABLE archive_policies ADD COLUMN {c_name} {c_typ}"
-                            )
-                        except Exception:
-                            pass
             if "tournament_attempts" in tables:
                 cols_ta = [
                     r[1]
@@ -919,7 +869,7 @@ def get_schema_markdown(
 
     lines = [
         "### DuckDB Database Schema (`query_db(sql)`):",
-        "- **Canonical Champion & Pilot Views**: `champion_runs`, `champion_function_stats`, `champion_ticks`, `latest_pilot_runs`, `latest_pilot_ticks`.",
+        "- **Canonical Champion & Peer Views**: `champion_runs`, `champion_function_stats`, `champion_ticks`, `peer_runs`, `peer_ticks`, `all_ticks`.",
     ]
     for tbl in parsed_tables:
         if tbl == "runs":

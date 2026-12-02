@@ -115,6 +115,9 @@ def _init_worker(
     cancel_epoch: Any = None,
 ) -> None:
     _pin_worker_threads()
+    from lox.lang.compiler import prewarm_numpy_internals
+
+    prewarm_numpy_internals()
     # Ignore SIGINT in worker processes so Ctrl+C in the terminal is handled cleanly by the main process
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     global \
@@ -202,7 +205,7 @@ def run_single_episode(task: dict[str, Any]) -> dict[str, Any]:
     if hasattr(harness, "allow_menu_linger"):
         harness.allow_menu_linger = policy_handles_menus(policy_code, skills)
     compiled = _get_compiled_policy(policy_code, macros_code, skills=skills)
-    runner = compiled.create_runner(param_overrides=param_overrides)
+    runner = compiled.create_runner()
 
     replay_bytes = task.get("replay_bytes")
     post_replay_max_steps = task.get("post_replay_max_steps")
@@ -592,16 +595,7 @@ def run_single_episode(task: dict[str, Any]) -> dict[str, Any]:
             "triggered": False,
             "seed": seed,
             "steps": harness.step_count,
-            "registered_params": {
-                k: {
-                    "name": p.name,
-                    "default": p.default,
-                    "min_val": p.min_val,
-                    "max_val": p.max_val,
-                    "is_int": p.is_int,
-                }
-                for k, p in runner.tracer.registered_params.items()
-            },
+            "registered_params": {},
         }
 
     wall_ms = (time.perf_counter() - t0) * 1000.0
@@ -732,16 +726,7 @@ def run_single_episode(task: dict[str, Any]) -> dict[str, Any]:
             "step_byte_offsets": list(getattr(harness, "step_byte_offsets", ())),
             "wall_ms": round(wall_ms, 2),
             "ticks": full_ticks,
-            "registered_params": {
-                k: {
-                    "name": p.name,
-                    "default": p.default,
-                    "min_val": p.min_val,
-                    "max_val": p.max_val,
-                    "is_int": p.is_int,
-                }
-                for k, p in runner.tracer.registered_params.items()
-            },
+            "registered_params": {},
         }
     )
 

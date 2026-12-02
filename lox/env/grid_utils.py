@@ -200,7 +200,10 @@ def _get_numba_astar_kernel() -> Any:
                             qx[tail] = nx
                             tail += 1
 
-            best_d = 999999
+            start_d = dist[sy, sx]
+            if start_d <= 0:
+                return (0, 0)
+            best_d = start_d
             best_dy = 0
             best_dx = 0
             for i in range(n_dirs):

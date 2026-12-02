@@ -289,9 +289,8 @@ def test_gen41_prompt_grounding_and_xml_instructions():
     assert "skills={{" not in usr_prompt
 
 
-def test_prompt_docs_split_schema_noop_diff_and_map_elites(tmp_path):
+def test_prompt_docs_split_schema_and_noop_diff(tmp_path):
     from lox.author.prompts import build_system_prompt
-    from lox.engine.map_elites import MAPElitesArchive
 
     sys_swarm = build_system_prompt(is_swarm=True)
     assert "3 Strict Generator Rules" not in sys_swarm
@@ -321,31 +320,12 @@ def test_prompt_docs_split_schema_noop_diff_and_map_elites(tmp_path):
     )
     assert st_noop == "NOOP_DIFF", msg_noop
 
-    # MAPElitesArchive v2 isolates avg_depth & armor/XL vitals without max_depth aliasing
-    cid_pct, d_b, v_b, t_b = MAPElitesArchive.compute_cell_id(
-        {
-            "avg_depth": 3.0,
-            "max_depth": 9,
-            "avg_ac": 5.0,
-            "avg_xp_level": 3.0,
-            "avg_unique_tiles": 300.0,
-            "avg_turns": 1500.0,
-        }
-    )
-    assert cid_pct.startswith("cell_v2_")
-    assert (
-        d_b == 3
-    )  # avg_depth 3.0 in [2.5, 4.0) -> d3 (ignores single outlier max_depth 9)
-    assert v_b == 2  # (10-5) + 1.5*(3-1) = 8.0 in [7.0, 12.0) -> v2
-    assert t_b == 2  # 300/1500 = 0.20 in [0.16, 0.30) -> t2
 
-
-def test_g17_fixes_glm5_medium_reasoning_export_preserve_and_no_nested_resplit():
+def test_g17_fixes_glm5_medium_reasoning_and_export_preserve():
     from unittest.mock import MagicMock
 
     from lox.author.agent import AuthorAgent
     from lox.author.tools import merge_skill_module_update
-    from lox.lang.modularize import maybe_auto_modularize
 
     # 1. glm-5 with reasoning_effort="medium" sends "medium" (no silent "high" override) and caps max_tokens=32768
     captured_payloads = []
@@ -420,20 +400,6 @@ def test_g17_fixes_glm5_medium_reasoning_export_preserve_and_no_nested_resplit()
     assert "_INF = 10 ** 8" in merged_sub
     assert "def _mdiff(m):" in merged_sub
     assert "def _hold_msg(state):" in merged_sub
-
-    # 3. Nested submodule under a Modular facade is NOT recursively split below 1.5x threshold
-    pol = "import skills.exploration as exploration\nclass Policy:\n    def step(self, s): return exploration.go(s)\n"
-    sub_350 = "\n".join(f"def _f_{i}():\n    return {i}" for i in range(180))
-    ch, _, _, _ = maybe_auto_modularize(
-        pol,
-        {
-            "exploration": '"""Modular facade for `exploration`."""\nfrom skills.exploration_nav import go\n',
-            "exploration_nav": f"def go(s):\n    return None\n{sub_350}\n",
-        },
-        verify_seeds=[1000],
-        verify_steps=10,
-    )
-    assert ch is False
 
 
 def test_v3_agent_probe_preservation_repair_prompt_and_tool_compaction(tmp_path):

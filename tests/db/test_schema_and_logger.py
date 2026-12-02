@@ -6,7 +6,6 @@ import concurrent.futures
 from pathlib import Path
 
 from lox.author.tools import AuthorToolRegistry
-from lox.datasets.bootstrap_frontier import bootstrap_frontier_from_duckdb
 from lox.datasets.download_experts import ingest_expert_runs_into_duckdb
 from lox.db.logger import BatchDatabaseLogger
 from lox.db.schema import connect_db, get_schema_markdown, init_db
@@ -272,11 +271,16 @@ def test_logger_baseline_preserves_oprop_and_branches(tmp_path):
         },
         verdict={"passed": True, "reason": "ok"},
     )
-    loaded = logger.load_champion_baseline()
-    assert loaded is not None
-    r0 = loaded["baseline_runs"][0]
-    assert int(r0["worn_oprop_count"]) == 3
-    assert int(r0["dungeons_visited"]) == 2
+    con_chk = connect_db(db_path, read_only=True)
+    try:
+        row_chk = con_chk.execute(
+            "SELECT worn_oprop_count, dungeons_visited FROM runs WHERE batch_id = 'b1'"
+        ).fetchone()
+        assert row_chk is not None
+        assert int(row_chk[0]) == 3
+        assert int(row_chk[1]) == 2
+    finally:
+        con_chk.close()
 
 
 def test_duckdb_foreign_keys_and_logging_completeness(tmp_path: Path) -> None:
@@ -553,30 +557,23 @@ def test_schema_markdown_parity_and_non_shard_isolation(tmp_path):
         for c in cols_runs:
             assert c in md_std
         con.execute(
-            "INSERT INTO batches (batch_id, generation, mode, hypothesis_passed) VALUES ('b_p', 1, 'PILOT', FALSE)"
+            "INSERT INTO batches (batch_id, generation, mode, hypothesis_passed) VALUES ('b_p', 1, 'SWARM', TRUE)"
         )
         con.execute(
             """
-            INSERT INTO runs (run_id, batch_id, generation, seed, max_depth, turns, action_bytes, is_shard)
+            INSERT INTO runs (run_id, batch_id, generation, seed, max_depth, turns, action_bytes, is_shard, run_kind)
             VALUES
-              ('r_full', 'b_p', 1, 1, 2, 50, ?::BLOB, FALSE),
-              ('shard_99', 'b_p', 1, 2, 5, 900, ?::BLOB, TRUE)
+              ('r_full', 'b_p', 1, 1, 2, 50, ?::BLOB, FALSE, 'champion'),
+              ('shard_99', 'b_p', 1, 2, 5, 900, ?::BLOB, TRUE, 'champion')
             """,
             [b"abcd", b"efgh"],
         )
-        pilot_ids = [
-            r[0] for r in con.execute("SELECT run_id FROM latest_pilot_runs").fetchall()
+        champ_ids = [
+            r[0] for r in con.execute("SELECT run_id FROM champion_runs").fetchall()
         ]
-        assert pilot_ids == ["r_full"]
+        assert champ_ids == ["r_full"]
     finally:
         con.close()
-
-    added = bootstrap_frontier_from_duckdb(
-        db_path=db_path,
-        frontier_dir=str(tmp_path / "frontier"),
-        max_checkpoints_per_depth=5,
-    )
-    assert added == 1
 
 
 def test_synthesis_logs_persistence(tmp_path):
@@ -612,18 +609,22 @@ def test_synthesis_logs_persistence(tmp_path):
         wall_ms=120.5,
     )
 
-    logs = logger.get_recent_synthesis_logs(generation=1)
-    assert len(logs) == 1
-    row = logs[0]
-    assert row["log_id"] == "syn_001_1_0_test"
-    assert row["generation"] == 1
-    assert row["mode"] == "FUNC_MOD_ADD"
-    assert row["turn_type"] == "RESEARCH_TOOL"
-    assert (
-        row["thinking_content"] == "I should check expert runs for staircase descent."
-    )
-    assert row["reasoning_tokens"] == 25
-    assert row["wall_ms"] == 120.5
+    con_s = connect_db(db_p, read_only=True)
+    try:
+        row = con_s.execute(
+            "SELECT log_id, generation, mode, turn_type, thinking_content, reasoning_tokens, wall_ms "
+            "FROM synthesis_logs WHERE generation = 1"
+        ).fetchone()
+    finally:
+        con_s.close()
+    assert row is not None
+    assert row[0] == "syn_001_1_0_test"
+    assert row[1] == 1
+    assert row[2] == "FUNC_MOD_ADD"
+    assert row[3] == "RESEARCH_TOOL"
+    assert row[4] == "I should check expert runs for staircase descent."
+    assert row[5] == 25
+    assert row[6] == 120.5
 
 
 def test_unified_runs_ticks_concurrency_and_stepping_stones(tmp_path):

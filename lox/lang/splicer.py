@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import ast
 import copy
-import re
 import textwrap
 from typing import Any
 
@@ -678,95 +677,6 @@ def splice_functions_into_policy(
     return ast.unparse(base_tree), changed_names
 
 
-def prune_extracted_skill_functions(
-    policy_code: str, skill_code: str
-) -> tuple[str, list[str]]:
-    """
-    During `REFACTOR` mode, removes top-level functions or `Policy` methods from `policy_code`
-    that were extracted into `skill_code` and are either imported from `skills.*`
-    or no longer called directly in `policy_code`.
-    """
-    if not policy_code or not skill_code:
-        return policy_code, []
-    try:
-        pol_tree = ast.parse(policy_code)
-        skl_tree = ast.parse(skill_code)
-    except Exception:
-        return policy_code, []
-
-    skill_fn_names = {
-        n.name
-        for n in skl_tree.body
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
-    if not skill_fn_names:
-        return policy_code, []
-
-    imported_names: set[str] = set()
-    for node in pol_tree.body:
-        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
-            "skills"
-        ):
-            for alias in node.names:
-                imported_names.add(alias.name)
-                if alias.asname:
-                    imported_names.add(alias.asname)
-
-    ref_bare_names: set[str] = set()
-    ref_self_attrs: set[str] = set()
-    for node in pol_tree.body:
-        if (
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name in skill_fn_names
-        ):
-            continue
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
-                ref_bare_names.add(sub.id)
-            elif (
-                isinstance(sub, ast.Attribute)
-                and isinstance(sub.value, ast.Name)
-                and sub.value.id == "self"
-            ):
-                ref_self_attrs.add(sub.attr)
-
-    pruned_names: list[str] = []
-    new_body: list[ast.stmt] = []
-    for node in pol_tree.body:
-        if (
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name in skill_fn_names
-        ):
-            if node.name in imported_names or node.name not in ref_bare_names:
-                pruned_names.append(node.name)
-                continue
-        elif isinstance(node, ast.ClassDef) and node.name in ("Policy", "Agent"):
-            new_cls_body: list[ast.stmt] = []
-            for item in node.body:
-                if (
-                    isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
-                    and item.name in skill_fn_names
-                    and item.name
-                    not in (
-                        "run",
-                        "step",
-                        "act",
-                        "dispatch",
-                        "step_dispatch",
-                        "__init__",
-                    )
-                ):
-                    if item.name not in ref_self_attrs:
-                        pruned_names.append(item.name)
-                        continue
-                new_cls_body.append(item)
-            node.body = new_cls_body or [ast.Pass()]
-        new_body.append(node)
-
-    pol_tree.body = new_body
-    return ast.unparse(pol_tree), pruned_names
-
-
 def audit_policy_ast_hygiene(policy_code: str) -> list[str]:
     """Performs a zero-heuristic static AST hygiene audit on `policy_code`."""
     if not policy_code or not policy_code.strip():
@@ -875,59 +785,6 @@ def audit_policy_ast_hygiene(policy_code: str) -> list[str]:
             )
 
     return warnings
-
-
-def extract_module_outline(code: str, module_name: str = "") -> str:
-    """
-    Extracts high-level class/function signatures and one-line docstrings from
-    Python module AST for context-scoped prompting without token bloat.
-    """
-    if not code or not code.strip():
-        return ""
-    try:
-        tree = ast.parse(code)
-    except Exception:
-        return f"# Module: {module_name} (syntax error in source)"
-
-    mod_lines = len(code.splitlines())
-    lines = [f"# Module: {module_name} ({mod_lines} LOC)"] if module_name else []
-    mod_doc = ast.get_docstring(tree)
-    if mod_doc:
-        first_line = mod_doc.strip().split("\n")[0]
-        lines.append(f'"""{first_line}"""')
-
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for tgt in node.targets:
-                if isinstance(tgt, ast.Name) and tgt.id.isupper():
-                    try:
-                        lines.append(f"{tgt.id} = {ast.unparse(node.value)[:80]}")
-                    except Exception:
-                        pass
-        elif isinstance(node, ast.ClassDef):
-            lines.append(f"class {node.name}:")
-            cls_doc = ast.get_docstring(node)
-            if cls_doc:
-                lines.append(f'    """{cls_doc.strip().split(chr(10))[0]}"""')
-            for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    args_str = ", ".join(a.arg for a in item.args.args)
-                    lines.append(f"    def {item.name}({args_str}):")
-                    fn_doc = ast.get_docstring(item)
-                    if fn_doc:
-                        lines.append(
-                            f'        """{fn_doc.strip().split(chr(10))[0]}"""'
-                        )
-                    lines.append("        ...")
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            args_str = ", ".join(a.arg for a in node.args.args)
-            lines.append(f"def {node.name}({args_str}):")
-            fn_doc = ast.get_docstring(node)
-            if fn_doc:
-                lines.append(f'    """{fn_doc.strip().split(chr(10))[0]}"""')
-            lines.append("    ...")
-
-    return "\n".join(lines)
 
 
 def _node_dump(node: ast.AST | None) -> str:
@@ -1162,60 +1019,3 @@ def three_way_ast_merge(base_src: str, src_a: str, src_b: str) -> str | None:
     out_mod = ast.Module(body=merged_body, type_ignores=[])
     ast.fix_missing_locations(out_mod)
     return ast.unparse(out_mod)
-
-
-_EVOLVE_START_RE = re.compile(r"^\s*#\s*EVOLVE-BLOCK\b(.*)$", re.IGNORECASE)
-_EVOLVE_END_RE = re.compile(r"^\s*#\s*END-EVOLVE-BLOCK\b", re.IGNORECASE)
-
-
-def extract_evolve_blocks(source: str) -> list[tuple[int, int, str]]:
-    """Returns `[(start_line_0idx, end_line_0idx_excl, label), ...]` for `#EVOLVE-BLOCK` spans."""
-    lines = (source or "").splitlines()
-    blocks: list[tuple[int, int, str]] = []
-    open_idx: int | None = None
-    open_label = ""
-    for i, ln in enumerate(lines):
-        m_start = _EVOLVE_START_RE.match(ln)
-        if m_start:
-            open_idx = i
-            open_label = (m_start.group(1) or "").strip()
-        elif _EVOLVE_END_RE.match(ln) and open_idx is not None:
-            blocks.append((open_idx, i + 1, open_label))
-            open_idx = None
-    return blocks
-
-
-def check_evolve_block_bounds(base_source: str, candidate_source: str) -> str | None:
-    """
-    If `base_source` defines `#EVOLVE-BLOCK ... #END-EVOLVE-BLOCK` spans, verifies
-    that immutable lines outside every `#EVOLVE-BLOCK` span remain unchanged in
-    `candidate_source`. Returns an error description if violated, else None.
-    """
-    blocks = extract_evolve_blocks(base_source)
-    if not blocks:
-        return None
-    cand_blocks = extract_evolve_blocks(candidate_source)
-    if len(cand_blocks) != len(blocks):
-        return (
-            f"#EVOLVE-BLOCK boundary mismatch: expected {len(blocks)} block(s), "
-            f"candidate has {len(cand_blocks)}."
-        )
-    base_lines = (base_source or "").splitlines()
-    cand_lines = (candidate_source or "").splitlines()
-
-    def _outside_chunks(
-        lines: list[str], spans: list[tuple[int, int, str]]
-    ) -> list[str]:
-        chunks: list[str] = []
-        cursor = 0
-        for s_idx, e_idx, _ in spans:
-            chunks.append("\n".join(lines[cursor:s_idx]))
-            cursor = e_idx
-        chunks.append("\n".join(lines[cursor:]))
-        return chunks
-
-    b_out = _outside_chunks(base_lines, blocks)
-    c_out = _outside_chunks(cand_lines, cand_blocks)
-    if b_out != c_out:
-        return "Candidate modified frozen scaffold lines outside `#EVOLVE-BLOCK ... #END-EVOLVE-BLOCK`."
-    return None

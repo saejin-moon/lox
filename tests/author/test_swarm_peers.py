@@ -18,7 +18,7 @@ def test_peer_swarm_tool_session_and_prune_unused_skills(tmp_path):
     schema_md = get_schema_markdown(db_path)
     assert "`policies`" in schema_md
     assert "`discoveries`" in schema_md
-    assert "`latest_pilot_ticks`" in schema_md
+    assert "`peer_ticks`" in schema_md
     assert "`llm_cost_rates`" in schema_md
 
     ag = AuthorAgent(provider="mock", db_path=db_path)

@@ -1,15 +1,12 @@
-"""Domain-scoped tests for paired hypothesis testing and exact batch dispatch."""
+"""Domain-scoped tests for paired tournament hypothesis testing and exact batch dispatch."""
 
 from __future__ import annotations
 
-from lox.engine.hypothesis import (
-    evaluate_paired_hypothesis,
-    should_stop_early_for_futility,
-)
+from lox.engine.hypothesis import evaluate_tournament_pair
 from lox.runner.pool import PersistentEvalPool
 
 
-def test_parameter_free_hypothesis_testing_and_early_stopping():
+def test_paired_tournament_pair_statistics():
     base_runs = [
         {
             "seed": i,
@@ -32,12 +29,11 @@ def test_parameter_free_hypothesis_testing_and_early_stopping():
         }
         for i in range(1, 31)
     ]
-    verdict_good = evaluate_paired_hypothesis(cand_runs_good, base_runs)
-    assert verdict_good["passed"] is True
-    assert verdict_good["mean_delta"] > 0.5
-    assert verdict_good["ci_lower"] > 0.0
-    assert verdict_good["wilcoxon_p"] < 0.05
-    assert verdict_good["wins"] == 22
+    res_good = evaluate_tournament_pair(cand_runs_good, base_runs)
+    assert res_good["mean_delta"] > 0.5
+    assert res_good["ci_lower"] > 0.0
+    assert res_good["wilcoxon_p"] < 0.05
+    assert res_good["wins"] == 22
 
     cand_runs_bad = [
         {
@@ -50,33 +46,9 @@ def test_parameter_free_hypothesis_testing_and_early_stopping():
         }
         for i in range(1, 31)
     ]
-    verdict_bad = evaluate_paired_hypothesis(cand_runs_bad, base_runs)
-    assert verdict_bad["passed"] is False
-    assert verdict_bad["ci_upper"] < 0.0
-    base_by_seed = {r["seed"]: r for r in base_runs}
-    assert (
-        should_stop_early_for_futility(cand_runs_bad, base_by_seed, min_pairs=20)
-        is True
-    )
-
-    cand_runs_refactor_neutral = [dict(base_runs[i]) for i in range(len(base_runs))]
-    cand_runs_refactor_neutral[0]["score"] += 10
-    cand_runs_refactor_neutral[1]["score"] -= 10
-    verdict_func_mod = evaluate_paired_hypothesis(
-        cand_runs_refactor_neutral, base_runs, mode="FUNC_MOD_ADD"
-    )
-    assert verdict_func_mod["passed"] is False
-
-    verdict_refactor = evaluate_paired_hypothesis(
-        cand_runs_refactor_neutral, base_runs, mode="STRUCTURAL_REFACTOR"
-    )
-    assert verdict_refactor["passed"] is True
-    assert "Refactor non-regression verified" in verdict_refactor["reason"]
-
-    verdict_bad_refactor = evaluate_paired_hypothesis(
-        cand_runs_bad, base_runs, mode="STRUCTURAL_REFACTOR"
-    )
-    assert verdict_bad_refactor["passed"] is False
+    res_bad = evaluate_tournament_pair(cand_runs_bad, base_runs)
+    assert res_bad["mean_delta"] < 0.0
+    assert res_bad["ci_upper"] < 0.0
 
 
 def test_two_stage_pilot_sign_test():

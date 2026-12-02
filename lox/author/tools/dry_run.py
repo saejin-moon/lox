@@ -1,6 +1,6 @@
 """
 Peer-focused live NetHack `dry_run_policy` verification:
-1. AST + sandbox validation, cross-module signature checks, Pyright type check
+1. AST + sandbox validation and cross-module signature checks
 2. Single-seed smoke check + behavioral critic (with preserved `smoke_steps`)
 3. Mid-game failure & deep-frontier replays + claimed-deficit TRIGGER_MISS check
 4. Optional `prompt_torture` scenario gate & Paired CRN Micro-Pilot
@@ -23,10 +23,8 @@ from lox.lang.bundle import strip_code_fences
 from lox.lang.compiler import compile_policy_package
 from lox.lang.validator import (
     audit_policy_ast_hygiene,
-    check_evolve_block_bounds,
     is_ast_equivalent,
     normalize_skill_key,
-    run_pyright_on_package,
     splice_functions_into_policy,
     validate_cross_module_contracts,
 )
@@ -338,14 +336,28 @@ def execute_dry_run_policy(
             for prev_k, prev_v in registry.last_passed_skills.items():
                 if prev_v:
                     cand_skills[prev_k] = prev_v
+
+        def _unwrap_skill_src(raw_text: str, target_key: str) -> dict[str, str]:
+            """Unwraps accidental `<skill_code>` XML tags passed inside `skill_code` or `skills[k]`."""
+            txt = str(raw_text or "")
+            if "<skill_code" in txt or "<policy_code" in txt:
+                _, extracted = unpack_xml_bundle(txt)
+                if extracted:
+                    return {
+                        normalize_skill_key(ek): ev
+                        for ek, ev in extracted.items()
+                        if normalize_skill_key(ek)
+                    }
+            return {target_key: strip_code_fences(txt)}
+
         if isinstance(skills, dict):
             for k, v in skills.items():
                 clean_k = normalize_skill_key(str(k or ""))
                 if clean_k and str(v or "").strip():
-                    cleaned_v = strip_code_fences(str(v))
-                    cand_skills[clean_k] = merge_skill_module_update(
-                        cand_skills.get(clean_k, ""), cleaned_v
-                    )
+                    for uk, uv in _unwrap_skill_src(str(v), clean_k).items():
+                        cand_skills[uk] = merge_skill_module_update(
+                            cand_skills.get(uk, ""), uv
+                        )
         for k, v in bundle_skills.items():
             clean_bk = normalize_skill_key(str(k or ""))
             if clean_bk:
@@ -355,10 +367,10 @@ def execute_dry_run_policy(
         if skill_name and skill_code:
             clean_sn = normalize_skill_key(str(skill_name))
             if clean_sn:
-                cleaned_sc = strip_code_fences(str(skill_code))
-                cand_skills[clean_sn] = merge_skill_module_update(
-                    cand_skills.get(clean_sn, ""), cleaned_sc
-                )
+                for uk, uv in _unwrap_skill_src(str(skill_code), clean_sn).items():
+                    cand_skills[uk] = merge_skill_module_update(
+                        cand_skills.get(uk, ""), uv
+                    )
     except Exception as exc:
         registry.last_dry_run_diag = f"{type(exc).__name__}: {exc}"
         return (
@@ -420,43 +432,8 @@ def execute_dry_run_policy(
                 "NOOP_DIFF",
             )
 
-        scaffold_ref = registry.swarm_scaffold_code or registry.current_policy_code
-        if (
-            registry.mode == "SWARM_PEER"
-            and scaffold_ref.strip()
-            and "#EVOLVE-BLOCK" in scaffold_ref.upper()
-        ):
-            eb_err = check_evolve_block_bounds(scaffold_ref, spliced_policy)
-            if eb_err:
-                return (f"Evolve-Block Guard Error:\n{eb_err}", "COMPILE_ERROR")
-
         compiled = compile_policy_package(spliced_policy, "", skills=cand_skills)
         validate_cross_module_contracts(spliced_policy, cand_skills)
-        pyright_key = (
-            spliced_policy,
-            tuple((str(k), str(v)) for k, v in sorted(cand_skills.items())),
-        )
-        pyright_cache = getattr(registry, "_pyright_pkg_cache", None)
-        if isinstance(pyright_cache, dict) and pyright_key in pyright_cache:
-            pyright_errs = pyright_cache[pyright_key]
-        else:
-            pyright_errs = run_pyright_on_package(spliced_policy, cand_skills)
-            try:
-                if not isinstance(pyright_cache, dict):
-                    pyright_cache = {}
-                    registry._pyright_pkg_cache = pyright_cache
-                if len(pyright_cache) >= 8:
-                    pyright_cache.clear()
-                pyright_cache[pyright_key] = pyright_errs
-            except Exception:
-                pass
-        if pyright_errs:
-            registry.last_dry_run_diag = "PYRIGHT: " + " | ".join(pyright_errs[:4])
-            return (
-                "Type / Contract Validation Error (pyright):\n"
-                + "\n".join(f"- {e}" for e in pyright_errs),
-                "COMPILE_ERROR",
-            )
     except Exception as exc:
         registry.last_dry_run_diag = f"{type(exc).__name__}: {exc}"
         return (
@@ -589,12 +566,6 @@ def execute_dry_run_policy(
         fn_summary = ", ".join(f"{k}:{v}" for k, v in runner.tracer.fn_calls.items())
         act_counts = ", ".join(
             f"{k}:{v}" for k, v in Counter(raw_act_names).most_common(6)
-        )
-        params_summary = (
-            ", ".join(
-                f"{k}={v.value}" for k, v in runner.tracer.registered_params.items()
-            )
-            or "none"
         )
         sample_acts = " -> ".join(actions_taken[:10])
 
@@ -783,7 +754,6 @@ def execute_dry_run_policy(
             f"- Final State: Dlvl={disp_state.depth}, Pos=({disp_state.y},{disp_state.x}), UniqueTiles={len(unique_positions)}, HP={disp_state.hp}/{disp_state.max_hp}, Turn={disp_state.turn}{status_suffix}\n"
             f"- Functions Called: {{{fn_summary}}}\n"
             f"- Action Breakdown: {{{act_counts}}}\n"
-            f"- Registered Params: {{{params_summary}}}\n"
             f"- First 10 Actions: {sample_acts}{replay_checks_block}{warn_block}{micro_pilot_block}",
             f"PASSED ({smoke_steps} steps)",
         )

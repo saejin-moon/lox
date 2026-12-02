@@ -30,7 +30,7 @@ class Policy:
     def __init__(self):
         self.visited = set()
         self.history = deque(maxlen=10)
-        self.flee_hp = self.param("flee_hp", 0.30, 0.10, 0.70)
+        self.flee_hp = 0.30
 
     def combat(self, state):
         for m in state.visible_monsters():
@@ -66,20 +66,18 @@ class Policy:
     harness = NetHackHarness(max_steps=50)
     try:
         st = harness.reset(seed=101)
-        runner = compiled.create_runner(param_overrides={"flee_hp": 0.45})
+        runner = compiled.create_runner()
         for _ in range(10):
             act, active_fn = runner.next_action(st)
             st, done, _ = harness.step(act)
             if done:
                 break
 
-        # Verify ExecutionTracer tracked function calls, active turns, and tunable parameters
+        # Verify ExecutionTracer tracked function calls and active turns
         assert runner.tracer.call_counts.get("run", 0) == 1
         assert runner.tracer.call_counts.get("combat", 0) >= 1
         assert runner.tracer.call_counts.get("helper_score", 0) >= 1
         assert runner.tracer.active_turns.get("combat", 0) >= 1
-        assert "flee_hp" in runner.tracer.registered_params
-        assert runner.tracer.registered_params["flee_hp"]["value"] == 0.45
     finally:
         harness.close()
 

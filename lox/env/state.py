@@ -22,6 +22,7 @@ from lox.env.types import (
     _CORPSE_MON_BY_GLYPH,
     _FLOOR_GLYPH_FLAGS_LUT,
     _HAS_RUST_FLOOR_MEM,
+    _IS_ALTAR_GLYPH_LUT,
     _IS_BODY_LUT,
     _IS_BOULDER_GLYPH_LUT,
     _IS_CLOSED_DOOR_GLYPH_LUT,
@@ -29,6 +30,7 @@ from lox.env.types import (
     _IS_DOORWAY_GLYPH_LUT,
     _IS_DRAWBRIDGE_GLYPH_LUT,
     _IS_EXIT_CMAP_LUT,
+    _IS_FOUNTAIN_GLYPH_LUT,
     _IS_HAZARD_CMAP_LUT,
     _IS_ICE_GLYPH_LUT,
     _IS_IRON_BARS_OR_TREE_LUT,
@@ -40,6 +42,9 @@ from lox.env.types import (
     _IS_PASSABLE_CMAP_LUT,
     _IS_PET_LUT,
     _IS_PORTAL_GLYPH_LUT,
+    _IS_STAIRS_DOWN_GLYPH_LUT,
+    _IS_STAIRS_UP_GLYPH_LUT,
+    _IS_STATUE_LUT,
     _IS_SWALLOW_LUT,
     _IS_TRAP_LUT,
     _IS_WALL_GLYPH_LUT,
@@ -56,6 +61,7 @@ from lox.env.types import (
     _OBJ_INFO_BY_NAME,
     _OCLASS_NAMES,
     _OCLASS_TO_CHAR,
+    _STATUE_MON_BY_GLYPH,
     _TRAP_NAME_BY_GLYPH,
     InventoryItem,
     MonsterInfo,
@@ -108,8 +114,6 @@ class GameState:
         "_objects_cache",
         "_tty_text_cache",
         "_tty_lines_cache",
-        "_glyphs_list_cache",
-        "_chars_list_cache",
         "_trap_mask_cache",
         "_trap_grid_cache",
         "_stairs_down_positions_cache",
@@ -248,8 +252,6 @@ class GameState:
         self._objects_cache: list[VisibleObject] | None = None
         self._tty_text_cache: str | None = None
         self._tty_lines_cache: list[str] | None = None
-        self._glyphs_list_cache: list[list[int]] | None = None
-        self._chars_list_cache: list[list[int]] | None = None
         self._trap_mask_cache: np.ndarray | None = None
         self._trap_grid_cache: list[list[bool]] | None = None
         self._stairs_down_positions_cache: list[tuple[int, int]] | None = None
@@ -521,15 +523,9 @@ class GameState:
 
     # --- Screen & NLE C Table Queries ---
     def _glyph_int(self, y: int, x: int) -> int:
-        gl = self._glyphs_list_cache
-        if gl is not None:
-            return gl[y][x]
         return int(self.glyphs[y, x])
 
     def _char_int(self, y: int, x: int) -> int:
-        cl = self._chars_list_cache
-        if cl is not None:
-            return cl[y][x]
         return int(self.chars[y, x])
 
     def char_at(self, y: int, x: int) -> str:
@@ -598,20 +594,27 @@ class GameState:
         if not name:
             return None
         s = name.lower().strip()
-        for prefix in (
-            "a ",
-            "an ",
-            "the ",
-            "blessed ",
-            "uncursed ",
-            "cursed ",
-            "partly eaten ",
-            "corpse of a ",
-            "corpse of an ",
-            "corpse of ",
-        ):
-            if s.startswith(prefix):
-                s = s[len(prefix) :].strip()
+        changed = True
+        while changed and s:
+            changed = False
+            for prefix in (
+                "a ",
+                "an ",
+                "the ",
+                "blessed ",
+                "uncursed ",
+                "cursed ",
+                "partly eaten ",
+                "corpse of a ",
+                "corpse of an ",
+                "corpse of ",
+                "statue of a ",
+                "statue of an ",
+                "statue of ",
+            ):
+                if s.startswith(prefix):
+                    s = s[len(prefix) :].strip()
+                    changed = True
         if s.endswith(" corpse"):
             s = s[:-7].strip()
         elif s.endswith(" corpses") and len(s) > 8:
@@ -684,14 +687,15 @@ class GameState:
                 elif rem_c == ord("."):
                     return "floor of a room"
             c = int(self.chars[y, x])
-            if c == ord("+"):
-                return "closed door"
-            if c in (ord("-"), ord("|")) and self.is_cmap_glyph(g):
-                return "open door"
-            if c == ord(">"):
-                return "staircase down"
-            if c == ord("<"):
-                return "staircase up"
+            if self.is_cmap_glyph(g):
+                if c == ord("+"):
+                    return "closed door"
+                if c in (ord("-"), ord("|")):
+                    return "open door"
+                if c == ord(">"):
+                    return "staircase down"
+                if c == ord("<"):
+                    return "staircase up"
             return _CHAR_LUT[c] if c < 256 else " "
         return " "
 
@@ -756,20 +760,36 @@ class GameState:
                     doors.append((ny, nx))
         return doors
 
+    def _closed_door_mask(self) -> np.ndarray:
+        """Boolean (H, W) mask of visible or remembered closed doors gated on C glyph LUTs."""
+        g = self.glyphs
+        clipped = np.clip(g, 0, _MAX_GLYPH - 1)
+        mask = _IS_CLOSED_DOOR_GLYPH_LUT[clipped] & (g >= 0) & (g < _MAX_GLYPH)
+        if self.mem is not None:
+            fl = self.mem.current_floor
+            rg = fl.remembered_glyphs
+            if rg.shape == g.shape:
+                rg_clip = np.clip(rg, 0, _MAX_GLYPH - 1)
+                mask = mask | (
+                    _IS_CLOSED_DOOR_GLYPH_LUT[rg_clip] & (rg > 0) & (rg < _MAX_GLYPH)
+                )
+        return np.ascontiguousarray(mask, dtype=np.bool_)
+
     def unexplored_frontier_mask(
         self,
         passable_mask: np.ndarray | None = None,
         include_doors: bool = True,
     ) -> np.ndarray:
         """
-        Returns boolean (H, W) mask of passable known tiles bordering unvisited walkable
-        tiles (or closed doors `'+'` when `include_doors=True`).
+        Returns boolean (H, W) mask of passable known tiles bordering unseen tiles
+        (or true closed doors when `include_doors=True`, gated on C glyph LUTs).
         """
         pm = passable_mask if passable_mask is not None else self.passable_mask
         h, w = pm.shape
         if self.mem is None or self.mem.current_floor.visited.shape != pm.shape:
             return pm.copy()
         fl = self.mem.current_floor
+        closed_doors = self._closed_door_mask() if include_doors else None
         if (
             _HAS_RUST_FLOOR_MEM
             and fl.visited.flags.c_contiguous
@@ -777,15 +797,24 @@ class GameState:
             and pm.flags.c_contiguous
             and fl.remembered_chars.dtype == np.uint8
             and fl.remembered_chars.flags.c_contiguous
+            and (closed_doors is None or closed_doors.shape == pm.shape)
         ):
             return lox_core.fast_unexplored_frontier_mask(
-                fl.visited, pm, fl.remembered_chars, bool(include_doors)
+                fl.visited,
+                pm,
+                fl.remembered_chars,
+                bool(include_doors),
+                closed_doors,
             )
-        unvisited_walkable = pm & (~fl.visited)
-        boundary = unvisited_walkable.copy()
-        neighbor_targets = unvisited_walkable.copy()
-        if include_doors:
-            neighbor_targets |= fl.remembered_chars == ord("+")
+        rc = fl.remembered_chars
+        neighbor_targets = (rc == 0) | (rc == ord(" "))
+        if (
+            include_doors
+            and closed_doors is not None
+            and closed_doors.shape == pm.shape
+        ):
+            neighbor_targets = neighbor_targets | closed_doors
+        boundary = np.zeros((h, w), dtype=np.bool_)
         for dy in (-1, 0, 1):
             for dx in (-1, 0, 1):
                 if dy == 0 and dx == 0:
@@ -819,58 +848,49 @@ class GameState:
         return self.terrain_at(y, x)
 
     def is_closed_door(self, y: int, x: int) -> bool:
-        return self.char_at(y, x) == "+" or self.terrain_at(y, x) == "closed door"
+        if not (0 <= y < self.glyphs.shape[0] and 0 <= x < self.glyphs.shape[1]):
+            return False
+        eg = self._effective_cmap_glyph(y, x)
+        if 0 <= eg < _MAX_GLYPH and _IS_CLOSED_DOOR_GLYPH_LUT[eg]:
+            return True
+        return self.terrain_at(y, x) == "closed door"
 
     def is_open_door(self, y: int, x: int) -> bool:
         return self.terrain_at(y, x) in ("open door", "doorway")
 
     def is_stairs_down(self, y: int, x: int) -> bool:
-        if self.char_at(y, x) == ">" or "staircase down" in self.terrain_at(y, x):
+        if not (0 <= y < self.glyphs.shape[0] and 0 <= x < self.glyphs.shape[1]):
+            return False
+        if y == self.y and x == self.x and getattr(self, "is_on_stairs_down", False):
             return True
-        if (
-            self.mem is not None
-            and 0 <= y < self.mem.remembered_chars.shape[0]
-            and 0 <= x < self.mem.remembered_chars.shape[1]
-            and self.mem.remembered_chars[y, x] == ord(">")
-        ):
+        eg = self._effective_cmap_glyph(y, x)
+        if 0 <= eg < _MAX_GLYPH and _IS_STAIRS_DOWN_GLYPH_LUT[eg]:
             return True
-        return False
+        return "staircase down" in self.terrain_at(y, x)
 
     def is_stairs_up(self, y: int, x: int) -> bool:
-        if self.char_at(y, x) == "<" or "staircase up" in self.terrain_at(y, x):
+        if not (0 <= y < self.glyphs.shape[0] and 0 <= x < self.glyphs.shape[1]):
+            return False
+        eg = self._effective_cmap_glyph(y, x)
+        if 0 <= eg < _MAX_GLYPH and _IS_STAIRS_UP_GLYPH_LUT[eg]:
             return True
-        if (
-            self.mem is not None
-            and 0 <= y < self.mem.remembered_chars.shape[0]
-            and 0 <= x < self.mem.remembered_chars.shape[1]
-            and self.mem.remembered_chars[y, x] == ord("<")
-        ):
-            return True
-        return False
+        return "staircase up" in self.terrain_at(y, x)
 
     def is_altar(self, y: int, x: int) -> bool:
-        if self.char_at(y, x) == "_" or self.terrain_at(y, x) == "altar":
+        if not (0 <= y < self.glyphs.shape[0] and 0 <= x < self.glyphs.shape[1]):
+            return False
+        eg = self._effective_cmap_glyph(y, x)
+        if 0 <= eg < _MAX_GLYPH and _IS_ALTAR_GLYPH_LUT[eg]:
             return True
-        if (
-            self.mem is not None
-            and 0 <= y < self.mem.remembered_chars.shape[0]
-            and 0 <= x < self.mem.remembered_chars.shape[1]
-            and self.mem.remembered_chars[y, x] == ord("_")
-        ):
-            return True
-        return False
+        return self.terrain_at(y, x) == "altar"
 
     def is_fountain(self, y: int, x: int) -> bool:
-        if self.char_at(y, x) == "{" or self.terrain_at(y, x) == "fountain":
+        if not (0 <= y < self.glyphs.shape[0] and 0 <= x < self.glyphs.shape[1]):
+            return False
+        eg = self._effective_cmap_glyph(y, x)
+        if 0 <= eg < _MAX_GLYPH and _IS_FOUNTAIN_GLYPH_LUT[eg]:
             return True
-        if (
-            self.mem is not None
-            and 0 <= y < self.mem.remembered_chars.shape[0]
-            and 0 <= x < self.mem.remembered_chars.shape[1]
-            and self.mem.remembered_chars[y, x] == ord("{")
-        ):
-            return True
-        return False
+        return self.terrain_at(y, x) == "fountain"
 
     def is_sink(self, y: int, x: int) -> bool:
         return self.terrain_at(y, x) == "sink"
@@ -884,14 +904,17 @@ class GameState:
             return grid[y][x]
         return False
 
-    def _feature_positions(
-        self, char_ord: int, include_self_on_down: bool = False
+    def _feature_positions_by_lut(
+        self, lut: np.ndarray, include_self_on_down: bool = False
     ) -> list[tuple[int, int]]:
-        mask = self.chars == char_ord
+        g = self.glyphs
+        clipped = np.clip(g, 0, _MAX_GLYPH - 1)
+        mask = lut[clipped] & (g >= 0) & (g < _MAX_GLYPH)
         if self.mem is not None:
-            rem_c = self.mem.current_floor.remembered_chars
-            if rem_c.shape == self.chars.shape:
-                mask = mask | (rem_c == char_ord)
+            rg = self.mem.current_floor.remembered_glyphs
+            if rg.shape == g.shape:
+                rg_clip = np.clip(rg, 0, _MAX_GLYPH - 1)
+                mask = mask | (lut[rg_clip] & (rg > 0) & (rg < _MAX_GLYPH))
         ys, xs = np.where(mask)
         coords = list(zip(ys.tolist(), xs.tolist()))
         if (
@@ -907,7 +930,9 @@ class GameState:
         """All visible or remembered staircase-down coordinates on the current floor."""
         cached = self._stairs_down_positions_cache
         if cached is None:
-            cached = self._feature_positions(ord(">"), include_self_on_down=True)
+            cached = self._feature_positions_by_lut(
+                _IS_STAIRS_DOWN_GLYPH_LUT, include_self_on_down=True
+            )
             self._stairs_down_positions_cache = cached
         return cached
 
@@ -916,7 +941,7 @@ class GameState:
         """All visible or remembered staircase-up coordinates on the current floor."""
         cached = self._stairs_up_positions_cache
         if cached is None:
-            cached = self._feature_positions(ord("<"))
+            cached = self._feature_positions_by_lut(_IS_STAIRS_UP_GLYPH_LUT)
             self._stairs_up_positions_cache = cached
         return cached
 
@@ -925,7 +950,7 @@ class GameState:
         """All visible or remembered altar coordinates on the current floor."""
         cached = self._altar_positions_cache
         if cached is None:
-            cached = self._feature_positions(ord("_"))
+            cached = self._feature_positions_by_lut(_IS_ALTAR_GLYPH_LUT)
             self._altar_positions_cache = cached
         return cached
 
@@ -934,7 +959,7 @@ class GameState:
         """All visible or remembered fountain coordinates on the current floor."""
         cached = self._fountain_positions_cache
         if cached is None:
-            cached = self._feature_positions(ord("{"))
+            cached = self._feature_positions_by_lut(_IS_FOUNTAIN_GLYPH_LUT)
             self._fountain_positions_cache = cached
         return cached
 
@@ -1277,10 +1302,14 @@ class GameState:
                 ch = _CHAR_LUT[c] if c < 256 else "?"
                 col = int(colors[yi, xi])
                 is_corpse = bool(_IS_BODY_LUT[g])
+                is_statue = bool(_IS_STATUE_LUT[g])
                 corpse_mon = _CORPSE_MON_BY_GLYPH[g] if is_corpse else None
+                statue_mon = _STATUE_MON_BY_GLYPH[g] if is_statue else None
                 o_info = _OBJ_INFO_BY_GLYPH[g]
                 if is_corpse and corpse_mon:
                     name = f"corpse of {corpse_mon.name}"
+                elif is_statue and statue_mon:
+                    name = f"statue of {statue_mon.name}"
                 elif o_info and o_info.name:
                     name = o_info.name
                 else:

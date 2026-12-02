@@ -6,7 +6,6 @@ from lox.db.schema import (
     init_db,
 )
 from lox.db.summarizer import (
-    build_batch_contrast_digest,
     compute_function_stats,
     mark_outlier_good_runs,
     summarize_episode_ticks,
@@ -15,7 +14,6 @@ from lox.db.summarizer import (
 __all__ = [
     "BatchDatabaseLogger",
     "DEFAULT_DB_PATH",
-    "build_batch_contrast_digest",
     "compute_function_stats",
     "connect_db",
     "get_schema_markdown",

@@ -413,7 +413,7 @@ class DBToolsMixin:
         low_no_literals = strip_sql_comments_and_literals(clean).lower()
         if self.generation == 1 and self._campaign_tables_empty():
             forbidden_gen1 = re.search(
-                r"\b(?:from|join)\s+(runs|ticks|batches|function_stats|policies|experiments|discoveries|champion_runs|champion_ticks|champion_function_stats|latest_pilot_runs|latest_pilot_ticks)\b",
+                r"\b(?:from|join)\s+(runs|ticks|batches|function_stats|policies|experiments|discoveries|champion_runs|champion_ticks|champion_function_stats)\b",
                 low_no_literals,
             )
             if forbidden_gen1:

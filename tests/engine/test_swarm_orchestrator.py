@@ -366,12 +366,9 @@ def test_swarm_orchestrator_permission_error_fast_fail_and_all_peer_crash_abort(
 
 
 def test_skill_aware_refactor_thresholds_split_merge_and_swarm_refactor_slot(tmp_path):
-    import json
 
     from lox.author.tools import merge_skill_module_update
     from lox.db.schema import init_db
-    from lox.engine.swarm_orchestrator import SwarmCampaignOrchestrator
-    from lox.lang.modularize import maybe_auto_modularize
 
     # 1. DeficitAnalyzer flags skill bloat at >=250 / >=300 LOC
     dbp = str(tmp_path / "refactor_thresh.duckdb")
@@ -389,15 +386,13 @@ def test_skill_aware_refactor_thresholds_split_merge_and_swarm_refactor_slot(tmp
     assert rep.bloat_warning is True
     assert any("exploration" in note for note in rep.skill_bloat_notes)
 
-    # 3. merge_skill_module_update preserves intentional split introducing a new skills.* import
+    # 2. merge_skill_module_update preserves intentional split introducing a new skills.* import
     split_parent = "from skills.exploration_nav import h_0\ndef h_1():\n    return 1\n"
     merged = merge_skill_module_update(bloated_skill, split_parent)
     assert "from skills.exploration_nav import h_0" in merged
     assert "def h_150" not in merged
 
-    # 4. Option A: maybe_auto_modularize deterministically splits a bloated skill >= 450 LOC
-    ws = tmp_path / "ws_ref"
-    (ws / "skills").mkdir(parents=True, exist_ok=True)
+    # 3. validate_cross_module_contracts & dry_run_policy accept facade re-exports (e.g. from split skills)
     skill_pol = (
         "import skills.exploration as exploration\n"
         "from lox.env.actions import Action\n"
@@ -405,78 +400,18 @@ def test_skill_aware_refactor_thresholds_split_merge_and_swarm_refactor_slot(tmp
         "    def step(self, state):\n"
         "        return exploration.search_step(state) or exploration.explore_step(state) or Action.E\n"
     )
-    bloated_real_skill = (
-        "from lox.env.actions import Action\n"
-        "STEP_CONST = 1\n\n"
-        "def _shared_ok(state):\n"
-        "    return state.hp >= STEP_CONST\n\n"
-        + "\n".join(
-            f"def _pad_a_{i}():\n    return {i if i == 0 else f'_pad_a_{i - 1}()'}\n"
-            for i in range(120)
-        )
-        + "\n".join(
-            f"def _pad_b_{i}():\n    return {i if i == 0 else f'_pad_b_{i - 1}()'}\n"
-            for i in range(120)
-        )
-        + "def search_step(state):\n"
-        "    if _shared_ok(state) and _pad_a_119() >= 0 and state.step_count % 2 == 0:\n"
-        "        return Action.SEARCH\n"
-        "    return None\n\n"
-        "def explore_step(state):\n"
-        "    if _shared_ok(state) and _pad_b_119() >= 0:\n"
-        "        return Action.E\n"
-        "    return None\n"
-    )
-    changed, _new_pol, new_skills, mod_msg = maybe_auto_modularize(
-        skill_pol,
-        {"exploration": bloated_real_skill},
-        verify_seeds=[1000, 1001],
-        verify_steps=40,
-    )
-    assert changed is True, mod_msg
-    assert len(new_skills["exploration"].splitlines()) < 30
-    assert len(new_skills) >= 3
-    assert "skill/exploration" in mod_msg
-
-    # 5. SwarmCampaignOrchestrator applies Option A bit-identical skill split on disk & DuckDB
-    (ws / "policy.py").write_text(skill_pol, encoding="utf-8")
-    (ws / "skills" / "exploration.py").write_text(bloated_real_skill, encoding="utf-8")
-    orch = SwarmCampaignOrchestrator(
-        db_path=dbp,
-        workspace_dir=str(ws),
-        frontier_dir=str(tmp_path / "fr_ref"),
-        provider="mock",
-        num_workers=2,
-        eval_workers=2,
-        seeds_per_batch=2,
-    )
-    try:
-        res = orch.run_generation(16)
-        assert res["promoted"] is False
-        disk_skills = {
-            str(p.relative_to(ws / "skills"))
-            .removesuffix(".py")
-            .replace("\\", "/"): p.read_text(encoding="utf-8")
-            for p in (ws / "skills").rglob("*.py")
-            if p.name != "__init__.py"
-        }
-        assert len(disk_skills) >= 2
-        assert "exploration/core" in disk_skills
-        assert len(disk_skills["exploration/core"].splitlines()) < len(
-            bloated_real_skill.splitlines()
-        )
-        con = connect_db(dbp, read_only=True)
-        try:
-            row = con.execute(
-                "SELECT skills_json FROM policies WHERE generation=16"
-            ).fetchone()
-            assert row is not None and len(json.loads(row[0])) == len(disk_skills)
-        finally:
-            con.close()
-    finally:
-        orch.close()
-
-    # 6. validate_cross_module_contracts & dry_run_policy accept facade re-exports (e.g. from split skills)
+    new_skills = {
+        "exploration": (
+            "from skills.exploration_sub import search_step, explore_step\n"
+        ),
+        "exploration_sub": (
+            "from lox.env.actions import Action\n"
+            "def search_step(state):\n"
+            "    return Action.SEARCH if state.step_count % 2 == 0 else None\n"
+            "def explore_step(state):\n"
+            "    return Action.E\n"
+        ),
+    }
 
     facade_skills = {
         **new_skills,

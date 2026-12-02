@@ -328,8 +328,8 @@ class Policy:
 def test_merge_and_splice_dataclass_skill_no_corruption():
     from lox.lang.starter import build_clean_option_a_starter
     from lox.lang.validator import (
-        run_pyright_on_package,
         splice_functions_into_policy,
+        validate_cross_module_contracts,
     )
 
     existing = '''"""Explore goal."""
@@ -404,7 +404,7 @@ def _explore_step(state, ws):
     pol, base_skills = build_clean_option_a_starter()
     base_skills["goals/explore"] = full_rewrite
     pol2 = "import skills.goals.explore  # noqa: F401\n" + pol
-    assert run_pyright_on_package(pol2, skills=base_skills) == []
+    validate_cross_module_contracts(pol2, base_skills)
 
 
 def test_topological_skill_import_order_before_shared():

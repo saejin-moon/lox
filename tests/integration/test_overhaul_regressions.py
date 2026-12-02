@@ -20,7 +20,6 @@ from lox.db.theories import TheoryDocumentStore
 from lox.engine.hypothesis import (
     progression_metric,
 )
-from lox.engine.map_elites import MAPElitesArchive
 from lox.engine.swarm_referee import SwarmReferee
 from lox.env import get_adapter
 from lox.env.actions import Action
@@ -28,12 +27,9 @@ from lox.env.harness import NetHackHarness
 from lox.lang.compiler import compile_policy_and_macros, compile_policy_package
 from lox.lang.validator import (
     PolicyValidationError,
-    check_evolve_block_bounds,
-    run_pyright_on_package,
     validate_cross_module_contracts,
 )
 from lox.runner.pool import PersistentEvalPool
-from lox.ui.console import ConsoleUI
 
 
 def test_phase3_unified_duckdb_prefix_cache_tier1_and_multiseed_smoke(tmp_path):
@@ -247,9 +243,7 @@ def test_pass4_codebase_bottleneck_fixes(tmp_path: Path) -> None:
         """
     )
     champ_count = con.execute("SELECT COUNT(*) FROM champion_runs").fetchone()[0]
-    pilot_count = con.execute("SELECT COUNT(*) FROM latest_pilot_runs").fetchone()[0]
     assert champ_count == 1
-    assert pilot_count == 1
     con.close()
 
     tools = AuthorToolRegistry(db_path=db_path)
@@ -263,19 +257,13 @@ def test_pass4_codebase_bottleneck_fixes(tmp_path: Path) -> None:
     i_out, _ = tools.query_item("food ration")
     assert "food" in i_out.lower()
 
-    # 2. Expert Ticks Deep Depths Population
-    res = ingest_expert_runs_into_duckdb(db_path=db_path, max_ascensions=3, force=True)
-    assert res["expert_runs"] >= 3
+    # 2. Verify ingest_expert_runs_into_duckdb writes ZERO synthetic expert_ticks
+    res = ingest_expert_runs_into_duckdb(db_path=db_path, max_ascensions=0, force=True)
+    assert isinstance(res["expert_runs"], int)
     con = connect_db(db_path, read_only=True)
-    deep_ticks = con.execute(
-        "SELECT COUNT(*) FROM expert_ticks WHERE depth >= 2"
-    ).fetchone()[0]
-    jackal_ticks = con.execute(
-        "SELECT COUNT(*) FROM expert_ticks WHERE message ILIKE '%jackal%'"
-    ).fetchone()[0]
+    synth_ticks = con.execute("SELECT COUNT(*) FROM expert_ticks").fetchone()[0]
     con.close()
-    assert deep_ticks > 0
-    assert jackal_ticks > 0
+    assert synth_ticks == 0
 
     # 3. WorldMemory Open-Door Normalization, door_mask & Diagonal Doorway Avoidance
     mem = WorldMemory()
@@ -570,24 +558,7 @@ class Policy:
     assert "class Policy:" in doc_text
     assert topic_tag == "policy source"
 
-    # 6. ConsoleUI.hypothesis_box and BatchDatabaseLogger.save_experiment record
-    #    binding_constraint and verified_c_rule
-    c_ui = ConsoleUI(enabled=True)
-    c_ui.hypothesis_box(
-        {
-            "binding_constraint": "Hunger clock forces exploration",
-            "mechanism": "Eat corpses before descending",
-            "target_functions": ["eat"],
-        }
-    )
-    c_ui.hypothesis_box(
-        {
-            "verified_c_rule": "Doors cannot be entered diagonally",
-            "mechanism": "Orthogonal alignment",
-            "target_functions": ["move"],
-        }
-    )
-
+    # 6. BatchDatabaseLogger.save_experiment records binding_constraint and verified_c_rule
     db_logger = BatchDatabaseLogger(db_p)
     db_logger.save_experiment(
         experiment_id="exp_test_binding",
@@ -716,7 +687,6 @@ class Policy:
 
 def test_pass8_long_horizon_and_unattended_ops(tmp_path: Path) -> None:
     """Pass 8: Multi-Week Unattended Ascension & Deep-Horizon Scaling Architecture."""
-    from lox.db.shards import extract_shards_from_runs
     from lox.engine.reporting import (
         compute_adaptive_max_steps,
         write_status_report,
@@ -791,68 +761,7 @@ def test_pass8_long_horizon_and_unattended_ops(tmp_path: Path) -> None:
     finally:
         harness.close()
 
-    # 3. Shard Stratification & Deep Horizon (400 steps on Dlvl >= 5)
-    synthetic_runs = [
-        {
-            "run_id": "r_deep_10",
-            "seed": 101,
-            "max_depth": 10,
-            "depth": 10,
-            "steps": 200,
-            "turns": 200,
-            "action_bytes": b"k" * 200,
-            "milestones": {"depth_first_turn": {"10": 150}},
-            "end_reason": "killed_by_dragon",
-        },
-        {
-            "run_id": "r_deep_6",
-            "seed": 102,
-            "max_depth": 6,
-            "depth": 6,
-            "steps": 120,
-            "turns": 120,
-            "action_bytes": b"k" * 120,
-            "milestones": {"depth_first_turn": {"6": 90}},
-            "end_reason": "killed_by_soldier_ant",
-        },
-        {
-            "run_id": "r_shallow_3",
-            "seed": 103,
-            "max_depth": 3,
-            "depth": 3,
-            "steps": 60,
-            "turns": 60,
-            "action_bytes": b"k" * 60,
-            "milestones": {"depth_first_turn": {"3": 40}},
-            "end_reason": "killed_by_jackal",
-        },
-        {
-            "run_id": "r_shallow_1",
-            "seed": 104,
-            "max_depth": 1,
-            "depth": 1,
-            "steps": 30,
-            "turns": 30,
-            "action_bytes": b"k" * 30,
-            "milestones": {},
-            "end_reason": "killed_by_lichen",
-        },
-    ]
-    shards = extract_shards_from_runs(synthetic_runs, max_shards=20)
-    assert len(shards) >= 3
-    deep_shards = [
-        s for s in shards if s.depth_at_cut >= 5 and "floor_entry" in s.trigger_context
-    ]
-    shallow_shards = [
-        s for s in shards if s.depth_at_cut < 5 and "floor_entry" in s.trigger_context
-    ]
-    assert len(deep_shards) >= 1
-    for s in deep_shards:
-        assert s.post_replay_max_steps == 400
-    for s in shallow_shards:
-        assert s.post_replay_max_steps == 200
-
-    # 4. PolicyRunner Preemption on in_yn_prompt or critical hp
+    # 3. PolicyRunner Preemption on in_yn_prompt or critical hp
     pol_macro_src = """
 class Policy:
     def __init__(self):
@@ -907,10 +816,16 @@ class Policy:
         p90_depth=7.0,
         max_depth=9,
     )
-    discoveries = logger.get_recent_discoveries(limit=5)
-    assert len(discoveries) == 1
-    assert discoveries[0]["discovery_id"] == "disc_001"
-    assert discoveries[0]["verified_c_rule"] == "kicking breaks wooden doors"
+    con_d = connect_db(db_path, read_only=True)
+    try:
+        d_row = con_d.execute(
+            "SELECT discovery_id, verified_c_rule FROM discoveries WHERE discovery_id = 'disc_001'"
+        ).fetchone()
+        assert d_row is not None
+        assert d_row[0] == "disc_001"
+        assert d_row[1] == "kicking breaks wooden doors"
+    finally:
+        con_d.close()
 
     # Save failed experiment
     logger.save_experiment(
@@ -922,9 +837,15 @@ class Policy:
         hypothesis={"mechanism": "eat floating eye corpse"},
         verdict={"passed": False, "reason": "paralyzed forever"},
     )
-    failures = logger.get_recent_failed_experiments(limit=5)
-    assert len(failures) == 1
-    assert failures[0]["mechanism"] == "eat floating eye corpse"
+    con_e = connect_db(db_path, read_only=True)
+    try:
+        e_row = con_e.execute(
+            "SELECT mechanism FROM experiments WHERE experiment_id = 'exp_fail_01'"
+        ).fetchone()
+        assert e_row is not None
+        assert e_row[0] == "eat floating eye corpse"
+    finally:
+        con_e.close()
 
     # Prune telemetry
     logger.prune_old_telemetry(current_generation=25, keep_generations=20)
@@ -1186,8 +1107,8 @@ class Policy:
         pool.close()
 
 
-def test_phase2_pyright_contracts_evolve_block_tools_and_deficits(tmp_path):
-    # Cross-module & pyright catching real mistakes
+def test_phase2_contracts_tools_and_deficits(tmp_path):
+    # Cross-module contracts catching missing skill modules
     bad_pol = """from skills.missing_mod import helper
 class Policy:
     def run(self, state: GameState):
@@ -1195,9 +1116,6 @@ class Policy:
 """
     with pytest.raises(PolicyValidationError):
         validate_cross_module_contracts(bad_pol, skills={})
-
-    py_errs = run_pyright_on_package(bad_pol, skills={})
-    assert any("missing_mod" in e or "not_a_real_field" in e for e in py_errs)
 
     good_pol = """from lox.env.actions import Action
 
@@ -1208,14 +1126,7 @@ class Policy:
     def step(self, state):
         return step_wait(state) or Action.WAIT
 """
-    assert run_pyright_on_package(good_pol, skills={}) == []
-
-    # #EVOLVE-BLOCK bounds check
-    scaffold = "# keep\nX = 1\n# EVOLVE-BLOCK: core\ndef foo():\n    return 1\n# END-EVOLVE-BLOCK\n"
-    ok_cand = "# keep\nX = 1\n# EVOLVE-BLOCK: core\ndef foo():\n    return 2\n# END-EVOLVE-BLOCK\n"
-    bad_cand = "# changed\nX = 2\n# EVOLVE-BLOCK: core\ndef foo():\n    return 2\n# END-EVOLVE-BLOCK\n"
-    assert check_evolve_block_bounds(scaffold, ok_cand) is None
-    assert check_evolve_block_bounds(scaffold, bad_cand) is not None
+    validate_cross_module_contracts(good_pol, skills={})
 
     # Repo-intel tools + filtered SWARM_PEER tool schema
     db_path = str(tmp_path / "test_p2.duckdb")
@@ -1358,7 +1269,7 @@ class Policy:
     assert "TRIGGER_MISS WARNING" in diag_tm
 
 
-def test_phase3_metric_racing_pareto_stacking_and_caution_reseed():
+def test_phase3_metric_racing_and_pareto_stacking():
     adapter = get_adapter("nethack")
     r_sample = {
         "max_depth": 3,
@@ -1372,32 +1283,6 @@ def test_phase3_metric_racing_pareto_stacking_and_caution_reseed():
     assert pytest.approx(
         progression_metric(r_sample), rel=1e-6
     ) == adapter.progression_metric(r_sample)
-    # Caution reseed in MAP-Elites
-    arch = MAPElitesArchive()
-    arch.cells["a"] = type(
-        "E",
-        (),
-        {
-            "cell_id": "a",
-            "caution_bin": 0,
-            "fitness": 9.0,
-            "policy_code": "p1",
-            "skills": {},
-        },
-    )()  # type: ignore[assignment]
-    arch.cells["b"] = type(
-        "E",
-        (),
-        {
-            "cell_id": "b",
-            "caution_bin": 3,
-            "fitness": 4.0,
-            "policy_code": "p2",
-            "skills": {},
-        },
-    )()  # type: ignore[assignment]
-    picked = arch.sample_elite(strategy="caution")
-    assert picked is not None and picked.cell_id == "b"
 
     # Two-Stage Seed Racing + N-Way Sequential Greedy Stacking mock tournament
     base_pol = (
