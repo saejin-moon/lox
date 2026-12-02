@@ -20,11 +20,11 @@ from typing import Any
 
 from lox.author.parsing import safe_as_int
 from lox.author.tools_v2 import WorkspaceTools, render_trace_window
+from lox.core.checkpoints import decompress_blob
 from lox.core.records import RunRecord, compute_policy_hash, pack_step_offsets
 from lox.engine.counterfactual import run_paired_counterfactuals
 from lox.engine.evalue_gate import PolicySnapshot
 from lox.engine.frontier_store import CheckpointQuery, FrontierCheckpointStore
-from lox.engine.frontier_types import decompress_blob
 from lox.env.base import CheckpointAdapter, EnvHarness
 from lox.lang.compiler import compile_policy_package
 

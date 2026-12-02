@@ -10,7 +10,6 @@ from lox.lang.compiler import compile_policy_and_macros
 from lox.lang.instrument import PolicyLoopError
 from lox.lang.validator import (
     PolicyValidationError,
-    splice_functions_into_policy,
     validate_python_code,
 )
 
@@ -147,23 +146,6 @@ class Policy:
     finally:
         harness.close()
 
-    # 2. Verify that when a patch modifies `run` alongside a new specialist `pray_when_weak`,
-    # `splice_functions_into_policy` filters out root entrypoint `run` from `changed_names`.
-    patch_with_caller = """
-def pray_when_weak(self, state):
-    return Action.PRAY
-
-def run(self, state):
-    while True:
-        if state.hunger_state >= 3:
-            act = self.pray_when_weak(state)
-        else:
-            act = self.handle_combat(state)
-        state = yield act
-"""
-    _, changed_fns = splice_functions_into_policy(code, patch_with_caller)
-    assert changed_fns == ["pray_when_weak"]
-
 
 def test_subgenerator_skills_and_emergency_interrupt():
     code = """
@@ -239,33 +221,14 @@ goals.register_goal("explore", priority=10, trigger=lambda s, w: True, step=_exp
         assert fn == "explore._open_adjacent_door", fn
         assert runner.tracer.fn_calls.get("_is_blocked", 0) >= 1
         assert runner.tracer.fn_calls.get("explore._open_adjacent_door", 0) >= 1
-        # Verify compute_function_stats retains the unmasked sub-function for DuckDB `function_stats`
-        from lox.db.summarizer import compute_function_stats
-
-        fstats = compute_function_stats(
-            "b_test",
-            1,
-            [
-                {
-                    "triggered_functions": dict(runner.tracer.fn_calls),
-                    "fn_turns": dict(runner.tracer.fn_turns),
-                    "max_depth": 2,
-                    "is_outlier_good": True,
-                    "end_reason": "killed",
-                }
-            ],
-        )
-        fn_map = {row["function_name"]: row for row in fstats}
-        assert "explore._open_adjacent_door" in fn_map
-        assert fn_map["explore._open_adjacent_door"]["total_turns_active"] >= 1
+        assert runner.tracer.fn_turns.get("explore._open_adjacent_door", 0) >= 1
     finally:
         h.close()
 
 
-def test_guarded_range_256_fastpath_tracer_proxy_and_pool_end_reason():
-    """Verifies guarded_range n<=256 fast path, loop watchdog enforcement at 257+, read-only _TracerProxy, and PersistentEvalPool end-reason summarization."""
+def test_guarded_range_256_fastpath_and_tracer_proxy():
+    """Verifies guarded_range n<=256 fast path, loop watchdog enforcement at 257+, and read-only _TracerProxy."""
     from lox.lang.instrument import ExecutionTracer, _TracerProxy
-    from lox.runner.pool import _summarize_end_reason
 
     tracer = ExecutionTracer(max_loop_ticks=300)
     assert list(tracer.guarded_range(range(256))) == list(range(256))
@@ -279,8 +242,3 @@ def test_guarded_range_256_fastpath_tracer_proxy_and_pool_end_reason():
     assert callable(proxy.guarded_range)
     with pytest.raises(AttributeError):
         proxy.tick_loop = lambda: None  # type: ignore[misc]
-
-    long_msg = "x" * 160 + "| killed by a giant ant while paralyzed!"
-    summ = _summarize_end_reason(long_msg)
-    assert len(summ) <= 100
-    assert "giant ant" in summ

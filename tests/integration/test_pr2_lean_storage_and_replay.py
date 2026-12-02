@@ -156,14 +156,15 @@ class Policy:
     saved = store.save_cohort(records, cohort_id="dev_g1", generation=1)
     assert saved == 3
 
-    # Verify ZERO rows written to legacy `ticks` table
+    # Verify legacy `ticks` table does not exist in v2 and v2_runs holds 3 rows
     con = connect_db(db_path, read_only=True)
     try:
-        n_ticks = con.execute("SELECT COUNT(*) FROM ticks").fetchone()[0]
-        n_v2 = con.execute("SELECT COUNT(*) FROM v2_runs").fetchone()[0]
+        tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
+        n_v2_row = con.execute("SELECT COUNT(*) FROM v2_runs").fetchone()
+        n_v2 = int(n_v2_row[0]) if n_v2_row is not None else 0
     finally:
         con.close()
-    assert n_ticks == 0
+    assert "ticks" not in tables
     assert n_v2 == 3
 
     # Seed == 0 round-trip integrity

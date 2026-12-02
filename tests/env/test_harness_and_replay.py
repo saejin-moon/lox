@@ -6,8 +6,6 @@ import time
 
 import numpy as np
 
-from lox.author.tools import AuthorToolRegistry
-from lox.db.schema import init_db
 from lox.env.actions import (
     ACTION_BY_CHAR,
     DIR_DELTAS,
@@ -366,15 +364,14 @@ def test_world_memory_and_byte_replay() -> None:
         harness.close()
 
 
-def test_more_yn_collision_opt_in_menu_linger_and_hypothesis_summary(tmp_path):
+def test_more_yn_collision_and_menu_linger():
     import numpy as np
 
-    from lox.author.swarm_deficits import DeficitAnalyzer
     from lox.env.actions import Action
     from lox.env.harness import NetHackHarness, policy_handles_menus
     from lox.env.state import GameState
 
-    # 1. Opt-in menu linger detection
+    # 1. Menu linger detection helper
     assert policy_handles_menus("def step(self, s): return Action.WAIT", {}) is False
     assert policy_handles_menus("def step(self, s): return s.in_menu", {}) is True
     assert (
@@ -407,53 +404,6 @@ def test_more_yn_collision_opt_in_menu_linger_and_hypothesis_summary(tmp_path):
     raw[idx_tty][0, : len(banner)] = np.frombuffer(banner, dtype=np.uint8)
     collided = GameState(tuple(raw), obs_keys=obs_keys, obs_idx_map=idx_map)
     assert collided.in_yn_prompt is False
-
-    # 3. DeficitAnalyzer._populate_recent_attempts surfaces hypothesis/cluster over binding_constraint
-    dbp = str(tmp_path / "rec.duckdb")
-    con = init_db(dbp)
-    con.execute(
-        "INSERT INTO policies (policy_id, generation, mode, policy_code, avg_depth, max_depth, is_promoted) VALUES ('p1', 1, 'SWARM', 'class Policy: pass', 4.5, 9, TRUE)"
-    )
-    con.execute(
-        "INSERT INTO batches (batch_id, generation, mode, parent_policy_id, candidate_policy_id, episodes_recorded, episodes_discarded, avg_depth, max_depth, avg_score, hypothesis_passed) VALUES ('b1', 2, 'SWARM', 'p1', 'p2', 24, 0, 4.75, 11, 700.0, TRUE)"
-    )
-    con.execute(
-        "INSERT INTO synthesis_logs (log_id, generation, agent_role, turn_index, turn_type, hypothesis_yaml) VALUES ('s1', 2, 'peer_1', 3, 'SMOKE_CHECK', 'binding_constraint: long boilerplate\ncluster: slice_stalled\nhypothesis: H-fix-more-yn-loop')"
-    )
-    rep = DeficitAnalyzer(dbp).analyze(
-        generation=3, current_policy="class Policy: pass"
-    )
-    con.close()
-    assert rep.recent_attempts
-    assert "H-fix-more-yn-loop" in rep.recent_attempts[0]
-    assert "binding_constraint" not in rep.recent_attempts[0]
-
-    # 4. enforce_peer_research_gate requires at least 1 empirical lookup (query_db, query_wiki, or query_theories) before dry_run_policy
-
-    class _FakeTheories:
-        def search_theories(self, query, limit=6, doc_type=None):
-            return []
-
-    reg = AuthorToolRegistry(db_path=dbp)
-    reg.theories_store = _FakeTheories()
-    reg.configure_generation(generation=3, mode="SWARM_PEER")
-    reg.enforce_peer_research_gate = True
-    pol_code = (
-        "from lox.env.actions import Action\n"
-        "class Policy:\n"
-        "    def step(self, state):\n"
-        "        return Action.SEARCH\n"
-    )
-    msg_r1, st_r1 = reg.dry_run_policy(pol_code, seed=42, max_turns=15)
-    assert st_r1 == "RESEARCH_REQUIRED"
-    assert (
-        "query_db" in msg_r1 and "query_wiki" in msg_r1 and "query_theories" in msg_r1
-    )
-
-    # Running at least 1 empirical lookup (e.g. query_theories or query_db or query_wiki) unlocks dry_run_policy
-    reg.query_theories("armor equip")
-    _msg_r2, st_r2 = reg.dry_run_policy(pol_code, seed=42, max_turns=15)
-    assert st_r2 != "RESEARCH_REQUIRED"
 
 
 def test_world_memory_inv_sig_cache_and_terrain_sentinel_caches():

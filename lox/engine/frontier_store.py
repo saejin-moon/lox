@@ -17,14 +17,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from lox.analytics.unsupervised import HazardCliff
-from lox.core.records import RunRecord, unpack_step_offsets
-from lox.db.schema import DEFAULT_DB_PATH, connect_db, init_db
-from lox.engine.frontier_types import (
+from lox.core.checkpoints import (
     CheckpointPayload,
     CheckpointSource,
     FrontierCheckpoint,
     PayloadKind,
 )
+from lox.core.records import RunRecord, unpack_step_offsets
+from lox.db.schema import DEFAULT_DB_PATH, connect_db, init_db
 from lox.env.base import CheckpointAdapter
 
 _LOG = logging.getLogger(__name__)

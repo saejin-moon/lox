@@ -17,7 +17,26 @@ import httpx
 import pyarrow as pa
 
 from lox.db.schema import DEFAULT_DB_PATH, init_db
-from lox.db.summarizer import summarize_episode_ticks
+
+
+def _summarize_ttyrec_ticks(
+    ticks: list[dict[str, Any]],
+) -> tuple[str, str, dict[str, Any]]:
+    """Domain-agnostic summary digest & milestones dict for parsed expert ttyrec ticks."""
+    if not ticks:
+        return "0 steps", "", {"max_depth": 1, "turns": 0, "steps": 0}
+    max_d = max(int(t.get("depth", 1) or 1) for t in ticks)
+    first_t = int(ticks[0].get("turn", 0) or 0)
+    last_t = int(ticks[-1].get("turn", 0) or 0)
+    msgs: list[str] = []
+    for t in ticks:
+        m = str(t.get("message") or "").strip()
+        if m and (not msgs or msgs[-1] != m):
+            msgs.append(m)
+    digest = f"{len(ticks)} steps, turns {first_t}..{last_t}, max_depth={max_d}"
+    game_log = "\n".join(msgs[-40:])
+    return digest, game_log, {"max_depth": max_d, "turns": last_t, "steps": len(ticks)}
+
 
 NAO_XLOGFILE_URL = "https://alt.org/nethack/xlogfile.nh363"
 NAO_DUMPLOG_BASE = "https://alt.org/nethack/dumplog"
@@ -369,7 +388,7 @@ def parse_ttyrec_to_expert_run(
             }
         )
 
-    summary_digest, game_log, milestones = summarize_episode_ticks(ticks)
+    summary_digest, game_log, milestones = _summarize_ttyrec_ticks(ticks)
     last_t = ticks[-1] if ticks else {}
     max_d = max((t["depth"] for t in ticks), default=int(meta.get("maxlvl", 1)))
     run_row = {

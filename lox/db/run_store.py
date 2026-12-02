@@ -14,12 +14,12 @@ from typing import Any
 
 import pyarrow as pa
 
-from lox.author.tools.db_tools import (
+from lox.core.records import RunRecord
+from lox.db.schema import DEFAULT_DB_PATH, connect_db, init_db
+from lox.db.sql_guard import (
     strip_sql_comments_and_literals,
     validate_readonly_sql,
 )
-from lox.core.records import RunRecord
-from lox.db.schema import DEFAULT_DB_PATH, connect_db, init_db
 
 _LOG = logging.getLogger(__name__)
 

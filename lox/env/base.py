@@ -64,13 +64,6 @@ class BenchmarkAdapter(abc.ABC):
         """Instantiates a deterministic environment harness."""
         ...
 
-    @abc.abstractmethod
-    def progression_metric(self, run: dict[str, Any]) -> float:
-        """
-        Computes a continuous composite progression score for paired CRN evaluation.
-        """
-        ...
-
     def raw_progress_metrics(
         self, run: dict[str, Any]
     ) -> tuple[float, dict[str, float]]:
@@ -174,17 +167,6 @@ class BenchmarkAdapter(abc.ABC):
             return f"Smoke runtime error: {type(exc).__name__}: {exc}", {}
         finally:
             harness.close()
-
-    @abc.abstractmethod
-    def extract_milestones_and_stalls(
-        self,
-        ticks: list[dict[str, Any]],
-    ) -> tuple[str, str, dict[str, Any]]:
-        """
-        Domain-agnostic timeline and stall analysis.
-        Returns (summary_digest, game_log, stats_dict).
-        """
-        ...
 
     @abc.abstractmethod
     def get_api_docs(self) -> str:

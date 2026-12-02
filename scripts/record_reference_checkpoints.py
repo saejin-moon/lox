@@ -22,9 +22,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from lox.core.checkpoints import CheckpointPayload, compress_blob
 from lox.db.schema import DEFAULT_DB_PATH
 from lox.engine.frontier_store import FrontierCheckpointStore
-from lox.engine.frontier_types import CheckpointPayload, compress_blob
 from lox.engine.reference_recorder import ReferenceBankBuilder
 from lox.env.nethack.adapter import NetHackCheckpointAdapter
 from lox.lang.bundle import load_skills_dir

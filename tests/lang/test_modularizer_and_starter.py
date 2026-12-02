@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from lox.author.directives import prune_unused_skills
 from lox.env.actions import Action
 from lox.env.harness import NetHackHarness
 from lox.lang.compiler import compile_policy_package
@@ -68,8 +67,6 @@ goals.register_goal("explore_stub", priority=10, trigger=_trig, step=_step)
     pol2 = "import skills.goals.explore  # noqa: F401\n" + pol
     assert normalize_skill_key("skills.goals.explore") == "goals/explore"
     validate_cross_module_contracts(pol2, skills)
-    kept = prune_unused_skills(pol2, skills)
-    assert "goals/explore" in kept
 
     compiled2 = compile_policy_package(pol2, "", skills=skills)
     runner2 = compiled2.create_runner()

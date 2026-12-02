@@ -18,8 +18,8 @@ import math
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from lox.core.checkpoints import CheckpointPayload, FrontierCheckpoint
 from lox.engine.frontier_store import FrontierCheckpointStore
-from lox.engine.frontier_types import CheckpointPayload, FrontierCheckpoint
 from lox.env.base import CheckpointAdapter, EnvHarness
 
 _LOG = logging.getLogger(__name__)

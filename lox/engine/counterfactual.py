@@ -20,14 +20,14 @@ from typing import Any
 
 import numpy as np
 
-from lox.core.records import RunRecord, compute_policy_hash, pack_step_offsets
-from lox.db.run_store import RunStore
-from lox.engine.frontier_types import (
+from lox.core.checkpoints import (
     CheckpointPayload,
     CheckpointSource,
     FrontierCheckpoint,
     decompress_blob,
 )
+from lox.core.records import RunRecord, compute_policy_hash, pack_step_offsets
+from lox.db.run_store import RunStore
 from lox.env.base import CheckpointAdapter, EnvHarness
 from lox.env.state import GameState
 from lox.lang.compiler import CompiledPolicy, PolicyRunner

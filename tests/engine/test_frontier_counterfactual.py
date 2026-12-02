@@ -25,16 +25,16 @@ import numpy as np
 
 from lox.author.tools.frontier_tools import FrontierToolSurface
 from lox.author.tools_v2 import WorkspaceTools
+from lox.core.checkpoints import (
+    CheckpointPayload,
+    FrontierCheckpoint,
+    compress_blob,
+)
 from lox.db.run_store import RunStore
 from lox.db.schema import connect_db
 from lox.engine.counterfactual import run_paired_counterfactuals
 from lox.engine.evalue_gate import PolicySnapshot, run_sequential_evalue_gate
 from lox.engine.frontier_store import CheckpointQuery, FrontierCheckpointStore
-from lox.engine.frontier_types import (
-    CheckpointPayload,
-    FrontierCheckpoint,
-    compress_blob,
-)
 from lox.engine.orchestrator_v2 import materialize_policy
 from lox.engine.reference_recorder import ReferenceBankBuilder
 from lox.env.actions import Action

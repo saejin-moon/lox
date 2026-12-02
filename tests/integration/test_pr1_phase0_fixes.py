@@ -7,9 +7,10 @@ import nle.nethack as nh
 import numpy as np
 import pytest
 
-from lox.author.tools import AuthorToolRegistry
+from lox.author.tools_v2 import WorkspaceTools
 from lox.datasets.download_experts import ingest_expert_runs_into_duckdb
 from lox.datasets.symbols import SYMBOL_REGISTRY
+from lox.db.run_store import RunStore
 from lox.db.schema import connect_db, init_db
 from lox.env.grid_utils import _numba_astar_next_step, astar_next_step
 from lox.env.harness import NetHackHarness
@@ -224,69 +225,48 @@ class Policy:
 """
     pool = PersistentEvalPool(workers=1, max_steps=10)
     try:
-        res = pool.evaluate_batch(
-            batch_id="pr1_np_worker",
+        runs = pool.evaluate_v2(
             policy_code=pol_np_dc,
-            target_episodes=2,
-            priority_seeds=[11, 12],
+            seeds=[11, 12],
+            max_steps=10,
+            cohort_id="pr1_np_worker",
         )
-        assert len(res["runs"]) == 2
-        assert all(int(r.get("policy_exceptions", 0)) == 0 for r in res["runs"])
+        assert len(runs) == 2
+        assert all(r.terminal_reason != "exception" for r in runs)
     finally:
         pool.close()
 
 
-def test_dry_run_unwraps_skill_xml_and_read_symbol_short_leaf_and_const(
-    tmp_path,
-) -> None:
-    """Verifies dry_run_policy unwraps `<skill_code>` args and read_symbol resolves short skill names & constants."""
+def test_workspace_tools_skill_write_and_validate(tmp_path) -> None:
+    """Verifies WorkspaceTools edits & smoke-validates multi-file packages cleanly."""
     db_p = str(tmp_path / "pr1_tools.duckdb")
-    init_db(db_p).close()
-    reg = AuthorToolRegistry(db_path=db_p)
-    reg.current_policy_code = (
-        "from lox.env.actions import Action\n"
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    (ws_dir / "policy.py").write_text(
         "import skills.goals.explore as explore\n"
         "class Policy:\n"
         "    def step(self, state):\n"
-        "        return explore._search_fallback(state)\n"
+        "        return explore._search_fallback(state)\n",
+        encoding="utf-8",
     )
-    reg.skills = {
-        "goals/explore": (
-            "from lox.env.actions import Action\n"
-            "_ARMOR_WEIGHTS = {'plate': 450}\n"
-            "def _search_fallback(state):\n"
-            "    return Action.SEARCH\n"
-        )
-    }
-    reg.configure_generation(generation=2, mode="SWARM_PEER", skills=reg.skills)
-    reg.enforce_peer_research_gate = False
-
-    # read_symbol resolves short leaf name `explore._search_fallback` and module constant `_ARMOR_WEIGHTS`
-    sym_fn, st_fn = reg.read_symbol("explore._search_fallback")
-    assert "def _search_fallback" in sym_fn
-    assert "match" in st_fn
-
-    sym_const, st_const = reg.read_symbol("explore._ARMOR_WEIGHTS")
-    assert "_ARMOR_WEIGHTS" in sym_const
-    assert "match" in st_const
-
-    # dry_run_policy cleanly unwraps accidental `<skill_code>` inside `skill_code` argument
-    out, status = reg.dry_run_policy(
-        code="",
-        skill_name="goals/explore",
-        skill_code=(
-            '<skill_code module="goals/explore">\n'
-            "from lox.env.actions import Action\n"
-            "_ARMOR_WEIGHTS = {'plate': 450, 'helm': 50}\n"
-            "def _search_fallback(state):\n"
-            "    return Action.WAIT if state.step_count % 2 else Action.SEARCH\n"
-            "</skill_code>"
-        ),
-        seed=42,
-        max_turns=15,
-        smoke_only=True,
+    (ws_dir / "skills" / "goals").mkdir(parents=True, exist_ok=True)
+    (ws_dir / "skills" / "goals" / "explore.py").write_text(
+        "from lox.env.actions import Action\n"
+        "def _search_fallback(state):\n"
+        "    return Action.SEARCH\n",
+        encoding="utf-8",
     )
-    assert "PASSED" in status, out
+    tools = WorkspaceTools(
+        workspace_dir=ws_dir, run_store=RunStore(db_path=db_p), smoke_steps=20
+    )
+    assert "skills/goals/explore.py" in tools.list_files()
+    res = tools.write_file(
+        "skills/goals/explore.py",
+        "from lox.env.actions import Action\n"
+        "def _search_fallback(state):\n"
+        "    return Action.WAIT if state.step_count % 2 else Action.SEARCH\n",
+    )
+    assert res.ok is True, res.format_summary()
 
 
 def test_download_experts_writes_zero_synthetic_ticks(tmp_path) -> None:

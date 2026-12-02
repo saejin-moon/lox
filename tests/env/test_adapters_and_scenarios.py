@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from lox.core.contracts import EpisodeRun
-from lox.engine.hypothesis import progression_metric
 from lox.env import (
     NetHackHarness,
     get_adapter,
@@ -18,10 +16,7 @@ from lox.env.benchmarks.nethack_scenarios import (
     run_scenario_gate,
 )
 from lox.env.nethack.adapter import NetHackAdapter
-from lox.lang.validator import (
-    audit_policy_ast_hygiene,
-    smart_dedent,
-)
+from lox.lang.validator import smart_dedent
 
 
 def test_benchmark_adapter_protocol_and_nethack():
@@ -35,46 +30,21 @@ def test_benchmark_adapter_protocol_and_nethack():
 
     state = harness.reset(seed=123)
     assert state is not None
-    next_s, done, info = harness.step(Action.SEARCH)
+    next_s, _done, _info = harness.step(Action.SEARCH)
     assert next_s is not None
     assert harness.step_count == 1
+    harness.close()
 
     docs = adapter.get_api_docs()
     assert isinstance(docs, str) and len(docs) > 100
 
 
 def test_nethack_adapter_methods() -> None:
-    """NetHackAdapter extract_milestones_and_stalls & search_knowledge_base."""
+    """NetHackAdapter raw_progress_metrics & search_knowledge_base."""
     adapter = NetHackAdapter()
-
-    sample_ticks = [
-        {
-            "turn": 1,
-            "step_idx": 1,
-            "depth": 1,
-            "hp": 16,
-            "max_hp": 16,
-            "score": 0,
-            "ac": 10,
-            "xp_level": 1,
-        },
-        {
-            "turn": 5,
-            "step_idx": 5,
-            "depth": 1,
-            "hp": 16,
-            "max_hp": 16,
-            "score": 20,
-            "ac": 10,
-            "xp_level": 1,
-        },
-    ]
-    summary_digest, game_log, milestones = adapter.extract_milestones_and_stalls(
-        sample_ticks
-    )
-    assert isinstance(summary_digest, str)
-    assert isinstance(game_log, str)
-    assert isinstance(milestones, dict)
+    pm, aux = adapter.raw_progress_metrics({"max_depth": 4, "score": 120, "turns": 350})
+    assert pm == 4.0
+    assert aux["score"] == 120.0
 
     kb_res = adapter.search_knowledge_base("door")
     assert isinstance(kb_res, str)
@@ -82,21 +52,6 @@ def test_nethack_adapter_methods() -> None:
 
 
 def test_nethack_scenario_contracts_and_ast_fixes():
-    ep = EpisodeRun(
-        {"seed": 1, "hp": 12, "ac": 5, "milestones": None, "summary_digest": None}
-    )
-    assert ep["final_hp"] == 12 and ep["final_ac"] == 5
-    assert isinstance(progression_metric(ep), float)
-    raw_bad = {
-        "seed": 1,
-        "is_shard": True,
-        "shard_id": "s1",
-        "milestones": None,
-        "score": None,
-        "final_ac": None,
-    }
-    assert isinstance(progression_metric(raw_bad), float)
-
     # Scenario harness reset/replay_bytes + run_scenario_gate
     sh = NetHackScenarioHarness(scenario="prompt_torture_fountain", max_steps=15)
     try:
@@ -118,10 +73,6 @@ def test_nethack_scenario_contracts_and_ast_fixes():
 
     # AST validator fixes
     assert "\t" not in smart_dedent("\tdef f():\n\t\treturn 1\n")
-    hyg = audit_policy_ast_hygiene(
-        "X: int = 1\nX: int = 2\nasync def foo(): pass\nasync def foo(): pass\n"
-    )
-    assert len(hyg) >= 2
 
 
 def test_phase5_scenarios_and_prompt_handling():

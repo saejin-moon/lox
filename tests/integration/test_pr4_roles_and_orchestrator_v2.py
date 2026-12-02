@@ -888,12 +888,12 @@ def test_orchestrator_v2_live_nle_zero_ticks_written(tmp_path: Path) -> None:
 
     con = connect_db(db_path, read_only=True)
     try:
+        tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
         v2_runs_cnt = con.execute("SELECT COUNT(*) FROM v2_runs").fetchone()
         v2_arch_cnt = con.execute("SELECT COUNT(*) FROM v2_archive").fetchone()
-        ticks_cnt = con.execute("SELECT COUNT(*) FROM ticks").fetchone()
+        assert "ticks" not in tables
         assert v2_runs_cnt is not None and int(v2_runs_cnt[0]) >= 4
         assert v2_arch_cnt is not None and int(v2_arch_cnt[0]) >= 2
-        assert ticks_cnt is not None and int(ticks_cnt[0]) == 0
     finally:
         con.close()
 
