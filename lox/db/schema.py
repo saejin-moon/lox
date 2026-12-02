@@ -485,6 +485,27 @@ CREATE TABLE IF NOT EXISTS v2_archive (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS frontier_checkpoints (
+    ckpt_id VARCHAR PRIMARY KEY,
+    source VARCHAR NOT NULL,
+    source_label VARCHAR DEFAULT '',
+    source_run_id VARCHAR NOT NULL,
+    payload_kind VARCHAR NOT NULL,
+    env_id VARCHAR NOT NULL,
+    options_fingerprint VARCHAR NOT NULL,
+    seed BIGINT,
+    step_idx INTEGER NOT NULL,
+    byte_offset INTEGER,
+    blob BLOB NOT NULL,
+    warmup_offsets_json TEXT DEFAULT '[]',
+    primary_metric_at_ckpt DOUBLE NOT NULL,
+    novelty_key VARCHAR DEFAULT '',
+    hazard_cluster_id VARCHAR,
+    created_gen INTEGER DEFAULT 0,
+    replay_verified BOOLEAN DEFAULT FALSE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE OR REPLACE VIEW champion_runs AS
 SELECT * FROM runs
 WHERE batch_id = (
@@ -898,6 +919,7 @@ def get_schema_markdown(
                 f"- `proactive_branches`: {_fmt_cols('proactive_branches', {'policy_code', 'skills_json', 'best_policy_code', 'best_skills_json'})}.",
                 f"- `v2_runs`: {_fmt_cols('v2_runs', {'action_bytes', 'step_byte_offsets'})}.",
                 f"- `v2_archive`: {_fmt_cols('v2_archive', {'policy_code', 'skills_json'})}.",
+                f"- `frontier_checkpoints`: {_fmt_cols('frontier_checkpoints', {'blob', 'warmup_offsets_json'})}.",
                 f"- `expert_runs`: {_fmt_cols('expert_runs')}.",
                 f"- `expert_ticks`: {_fmt_cols('expert_ticks')}.",
             ]

@@ -30,7 +30,7 @@ from lox.datasets.wiki import DEFAULT_WIKI_DB, WikiEngine
 from lox.db.run_store import RunStore
 from lox.db.schema import connect_db
 from lox.env.actions import ACTION_BY_CHAR
-from lox.env.harness import NetHackHarness, policy_handles_menus
+from lox.env.harness import NetHackHarness
 from lox.env.state import GameState
 from lox.lang.bundle import load_skills_dir
 from lox.lang.compiler import (
@@ -140,9 +140,7 @@ def render_trace_window(
     harness = NetHackHarness(
         role=role,
         max_steps=max(total_steps + 64, 1000),
-        allow_menu_linger=policy_handles_menus(policy_code, skills)
-        if policy_code.strip()
-        else True,
+        allow_menu_linger=True,
     )
     try:
         start_byte = offsets[s0] if s0 < len(offsets) else len(record.action_bytes)

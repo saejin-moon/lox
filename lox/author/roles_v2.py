@@ -111,6 +111,8 @@ _EVIDENCE_TOOLS = frozenset(
         "audit_belief_consistency",
         "python_slice_logs",
         "query_runs_sql",
+        "inspect_checkpoint",
+        "run_counterfactual",
         "counterfactual_replay",
     }
 )

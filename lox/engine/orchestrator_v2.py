@@ -40,6 +40,7 @@ from lox.author.roles_v2 import (
     filter_by_execution_witness,
     validate_contract_callable,
 )
+from lox.author.tools.frontier_tools import FrontierToolSurface
 from lox.author.tools_v2 import WorkspaceTools
 from lox.core.records import RunRecord, compute_policy_hash
 from lox.datasets.wiki import DEFAULT_WIKI_DB
@@ -51,6 +52,9 @@ from lox.engine.evalue_gate import (
     PolicySnapshot,
     run_sequential_evalue_gate,
 )
+from lox.engine.frontier_store import FrontierCheckpointStore
+from lox.env.base import CheckpointAdapter, EnvHarness
+from lox.env.nethack.adapter import NetHackCheckpointAdapter
 from lox.lang.bundle import write_skills_dir
 from lox.lang.validate_v2 import validate_workspace
 from lox.runner.pool import PersistentEvalPool
@@ -202,6 +206,9 @@ class OrchestratorV2:
         coder_llm_fn: LLMCallable,
         workspace_dir: Path | str,
         config: OrchestratorV2Config | None = None,
+        frontier_store: FrontierCheckpointStore | None = None,
+        checkpoint_adapter: CheckpointAdapter | None = None,
+        harness_factory: Callable[[], EnvHarness] | None = None,
         on_runs_ingested: Callable[[list[RunRecord]], None] | None = None,
         frontier_summary_fn: Callable[[], str] | None = None,
         extra_coder_tools_fn: (
@@ -220,6 +227,9 @@ class OrchestratorV2:
         self.coder_llm_fn = coder_llm_fn
         self.workspace_dir = Path(workspace_dir).resolve()
         self.config = config or OrchestratorV2Config()
+        self.frontier_store = frontier_store
+        self.checkpoint_adapter = checkpoint_adapter
+        self.harness_factory = harness_factory
         self.on_runs_ingested = on_runs_ingested
         self.frontier_summary_fn = frontier_summary_fn
         self.extra_coder_tools_fn = extra_coder_tools_fn
@@ -281,6 +291,13 @@ class OrchestratorV2:
         )
         cliffs = compute_hazard_cliffs(base_runs)
         dag = build_transition_dag(base_runs)
+        if self.frontier_store is not None and self.checkpoint_adapter is not None:
+            self.frontier_store.ingest_self_runs(
+                base_runs,
+                self.checkpoint_adapter,
+                gen_idx=gen_idx,
+                hazard_cliffs=cliffs,
+            )
 
         # 2. Materialize parent into workspace & construct shared tool surface
         materialize_policy(parent_policy.to_snapshot(), self.workspace_dir)
@@ -298,9 +315,15 @@ class OrchestratorV2:
         tools.register_policy_source(parent_policy.policy_code, parent_policy.skills)
 
         # 3. Role 1: ProactiveStrategist (called ONCE per generation)
-        frontier_summary = (
-            self.frontier_summary_fn() if self.frontier_summary_fn is not None else ""
-        )
+        if self.frontier_summary_fn is not None:
+            frontier_summary = self.frontier_summary_fn()
+        elif self.frontier_store is not None and self.checkpoint_adapter is not None:
+            fp = self.checkpoint_adapter.options_fingerprint(None)  # type: ignore[arg-type]
+            frontier_summary = self.frontier_store.format_summary(
+                self.checkpoint_adapter.env_id, fp
+            )
+        else:
+            frontier_summary = ""
         contract = self.strategist.plan(
             mode=mode,
             parent_policy=parent_policy,
@@ -320,10 +343,30 @@ class OrchestratorV2:
             llm_fn=self.coder_llm_fn,
             max_turns_per_step=cfg.coder_max_turns_per_step,
         )
-        extra_specs: list[dict[str, Any]] | None = None
-        extra_handlers: dict[str, ExtraToolHandler] | None = None
+        extra_specs: list[dict[str, Any]] = []
+        extra_handlers: dict[str, ExtraToolHandler] = {}
+        if self.frontier_store is not None and self.checkpoint_adapter is not None:
+            h_factory = self.harness_factory
+            if h_factory is None and isinstance(
+                self.checkpoint_adapter, NetHackCheckpointAdapter
+            ):
+                nh_adapter = self.checkpoint_adapter
+                h_factory = lambda: nh_adapter.make_harness(max_steps=cfg.max_steps)  # noqa: E731
+            if h_factory is not None:
+                f_surface = FrontierToolSurface(
+                    store=self.frontier_store,
+                    adapter=self.checkpoint_adapter,
+                    harness_factory=h_factory,
+                    workspace_tools=tools,
+                    baseline_policy=parent_policy.to_snapshot(),
+                )
+                f_specs, f_handlers = f_surface.as_extra_coder_tools()
+                extra_specs.extend(f_specs)
+                extra_handlers.update(f_handlers)
         if self.extra_coder_tools_fn is not None:
-            extra_specs, extra_handlers = self.extra_coder_tools_fn(tools)
+            c_specs, c_handlers = self.extra_coder_tools_fn(tools)
+            extra_specs.extend(c_specs)
+            extra_handlers.update(c_handlers)
 
         checkpoints: list[InnerCheckpoint] = []
         audit_feedback: list[AuditFinding] = []
@@ -378,6 +421,13 @@ class OrchestratorV2:
             )
             if self.on_runs_ingested is not None:
                 self.on_runs_ingested(dev_runs)
+            if self.frontier_store is not None and self.checkpoint_adapter is not None:
+                self.frontier_store.ingest_self_runs(
+                    dev_runs,
+                    self.checkpoint_adapter,
+                    gen_idx=gen_idx,
+                    hazard_cliffs=cliffs,
+                )
 
             latest_runs = list(dev_runs)
             tools.cohort_runs = latest_runs

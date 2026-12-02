@@ -760,11 +760,9 @@ def run_single_episode_v2(task: dict[str, Any]) -> RunRecord:
     harness = _get_worker_harness(role, max_steps, benchmark=benchmark)
     if hasattr(harness, "allow_menu_linger"):
         override_ml = task.get("allow_menu_linger")
-        harness.allow_menu_linger = (
-            bool(override_ml)
-            if override_ml is not None
-            else policy_handles_menus(policy_code, skills)
-        )
+        # Standardized to True for all v2 runs so checkpoints and reference replays share
+        # an identical `options_fingerprint` with zero menu-linger drift.
+        harness.allow_menu_linger = True if override_ml is None else bool(override_ml)
     compiled = _get_compiled_policy(policy_code, "", skills=skills)
     runner = compiled.create_runner()
 

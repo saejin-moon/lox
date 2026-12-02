@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 from lox.env import get_adapter
-from lox.env.harness import policy_handles_menus
 from lox.lang.bundle import load_skills_dir
 from lox.lang.compiler import compile_policy_package
 from lox.lang.sandbox import PolicyValidationError, validate_python_code
@@ -212,7 +211,7 @@ def validate_workspace(
     h_kwargs: dict[str, Any] = {"max_steps": int(smoke_steps)}
     if benchmark == "nethack":
         h_kwargs["role"] = role
-        h_kwargs["allow_menu_linger"] = policy_handles_menus(policy_code, skills)
+        h_kwargs["allow_menu_linger"] = True
     harness = adapter.create_harness(**h_kwargs)
     try:
         state = harness.reset(seed=int(smoke_seed))

@@ -19,6 +19,7 @@ def reset_clean(
     theories_path: str | None = None,
     frontier_dir: str | None = None,
     seed_starter: bool = False,
+    purge_reference: bool = False,
 ):
     import shutil
     from pathlib import Path
@@ -116,6 +117,27 @@ def reset_clean(
                     print(f"Cleared table `{table}`")
                 except Exception as del_exc:
                     print(f"Warning: failed clearing table `{table}`: {del_exc}")
+            try:
+                if purge_reference:
+                    con.execute("DELETE FROM frontier_checkpoints")
+                    print(
+                        "Cleared table `frontier_checkpoints` (including reference bank)"
+                    )
+                else:
+                    con.execute(
+                        "DELETE FROM frontier_checkpoints WHERE source = 'self'"
+                    )
+                    ref_row = con.execute(
+                        "SELECT COUNT(*) FROM frontier_checkpoints WHERE source = 'reference'"
+                    ).fetchone()
+                    ref_cnt = (
+                        int(ref_row[0]) if ref_row and ref_row[0] is not None else 0
+                    )
+                    print(
+                        f"Cleared self checkpoints from `frontier_checkpoints` (preserved {ref_cnt} reference checkpoints)"
+                    )
+            except Exception as fc_exc:
+                print(f"Warning: failed clearing `frontier_checkpoints`: {fc_exc}")
             try:
                 exp_count = con.execute("SELECT COUNT(*) FROM expert_runs").fetchone()[
                     0

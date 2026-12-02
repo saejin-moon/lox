@@ -808,6 +808,22 @@ class PolicyRunner:
         )
         return act, active_fn
 
+    def observe_only(self, state: Any) -> None:
+        """
+        Synchronizes internal policy state/memory caches on `state` WITHOUT emitting
+        an action or calling `step(state)`/`run(state)`. Used by PR 5 counterfactual
+        warm-up restoration so reference prefixes never trigger action logic.
+        """
+        self.tracer.loop_ticks = 0
+        obs_fn = getattr(self.instance, "observe_only", None)
+        if callable(obs_fn):
+            obs_fn(state)
+            return
+        ws = getattr(self.instance, "ws", None)
+        ws_obs = getattr(ws, "observe", None) if ws is not None else None
+        if callable(ws_obs):
+            ws_obs(state)
+
 
 def _extract_skill_dependencies(tree: ast.AST, known_skills: set[str]) -> set[str]:
     """Extracts intra-package `skills.<name>` or `skills.<domain>.<name>` dependencies via bundle SSOT."""

@@ -28,11 +28,13 @@ from lox.db.run_store import RunStore
 from lox.db.schema import DEFAULT_DB_PATH
 from lox.engine.archive import TemperingArchive
 from lox.engine.evalue_gate import PolicySnapshot
+from lox.engine.frontier_store import FrontierCheckpointStore
 from lox.engine.orchestrator_v2 import (
     OrchestratorV2,
     OrchestratorV2Config,
     materialize_policy,
 )
+from lox.env.nethack.adapter import NetHackCheckpointAdapter
 from lox.lang.bundle import load_skills_dir
 from lox.lang.starter import build_clean_option_a_starter
 from lox.runner.pool import PersistentEvalPool
@@ -184,6 +186,10 @@ def main(argv: list[str] | None = None) -> int:
         workers=max(1, int(args.workers)),
         role=str(args.role),
     )
+    frontier_store = FrontierCheckpointStore(db_path=args.db_path)
+    ckpt_adapter = NetHackCheckpointAdapter(
+        role=str(args.role), max_steps=int(args.max_steps)
+    )
     try:
         orch = OrchestratorV2(
             archive=archive,
@@ -194,6 +200,8 @@ def main(argv: list[str] | None = None) -> int:
             coder_llm_fn=coder_cfg.make_caller(),
             workspace_dir=workspace_dir,
             config=cfg,
+            frontier_store=frontier_store,
+            checkpoint_adapter=ckpt_adapter,
         )
         summaries = orch.run_campaign(
             start_gen=int(args.start_gen),

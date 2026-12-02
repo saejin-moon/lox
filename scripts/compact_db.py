@@ -42,6 +42,7 @@ _EXPECTED_TABLES: tuple[str, ...] = (
     "proactive_branches",
     "v2_runs",
     "v2_archive",
+    "frontier_checkpoints",
 )
 
 _EXPECTED_VIEWS: tuple[str, ...] = (
