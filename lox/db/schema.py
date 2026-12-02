@@ -470,6 +470,21 @@ CREATE TABLE IF NOT EXISTS v2_runs (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS v2_archive (
+    slot_key VARCHAR PRIMARY KEY,
+    policy_hash VARCHAR,
+    policy_code TEXT,
+    skills_json TEXT DEFAULT '{}',
+    primary_metric DOUBLE DEFAULT 0.0,
+    p95_primary DOUBLE DEFAULT 0.0,
+    total_loc INTEGER DEFAULT 0,
+    generation INTEGER DEFAULT 0,
+    gens_since_promotion INTEGER DEFAULT 0,
+    track VARCHAR DEFAULT 'COLD',
+    label VARCHAR DEFAULT '',
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE OR REPLACE VIEW champion_runs AS
 SELECT * FROM runs
 WHERE batch_id = (
@@ -882,6 +897,7 @@ def get_schema_markdown(
                 f"- `stepping_stones`: {_fmt_cols('stepping_stones', {'policy_code', 'skills_json'})}.",
                 f"- `proactive_branches`: {_fmt_cols('proactive_branches', {'policy_code', 'skills_json', 'best_policy_code', 'best_skills_json'})}.",
                 f"- `v2_runs`: {_fmt_cols('v2_runs', {'action_bytes', 'step_byte_offsets'})}.",
+                f"- `v2_archive`: {_fmt_cols('v2_archive', {'policy_code', 'skills_json'})}.",
                 f"- `expert_runs`: {_fmt_cols('expert_runs')}.",
                 f"- `expert_ticks`: {_fmt_cols('expert_ticks')}.",
             ]

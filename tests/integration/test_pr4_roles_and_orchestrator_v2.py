@@ -1,0 +1,1152 @@
+"""
+PR 4 Integration & Adversarial Tests:
+- Parallel Tempering Archive (`cold_trunk`, `hot_replica`, diverse `frontier_archive`, DuckDB persistence)
+- Sandboxed Acceptance Contract validation & execution (security + boundary tests)
+- Mechanical Differential Diagnosis Gate in `DiagnosticianCoderSession`
+- Mechanical Execution Witness Filter + Default-to-PASS / SATISFIED exit override
+- `select_top_checkpoints` peak selection
+- End-to-End `OrchestratorV2` across `CAPABILITY`, `HOT` valley survival, `PURIFY`, and live NLE (zero `ticks` writes)
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from lox.author.roles_v2 import (
+    DEFAULT_CAPABILITY_CONTRACT_CODE,
+    AuditFinding,
+    ContractScore,
+    ContractValidationError,
+    DiagnosticianCoderSession,
+    ExecutionAuditor,
+    GenerationContract,
+    InnerCheckpoint,
+    ProactiveStrategist,
+    execute_contract,
+    filter_by_execution_witness,
+    validate_contract_callable,
+)
+from lox.author.tools_v2 import WorkspaceTools
+from lox.core.records import RunRecord, compute_policy_hash, pack_step_offsets
+from lox.db.run_store import RunStore
+from lox.db.schema import connect_db
+from lox.engine.archive import TemperingArchive
+from lox.engine.evalue_gate import EValueVerdict, PolicySnapshot
+from lox.engine.orchestrator_v2 import (
+    OrchestratorV2,
+    OrchestratorV2Config,
+    materialize_policy,
+    select_top_checkpoints,
+)
+from lox.runner.pool import PersistentEvalPool
+
+POLICY_BASE = """\
+from lox.env.actions import Action
+
+
+class Policy:
+    def step(self, state):
+        if state.waiting_for_space:
+            return Action.MORE
+        return Action.WAIT
+"""
+
+POLICY_BETTER = """\
+from lox.env.actions import Action
+
+
+class Policy:
+    def step(self, state):
+        if state.waiting_for_space:
+            return Action.MORE
+        # Stronger exploration step
+        return Action.EAST if (state.step_count % 2 == 0) else Action.SOUTH
+"""
+
+POLICY_BLOATED = """\
+from lox.env.actions import Action
+
+
+class Policy:
+    def _unused_helper_a(self):
+        x = 1
+        y = 2
+        return x + y
+
+    def _unused_helper_b(self):
+        a = 10
+        b = 20
+        return a + b
+
+    def step(self, state):
+        if state.waiting_for_space:
+            return Action.MORE
+        return Action.WAIT
+"""
+
+POLICY_PURIFIED = """\
+from lox.env.actions import Action
+
+
+class Policy:
+    def step(self, state):
+        return Action.MORE if state.waiting_for_space else Action.WAIT
+"""
+
+
+def _make_run(
+    *,
+    run_id: str,
+    seed: int,
+    primary_metric: float,
+    steps: int = 100,
+    policy_hash: str = "abc",
+    terminal_reason: str = "death",
+) -> RunRecord:
+    return RunRecord(
+        run_id=run_id,
+        seed=seed,
+        policy_hash=policy_hash,
+        primary_metric=float(primary_metric),
+        steps=int(steps),
+        terminal_reason=terminal_reason,
+        penultimate_state={"hp": 5, "max_hp": 14},
+        action_bytes=b"." * max(1, steps),
+        step_byte_offsets=pack_step_offsets(list(range(max(1, steps) + 1))),
+    )
+
+
+class _SyntheticEvalPool:
+    """Deterministic fast pool mapping policy code tags to known primary metrics."""
+
+    def __init__(self, score_fn: Any) -> None:
+        self.score_fn = score_fn
+
+    def evaluate_v2(
+        self,
+        policy_code: str,
+        seeds: list[int],
+        skills: dict[str, str] | None = None,
+        max_steps: int = 10_000,
+        cohort_id: str = "",
+        store_replay_bytes: bool = True,
+    ) -> list[RunRecord]:
+        _ = (max_steps, store_replay_bytes)
+        p_hash = compute_policy_hash(policy_code, skills)
+        out: list[RunRecord] = []
+        for s in seeds:
+            pm = float(self.score_fn(policy_code, int(s)))
+            out.append(
+                _make_run(
+                    run_id=f"{cohort_id}_{s}",
+                    seed=int(s),
+                    primary_metric=pm,
+                    steps=120,
+                    policy_hash=p_hash,
+                )
+            )
+        return out
+
+
+# ---------------------------------------------------------------------------
+# 1. Parallel Tempering Archive Tests
+# ---------------------------------------------------------------------------
+
+
+def test_tempering_archive_cold_hot_frontier_and_persistence(tmp_path: Path) -> None:
+    db_path = str(tmp_path / "arch.duckdb")
+    base_snap = PolicySnapshot(policy_code=POLICY_BLOATED)
+    arch = TemperingArchive(
+        base_snap, db_path=db_path, initial_primary=4.0, initial_p95=6.0
+    )
+    assert arch.cold_trunk.primary_metric == 4.0
+    assert arch.hot_replica.policy_hash == arch.cold_trunk.policy_hash
+    assert arch.gens_since_promotion == 0
+
+    # Hot replica survives a valley (-25% drop) without touching cold_trunk
+    hot_snap = PolicySnapshot(policy_code=POLICY_BETTER)
+    hot_verdict = EValueVerdict(
+        status="REJECT_FUTILITY",
+        wealth=0.2,
+        reverse_wealth=25.0,
+        n_pairs=32,
+        wins=4,
+        losses=28,
+        ties=0,
+        mean_delta=-1.0,
+        cand_mean_primary=3.0,
+        inc_mean_primary=4.0,
+        cand_exceptions=0,
+        inc_exceptions=0,
+        reason="futility",
+        cand_runs=[_make_run(run_id="h1", seed=1, primary_metric=3.0)],
+    )
+    arch.update_hot_replica(hot_snap, hot_verdict, generation=2)
+    arch.record_no_change(generation=2)
+    assert arch.cold_trunk.policy_hash == compute_policy_hash(POLICY_BLOATED)
+    assert arch.hot_replica.policy_hash == compute_policy_hash(POLICY_BETTER)
+    assert arch.gens_since_promotion == 1
+
+    # Diverse frontier accepts compact low-LOC policy and deep-p95 policy (cap M=5), rejects crashes
+    compact_snap = PolicySnapshot(policy_code=POLICY_PURIFIED)
+    compact_verdict = EValueVerdict(
+        status="REJECT_MAX_N",
+        wealth=1.5,
+        reverse_wealth=1.2,
+        n_pairs=32,
+        wins=12,
+        losses=14,
+        ties=6,
+        mean_delta=-0.2,
+        cand_mean_primary=3.8,
+        inc_mean_primary=4.0,
+        cand_exceptions=0,
+        inc_exceptions=0,
+        reason="max_n",
+        cand_runs=[_make_run(run_id="c1", seed=2, primary_metric=3.8)],
+    )
+    assert arch.maybe_insert_diverse_frontier(
+        compact_snap, compact_verdict, generation=2
+    )
+
+    crash_verdict = EValueVerdict(
+        status="REJECT_SAFETY",
+        wealth=0.0,
+        reverse_wealth=100.0,
+        n_pairs=16,
+        wins=0,
+        losses=16,
+        ties=0,
+        mean_delta=-4.0,
+        cand_mean_primary=0.0,
+        inc_mean_primary=4.0,
+        cand_exceptions=1,
+        inc_exceptions=0,
+        reason="safety",
+    )
+    assert not arch.maybe_insert_diverse_frontier(
+        PolicySnapshot(policy_code="class Policy:\n    def step(self, s): return 1\n"),
+        crash_verdict,
+        generation=2,
+    )
+
+    # Round-trip reload from DuckDB
+    reloaded = TemperingArchive(base_snap, db_path=db_path, load_existing=True)
+    assert reloaded.cold_trunk.policy_hash == arch.cold_trunk.policy_hash
+    assert reloaded.hot_replica.policy_hash == arch.hot_replica.policy_hash
+    assert reloaded.gens_since_promotion == 1
+    assert any(
+        e.policy_hash == compute_policy_hash(POLICY_PURIFIED)
+        for e in reloaded.frontier_archive
+    )
+
+    # Promotion updates cold_trunk, re-syncs hot_replica, resets gens_since_promotion
+    win_verdict = EValueVerdict(
+        status="PROMOTE",
+        wealth=25.0,
+        reverse_wealth=0.1,
+        n_pairs=32,
+        wins=30,
+        losses=2,
+        ties=0,
+        mean_delta=2.0,
+        cand_mean_primary=6.0,
+        inc_mean_primary=4.0,
+        cand_exceptions=0,
+        inc_exceptions=0,
+        reason="promoted",
+        cand_runs=[_make_run(run_id="w1", seed=3, primary_metric=6.0)],
+    )
+    reloaded.promote_to_cold_trunk(hot_snap, win_verdict, generation=3)
+    assert reloaded.cold_trunk.policy_hash == compute_policy_hash(POLICY_BETTER)
+    assert reloaded.hot_replica.policy_hash == reloaded.cold_trunk.policy_hash
+    assert reloaded.gens_since_promotion == 0
+
+
+# ---------------------------------------------------------------------------
+# 2. Sandboxed Contract Validation & Execution Tests
+# ---------------------------------------------------------------------------
+
+
+def test_contract_sandbox_validation_and_adversarial_escapes() -> None:
+    sample = [_make_run(run_id="r1", seed=1, primary_metric=2.0)]
+    ok = validate_contract_callable(DEFAULT_CAPABILITY_CONTRACT_CODE, sample)
+    assert ok.passed is False
+    assert ok.score == 0.0  # Exact 0.0 preserved
+
+    # Positive improvement passes
+    better = [_make_run(run_id="r2", seed=1, primary_metric=3.5)]
+    scored = execute_contract(DEFAULT_CAPABILITY_CONTRACT_CODE, better, sample)
+    assert scored.passed is True
+    assert scored.score == pytest.approx(1.5)
+
+    # Adversarial OS import rejected
+    with pytest.raises(ContractValidationError):
+        validate_contract_callable(
+            "import os\ndef evaluate_contract(c, b): return {'passed': True, 'score': 1.0}",
+            sample,
+        )
+
+    # Infinite loop caught by watchdog
+    with pytest.raises(ContractValidationError):
+        validate_contract_callable(
+            "def evaluate_contract(c, b):\n    while True:\n        pass\n",
+            sample,
+            max_loop_ticks=500,
+        )
+
+    # Malformed return schema (bool score or NaN) rejected
+    with pytest.raises(ContractValidationError):
+        validate_contract_callable(
+            "def evaluate_contract(c, b): return {'passed': True, 'score': float('nan')}",
+            sample,
+        )
+    with pytest.raises(ContractValidationError):
+        validate_contract_callable(
+            "def evaluate_contract(c, b): return {'passed': 'yes', 'score': 1.0}",
+            sample,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 3. Mechanical Execution Witness Filter Tests
+# ---------------------------------------------------------------------------
+
+
+def test_execution_witness_filter_strips_static_and_preserves_zero_boundaries() -> None:
+    dev_runs = [
+        _make_run(run_id="r0", seed=0, primary_metric=1.0, steps=50),
+        _make_run(run_id="r1", seed=42, primary_metric=2.0, steps=100),
+    ]
+    raw = [
+        # Static-only (no seed) -> stripped
+        AuditFinding(
+            seed=None,
+            start_step=0,
+            end_step=10,
+            observed_behavior="Variable name could be cleaner",
+            affected_run_fraction=0.50,
+        ),
+        # Hallucinated seed -> stripped
+        AuditFinding(
+            seed=999,
+            start_step=0,
+            end_step=10,
+            observed_behavior="Stuck in corridor",
+            affected_run_fraction=0.20,
+        ),
+        # Out-of-range step -> stripped
+        AuditFinding(
+            seed=0,
+            start_step=10,
+            end_step=50,  # >= run.steps (50)
+            observed_behavior="Out of bounds",
+            affected_run_fraction=0.20,
+        ),
+        # Below 5% incidence -> stripped
+        AuditFinding(
+            seed=42,
+            start_step=10,
+            end_step=20,
+            observed_behavior="Rare edge case",
+            affected_run_fraction=0.049,
+        ),
+        # Valid boundary case: seed == 0, start_step == 0, exact 0.05 fraction -> KEPT
+        AuditFinding(
+            seed=0,
+            start_step=0,
+            end_step=49,
+            observed_behavior="Repeatedly bumps closed door at (5,10)",
+            affected_run_fraction=0.05,
+        ),
+    ]
+    verified = filter_by_execution_witness(raw, dev_runs, min_frac=0.05)
+    assert len(verified) == 1
+    assert verified[0].seed == 0
+    assert verified[0].start_step == 0
+    assert verified[0].end_step == 49
+
+
+# ---------------------------------------------------------------------------
+# 4. Mechanical Differential Diagnosis Gate Tests
+# ---------------------------------------------------------------------------
+
+
+def test_coder_differential_diagnosis_gate_blocks_premature_edits(
+    tmp_path: Path,
+) -> None:
+    db_path = str(tmp_path / "gate.duckdb")
+    ws_dir = tmp_path / "ws"
+    materialize_policy(PolicySnapshot(policy_code=POLICY_BASE), ws_dir)
+    store = RunStore(db_path=db_path)
+    base_runs = [_make_run(run_id="b1", seed=1, primary_metric=1.0, steps=60)]
+    tools = WorkspaceTools(
+        workspace_dir=ws_dir,
+        run_store=store,
+        cohort_runs=base_runs,
+        smoke_steps=20,
+        auto_validate=True,
+    )
+
+    turn_counter = {"n": 0}
+    observed_tool_replies: list[str] = []
+
+    def fake_coder_llm(
+        messages: list[dict[str, Any]],
+        tool_specs: list[dict[str, Any]],
+        allow_tools: bool,
+        agent_role: str,
+    ) -> dict[str, Any]:
+        _ = (tool_specs, allow_tools, agent_role)
+        # Capture any tool responses from previous turn
+        for m in messages:
+            if m.get("role") == "tool":
+                observed_tool_replies.append(str(m.get("content") or ""))
+        turn_counter["n"] += 1
+        t = turn_counter["n"]
+        if t == 1:
+            # Premature edit BEFORE hypotheses/evidence -> must be blocked!
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "tc1",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps(
+                                {"path": "policy.py", "content": POLICY_BETTER}
+                            ),
+                        },
+                    }
+                ],
+            }
+        if t == 2:
+            # Only 1 hypothesis -> must be rejected!
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "tc2",
+                        "function": {
+                            "name": "record_hypotheses",
+                            "arguments": json.dumps({"hypotheses": ["Only one"]}),
+                        },
+                    }
+                ],
+            }
+        if t == 3:
+            # Proper >= 2 hypotheses + evidence tool
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "tc3",
+                        "function": {
+                            "name": "record_hypotheses",
+                            "arguments": json.dumps(
+                                {
+                                    "hypotheses": [
+                                        "H1: WAIT loop never explores",
+                                        "H2: Prompt handling fails",
+                                    ]
+                                }
+                            ),
+                        },
+                    },
+                    {
+                        "id": "tc4",
+                        "function": {
+                            "name": "python_slice_logs",
+                            "arguments": json.dumps(
+                                {"code": "print(len(runs), runs[0]['primary_metric'])"}
+                            ),
+                        },
+                    },
+                ],
+            }
+        if t == 4:
+            # Now write_file MUST succeed!
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "tc5",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps(
+                                {"path": "policy.py", "content": POLICY_BETTER}
+                            ),
+                        },
+                    }
+                ],
+            }
+        return {"content": "Implemented exploration step."}
+
+    contract = GenerationContract(
+        strategic_brief="Replace WAIT with movement.",
+        target_cliff_id="c1",
+        contract_code=DEFAULT_CAPABILITY_CONTRACT_CODE,
+    )
+    session = DiagnosticianCoderSession(contract, base_runs, fake_coder_llm)
+    summary = session.step(audit_findings=[], tools=tools)
+
+    assert any(
+        "DIFFERENTIAL_DIAGNOSIS_GATE_BLOCKED" in r for r in observed_tool_replies
+    )
+    assert any("requires >= 2 distinct hypotheses" in r for r in observed_tool_replies)
+    assert summary.workspace_changed is True
+    assert len(summary.hypotheses_recorded) == 2
+    assert "python_slice_logs" in summary.evidence_tools_used
+    assert "Action.EAST" in (ws_dir / "policy.py").read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 5. Peak Checkpoint Selection Tests
+# ---------------------------------------------------------------------------
+
+
+def test_select_top_checkpoints_picks_peak_not_just_final() -> None:
+    c1 = InnerCheckpoint(
+        iteration=1,
+        policy=PolicySnapshot(policy_code=POLICY_BASE),
+        policy_hash="h1",
+        dev_runs=[],
+        contract_score=ContractScore(passed=True, score=0.9, details="best contract"),
+        mean_primary=3.0,
+    )
+    c2 = InnerCheckpoint(
+        iteration=2,
+        policy=PolicySnapshot(policy_code=POLICY_BETTER),
+        policy_hash="h2",
+        dev_runs=[],
+        contract_score=ContractScore(
+            passed=False, score=0.4, details="highest primary"
+        ),
+        mean_primary=5.5,
+    )
+    c3 = InnerCheckpoint(
+        iteration=3,
+        policy=PolicySnapshot(policy_code=POLICY_PURIFIED),
+        policy_hash="h3",
+        dev_runs=[],
+        contract_score=ContractScore(
+            passed=False, score=-1.0, details="regressed final"
+        ),
+        mean_primary=1.0,
+    )
+    top = select_top_checkpoints([c1, c2, c3], k=2)
+    assert [c.policy_hash for c in top] == ["h1", "h2"]
+
+
+# ---------------------------------------------------------------------------
+# 6. End-to-End OrchestratorV2: CAPABILITY, HOT Valley, PURIFY
+# ---------------------------------------------------------------------------
+
+
+def test_orchestrator_v2_capability_hot_valley_and_purify(tmp_path: Path) -> None:
+    db_path = str(tmp_path / "orch.duckdb")
+    ws_dir = tmp_path / "ws"
+    store = RunStore(db_path=db_path)
+
+    # Score policies deterministically by marker
+    def score_fn(code: str, seed: int) -> float:
+        jitter = (seed % 5) * 0.05
+        if "HOT_VALLEY_MARKER" in code:
+            return (
+                2.8 + jitter
+            )  # -30% valley from 4.0 -> survives HOT (-50% floor = -2.0)
+        if "Action.EAST" in code:
+            return 6.0 + jitter  # +2.0 clear promotion winner
+        return 4.0 + jitter  # Baseline & Purified (non-inferior)
+
+    pool = _SyntheticEvalPool(score_fn)
+    arch = TemperingArchive(
+        PolicySnapshot(policy_code=POLICY_BLOATED),
+        db_path=db_path,
+        initial_primary=4.0,
+    )
+
+    def strategist_llm(
+        messages: list[dict[str, Any]],
+        tool_specs: list[dict[str, Any]],
+        allow_tools: bool,
+        agent_role: str,
+    ) -> dict[str, Any]:
+        _ = (messages, tool_specs, allow_tools, agent_role)
+        return {
+            "content": json.dumps(
+                {
+                    "strategic_brief": "Target structural improvement.",
+                    "target_cliff_id": "cliff_1",
+                    "contract_code": DEFAULT_CAPABILITY_CONTRACT_CODE,
+                }
+            )
+        }
+
+    # Auditor returns ONLY a static-only complaint (seed=None) -> must be stripped -> SATISFIED!
+    def auditor_llm(
+        messages: list[dict[str, Any]],
+        tool_specs: list[dict[str, Any]],
+        allow_tools: bool,
+        agent_role: str,
+    ) -> dict[str, Any]:
+        _ = (messages, tool_specs, allow_tools, agent_role)
+        return {
+            "content": json.dumps(
+                {
+                    "findings": [
+                        {
+                            "seed": None,
+                            "start_step": 0,
+                            "end_step": 5,
+                            "observed_behavior": "Static style nit",
+                            "affected_run_fraction": 0.9,
+                        }
+                    ]
+                }
+            )
+        }
+
+    target_policy_box = {"code": POLICY_BETTER}
+
+    def make_coder_llm() -> Any:
+        state = {"step": 0}
+
+        def _llm(
+            messages: list[dict[str, Any]],
+            tool_specs: list[dict[str, Any]],
+            allow_tools: bool,
+            agent_role: str,
+        ) -> dict[str, Any]:
+            _ = (messages, tool_specs, allow_tools, agent_role)
+            state["step"] += 1
+            s = state["step"]
+            if s == 1:
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "h",
+                            "function": {
+                                "name": "record_hypotheses",
+                                "arguments": json.dumps(
+                                    {
+                                        "hypotheses": [
+                                            "H1: static wait",
+                                            "H2: menu stall",
+                                        ]
+                                    }
+                                ),
+                            },
+                        },
+                        {
+                            "id": "e",
+                            "function": {
+                                "name": "python_slice_logs",
+                                "arguments": json.dumps({"code": "print(len(runs))"}),
+                            },
+                        },
+                    ],
+                }
+            if s == 2:
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "w",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps(
+                                    {
+                                        "path": "policy.py",
+                                        "content": target_policy_box["code"],
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                }
+            return {"content": "Done editing."}
+
+        return _llm
+
+    cfg = OrchestratorV2Config(
+        max_inner_iters=2,
+        base_seeds_n=8,
+        dev_seeds_n=8,
+        max_steps=200,
+        evalue_batch_size=16,
+        evalue_max_n=32,
+        smoke_steps=20,
+    )
+
+    # --- Case A: Gen 1 CAPABILITY promotion + SATISFIED mechanical exit ---
+    orch = OrchestratorV2(
+        archive=arch,
+        run_store=store,
+        eval_pool=pool,  # type: ignore[arg-type]
+        strategist=ProactiveStrategist(strategist_llm),
+        auditor=ExecutionAuditor(auditor_llm),
+        coder_llm_fn=make_coder_llm(),
+        workspace_dir=ws_dir,
+        config=cfg,
+    )
+    sum1 = orch.run_generation(1)
+    assert sum1.mode == "CAPABILITY"
+    assert sum1.track == "COLD"
+    assert sum1.inner_exit_reason == "SATISFIED"
+    assert sum1.promoted is True
+    assert arch.cold_trunk.policy_hash == compute_policy_hash(POLICY_BETTER)
+    assert arch.gens_since_promotion == 0
+
+    # --- Case B: Stall 2 gens -> Gen 2 enters HOT track and survives -30% valley ---
+    arch.gens_since_promotion = 2
+    arch.cold_trunk = (
+        arch.cold_trunk
+    )  # primary ~ 6.1, let's reset cold to POLICY_BLOATED (4.0)
+    arch2 = TemperingArchive(
+        PolicySnapshot(policy_code=POLICY_BLOATED),
+        db_path=str(tmp_path / "orch_hot.duckdb"),
+        initial_primary=4.0,
+    )
+    arch2.gens_since_promotion = 2
+    hot_valley_code = POLICY_BASE + "\n# HOT_VALLEY_MARKER\n"
+    target_policy_box["code"] = hot_valley_code
+    orch_hot = OrchestratorV2(
+        archive=arch2,
+        run_store=RunStore(db_path=str(tmp_path / "orch_hot.duckdb")),
+        eval_pool=pool,  # type: ignore[arg-type]
+        strategist=ProactiveStrategist(strategist_llm),
+        auditor=ExecutionAuditor(auditor_llm),
+        coder_llm_fn=make_coder_llm(),
+        workspace_dir=tmp_path / "ws_hot",
+        config=OrchestratorV2Config(
+            max_inner_iters=1,
+            base_seeds_n=8,
+            dev_seeds_n=8,
+            max_steps=200,
+            evalue_batch_size=32,
+            evalue_max_n=256,
+            smoke_steps=20,
+        ),
+    )
+    sum_hot = orch_hot.run_generation(2)
+    assert sum_hot.track == "HOT"
+    assert sum_hot.promoted is False
+    assert sum_hot.hot_updated is True
+    assert arch2.cold_trunk.policy_hash == compute_policy_hash(POLICY_BLOATED)
+    assert arch2.hot_replica.policy_hash == compute_policy_hash(hot_valley_code)
+
+    # --- Case C: Gen 5 triggers PURIFY mode & promotes >=20% LOC reduction ---
+    arch_purify = TemperingArchive(
+        PolicySnapshot(policy_code=POLICY_BLOATED),
+        db_path=str(tmp_path / "orch_purify.duckdb"),
+        initial_primary=4.0,
+    )
+    target_policy_box["code"] = POLICY_PURIFIED
+    orch_purify = OrchestratorV2(
+        archive=arch_purify,
+        run_store=RunStore(db_path=str(tmp_path / "orch_purify.duckdb")),
+        eval_pool=pool,  # type: ignore[arg-type]
+        strategist=ProactiveStrategist(strategist_llm),
+        auditor=ExecutionAuditor(auditor_llm),
+        coder_llm_fn=make_coder_llm(),
+        workspace_dir=tmp_path / "ws_purify",
+        config=OrchestratorV2Config(
+            max_inner_iters=1,
+            base_seeds_n=8,
+            dev_seeds_n=8,
+            max_steps=200,
+            evalue_batch_size=32,
+            evalue_max_n=256,
+            smoke_steps=20,
+        ),
+    )
+    sum_purify = orch_purify.run_generation(5)
+    assert sum_purify.mode == "PURIFY"
+    assert sum_purify.track == "COLD"
+    assert sum_purify.promoted is True
+    assert arch_purify.cold_trunk.policy_hash == compute_policy_hash(POLICY_PURIFIED)
+    assert arch_purify.cold_trunk.total_loc < PolicySnapshot(POLICY_BLOATED).total_loc
+
+
+# ---------------------------------------------------------------------------
+# 7. Live NLE End-to-End Orchestrator Smoke (Zero `ticks` Table Writes)
+# ---------------------------------------------------------------------------
+
+
+def test_orchestrator_v2_live_nle_zero_ticks_written(tmp_path: Path) -> None:
+    db_path = str(tmp_path / "live_v2.duckdb")
+    ws_dir = tmp_path / "live_ws"
+    store = RunStore(db_path=db_path)
+    arch = TemperingArchive(PolicySnapshot(policy_code=POLICY_BASE), db_path=db_path)
+
+    def strat_llm(
+        messages: list[dict[str, Any]],
+        tool_specs: list[dict[str, Any]],
+        allow_tools: bool,
+        agent_role: str,
+    ) -> dict[str, Any]:
+        _ = (messages, tool_specs, allow_tools, agent_role)
+        return {
+            "content": json.dumps(
+                {
+                    "strategic_brief": "Smoke test live NLE loop.",
+                    "target_cliff_id": "",
+                    "contract_code": DEFAULT_CAPABILITY_CONTRACT_CODE,
+                }
+            )
+        }
+
+    def aud_llm(
+        messages: list[dict[str, Any]],
+        tool_specs: list[dict[str, Any]],
+        allow_tools: bool,
+        agent_role: str,
+    ) -> dict[str, Any]:
+        _ = (messages, tool_specs, allow_tools, agent_role)
+        return {"content": json.dumps({"findings": []})}
+
+    coder_turn = {"n": 0}
+
+    def coder_llm(
+        messages: list[dict[str, Any]],
+        tool_specs: list[dict[str, Any]],
+        allow_tools: bool,
+        agent_role: str,
+    ) -> dict[str, Any]:
+        _ = (messages, tool_specs, allow_tools, agent_role)
+        coder_turn["n"] += 1
+        if coder_turn["n"] == 1:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "h1",
+                        "function": {
+                            "name": "record_hypotheses",
+                            "arguments": json.dumps(
+                                {"hypotheses": ["H1: idle wait", "H2: stuck prompt"]}
+                            ),
+                        },
+                    },
+                    {
+                        "id": "e1",
+                        "function": {
+                            "name": "python_slice_logs",
+                            "arguments": json.dumps({"code": "print(len(runs))"}),
+                        },
+                    },
+                ],
+            }
+        if coder_turn["n"] == 2:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "w1",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps(
+                                {"path": "policy.py", "content": POLICY_BETTER}
+                            ),
+                        },
+                    }
+                ],
+            }
+        return {"content": "Applied movement policy."}
+
+    pool = PersistentEvalPool(workers=1)
+    try:
+        orch = OrchestratorV2(
+            archive=arch,
+            run_store=store,
+            eval_pool=pool,
+            strategist=ProactiveStrategist(strat_llm),
+            auditor=ExecutionAuditor(aud_llm),
+            coder_llm_fn=coder_llm,
+            workspace_dir=ws_dir,
+            config=OrchestratorV2Config(
+                max_inner_iters=1,
+                base_seeds_n=2,
+                dev_seeds_n=2,
+                max_steps=40,
+                evalue_batch_size=2,
+                evalue_max_n=2,
+                smoke_steps=20,
+            ),
+        )
+        summary = orch.run_generation(1)
+        assert summary.checkpoints_evaluated == 1
+        assert summary.inner_iterations == 1
+    finally:
+        pool.close()
+
+    con = connect_db(db_path, read_only=True)
+    try:
+        v2_runs_cnt = con.execute("SELECT COUNT(*) FROM v2_runs").fetchone()
+        v2_arch_cnt = con.execute("SELECT COUNT(*) FROM v2_archive").fetchone()
+        ticks_cnt = con.execute("SELECT COUNT(*) FROM ticks").fetchone()
+        assert v2_runs_cnt is not None and int(v2_runs_cnt[0]) >= 4
+        assert v2_arch_cnt is not None and int(v2_arch_cnt[0]) >= 2
+        assert ticks_cnt is not None and int(ticks_cnt[0]) == 0
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Prompt API Contract, Compaction Prefix Stability & Terminal Tool Tests
+# ---------------------------------------------------------------------------
+
+
+def test_prompts_v2_gamestate_and_runrecord_contracts() -> None:
+    import re
+
+    from lox.author.prompts_v2 import (
+        AUDITOR_TOOL_SPECS,
+        LOX_V2_POLICY_API_BRIEF,
+        STRATEGIST_SYSTEM_PROMPT,
+    )
+    from lox.env.harness import NetHackHarness
+
+    # Verify every `.attr` documented in LOX_V2_POLICY_API_BRIEF exists on a live GameState
+    h = NetHackHarness(max_steps=40)
+    try:
+        st = h.reset(seed=1)
+        state_line = [
+            ln for ln in LOX_V2_POLICY_API_BRIEF.splitlines() if "`state`" in ln
+        ][0]
+        documented_attrs = re.findall(
+            r"`\.([a-zA-Z_][a-zA-Z0-9_]*)(?:\(\.\.\.\)|\(\))?`", state_line
+        )
+        assert len(documented_attrs) >= 20
+        missing = [a for a in documented_attrs if not hasattr(st, a)]
+        assert not missing, f"Documented GameState attributes missing: {missing}"
+    finally:
+        h.close()
+
+    # Verify every RunRecord.to_summary_dict() key documented in STRATEGIST_SYSTEM_PROMPT exists
+    sample_keys = set(
+        _make_run(run_id="r", seed=1, primary_metric=1.0).to_summary_dict().keys()
+    )
+    for k in sample_keys:
+        assert f"`{k}`" in STRATEGIST_SYSTEM_PROMPT
+
+    # Verify Auditor has ZERO static code inspection tools (prevents static nitpicking)
+    aud_names = {t["function"]["name"] for t in AUDITOR_TOOL_SPECS}
+    assert "read_file" not in aud_names
+    assert "grep_code" not in aud_names
+    assert "submit_audit" in aud_names
+
+
+def test_compact_messages_blockwise_preserves_frozen_prefix_and_masks_superseded_reads() -> (
+    None
+):
+    from lox.author.llm_client import compact_messages_blockwise
+
+    msgs: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "init"},
+    ]
+    # Add 7 turns where turn 0 reads policy.py and turn 5 writes policy.py
+    for t in range(7):
+        if t == 0:
+            fn_name = "read_file"
+            fn_args = json.dumps({"path": "policy.py"})
+            tool_out = "old policy contents " + ("a" * 900)
+        elif t == 5:
+            fn_name = "write_file"
+            fn_args = json.dumps({"path": "policy.py", "content": "new"})
+            tool_out = "ok"
+        else:
+            fn_name = "trace_window"
+            fn_args = json.dumps({"run_id": f"r{t}", "start_step": 0, "end_step": 40})
+            tool_out = "header\n" + ("row\n" * 300)
+        msgs.append(
+            {
+                "role": "assistant",
+                "content": f"step {t}",
+                "reasoning_content": f"secret chain {t}",
+                "tool_calls": [
+                    {
+                        "id": f"tc_{t}",
+                        "type": "function",
+                        "function": {"name": fn_name, "arguments": fn_args},
+                    }
+                ],
+            }
+        )
+        msgs.append(
+            {
+                "role": "tool",
+                "tool_call_id": f"tc_{t}",
+                "name": fn_name,
+                "content": tool_out,
+            }
+        )
+
+    m1, anchor1 = compact_messages_blockwise(
+        msgs, block_turns=6, keep_recent_turns=2, prev_compact_asst_idx=0
+    )
+    assert anchor1 == 5
+    # Turn 0 read_file was superseded by turn 5 write_file -> masked cleanly!
+    assert "superseded read_file `policy.py`" in m1[3]["content"]
+    # Old reasoning_content stripped before anchor, kept on recent turns
+    assert "reasoning_content" not in m1[2]
+    assert m1[-2].get("reasoning_content") == "secret chain 6"
+
+    # Append 1 more turn (between block boundaries): previously compacted prefix MUST stay
+    # compacted byte-for-byte (never revert to raw uncompacted history!)
+    msgs.append({"role": "assistant", "content": "step 7"})
+    msgs.append({"role": "user", "content": "next"})
+    m2, anchor2 = compact_messages_blockwise(
+        msgs, block_turns=6, keep_recent_turns=2, prev_compact_asst_idx=anchor1
+    )
+    assert anchor2 == anchor1
+    assert "superseded read_file `policy.py`" in m2[3]["content"]
+    assert m2[: len(m1) - 4] == m1[: len(m1) - 4]
+
+
+def test_submit_contract_submit_audit_and_no_consecutive_user_messages(
+    tmp_path: Path,
+) -> None:
+    db_path = str(tmp_path / "submit.duckdb")
+    ws_dir = tmp_path / "ws"
+    materialize_policy(PolicySnapshot(policy_code=POLICY_BASE), ws_dir)
+    store = RunStore(db_path=db_path)
+    base_runs = [_make_run(run_id="r1", seed=7, primary_metric=2.0, steps=80)]
+    tools = WorkspaceTools(
+        workspace_dir=ws_dir,
+        run_store=store,
+        cohort_runs=base_runs,
+        auto_validate=False,
+    )
+
+    # 1. Strategist uses submit_contract: first invalid -> gets error -> second succeeds
+    strat_turns = {"n": 0}
+
+    def strat_llm(
+        messages: list[dict[str, Any]],
+        tool_specs: list[dict[str, Any]],
+        allow_tools: bool,
+        agent_role: str,
+    ) -> dict[str, Any]:
+        _ = (messages, tool_specs, allow_tools, agent_role)
+        strat_turns["n"] += 1
+        if strat_turns["n"] == 1:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "sc1",
+                        "function": {
+                            "name": "submit_contract",
+                            "arguments": json.dumps(
+                                {
+                                    "strategic_brief": "Bad contract",
+                                    "target_cliff_id": "",
+                                    "contract_code": "import os\ndef evaluate_contract(c, b): return {'passed': True, 'score': 1.0}",
+                                }
+                            ),
+                        },
+                    }
+                ],
+            }
+        return {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "sc2",
+                    "function": {
+                        "name": "submit_contract",
+                        "arguments": json.dumps(
+                            {
+                                "strategic_brief": "Valid contract via tool",
+                                "target_cliff_id": "cliff_x",
+                                "contract_code": DEFAULT_CAPABILITY_CONTRACT_CODE,
+                            }
+                        ),
+                    },
+                }
+            ],
+        }
+
+    from lox.analytics.unsupervised import build_transition_dag, compute_hazard_cliffs
+    from lox.engine.archive import ArchivedPolicy
+
+    arch_pol = ArchivedPolicy.from_snapshot(PolicySnapshot(policy_code=POLICY_BASE))
+    contract = ProactiveStrategist(strat_llm).plan(
+        mode="CAPABILITY",
+        parent_policy=arch_pol,
+        hazard_cliffs=compute_hazard_cliffs(base_runs),
+        transition_dag=build_transition_dag(base_runs),
+        tools=tools,
+        base_runs=base_runs,
+    )
+    assert contract.strategic_brief == "Valid contract via tool"
+    assert contract.target_cliff_id == "cliff_x"
+    assert strat_turns["n"] == 2
+
+    # 2. ExecutionAuditor uses submit_audit tool
+    def aud_llm(
+        messages: list[dict[str, Any]],
+        tool_specs: list[dict[str, Any]],
+        allow_tools: bool,
+        agent_role: str,
+    ) -> dict[str, Any]:
+        _ = (messages, tool_specs, allow_tools, agent_role)
+        return {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "sa1",
+                    "function": {
+                        "name": "submit_audit",
+                        "arguments": json.dumps(
+                            {
+                                "findings": [
+                                    {
+                                        "seed": 7,
+                                        "start_step": 10,
+                                        "end_step": 25,
+                                        "observed_behavior": "Stuck oscillating",
+                                        "affected_run_fraction": 0.25,
+                                    }
+                                ]
+                            }
+                        ),
+                    },
+                }
+            ],
+        }
+
+    findings = ExecutionAuditor(aud_llm).audit(
+        contract=contract,
+        contract_score=ContractScore(passed=False, score=-0.5, details="miss"),
+        dev_runs=base_runs,
+        base_runs=base_runs,
+        tools=tools,
+    )
+    assert len(findings) == 1
+    assert findings[0].seed == 7
+
+    # 3. Coder Iteration 1 must NOT send two consecutive `role="user"` messages
+    seen_roles: list[str] = []
+
+    def inspect_coder_llm(
+        messages: list[dict[str, Any]],
+        tool_specs: list[dict[str, Any]],
+        allow_tools: bool,
+        agent_role: str,
+    ) -> dict[str, Any]:
+        _ = (tool_specs, allow_tools, agent_role)
+        seen_roles.extend(str(m.get("role")) for m in messages)
+        return {"content": "No edits needed."}
+
+    sess = DiagnosticianCoderSession(contract, base_runs, inspect_coder_llm)
+    sess.step(audit_findings=[], tools=tools)
+    assert seen_roles == ["system", "user"]

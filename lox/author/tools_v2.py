@@ -164,6 +164,7 @@ def render_trace_window(
         ]
 
         buf = record.action_bytes
+        raw_rows: list[tuple[tuple[Any, ...], int, str]] = []
         for step_idx in range(s0, s1 + 1):
             b_start = offsets[step_idx] if step_idx < len(offsets) else len(buf)
             b_end = offsets[step_idx + 1] if (step_idx + 1) < len(offsets) else len(buf)
@@ -216,13 +217,46 @@ def render_trace_window(
                 .strip()[:140]
             )
             nearby = _format_nearby_entities(state).replace("|", "/")
-            rows_out.append(
+            sig = (
+                state.depth,
+                state.y,
+                state.x,
+                state.hp,
+                state.max_hp,
+                state.ac,
+                active_fn,
+                act_label,
+                msg_clean,
+                nearby,
+            )
+            row_str = (
                 f"| {step_idx} | {state.turn} | {state.depth} | ({state.y},{state.x}) "
                 f"| {state.hp}/{state.max_hp} | {state.ac} | {active_fn} "
-                f"| `{act_label}` | {msg_clean or '-'} | {nearby} |"
+                f"| {act_label} | {msg_clean or '-'} | {nearby} |"
             )
+            raw_rows.append((sig, step_idx, row_str))
             if harness.done:
                 break
+
+        # Lossless RLE over strictly identical consecutive state/action/msg/nearby rows
+        i = 0
+        n_rows = len(raw_rows)
+        while i < n_rows:
+            j = i + 1
+            while j < n_rows and raw_rows[j][0] == raw_rows[i][0]:
+                j += 1
+            run_len = j - i
+            if run_len >= 4:
+                rows_out.append(raw_rows[i][2])
+                rows_out.append(
+                    f"| ... | ... | ... | ... | ... | ... | ... "
+                    f"| (x{run_len - 2} identical steps: {raw_rows[i + 1][1]}..{raw_rows[j - 2][1]}) | - | - |"
+                )
+                rows_out.append(raw_rows[j - 1][2])
+            else:
+                for k in range(i, j):
+                    rows_out.append(raw_rows[k][2])
+            i = j
 
         return "\n".join(rows_out)
     finally:
@@ -374,7 +408,7 @@ class WorkspaceTools:
             files.append(rel)
         return files
 
-    def read_file(self, path: str, start_line: int = 1, end_line: int = 500) -> str:
+    def read_file(self, path: str, start_line: int = 1, end_line: int = 200) -> str:
         try:
             target = self._resolve_safe_path(path)
         except ValueError as exc:
@@ -387,7 +421,12 @@ class WorkspaceTools:
         e_i = min(total, max(s_i, int(end_line)))
         body = "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(s_i, e_i + 1))
         rel = str(target.relative_to(self.workspace_dir)).replace("\\", "/")
-        return f"### {rel} (lines {s_i}-{e_i} of {total})\n{body}"
+        tail = (
+            f"\n... ({total - e_i} more lines; pass start_line={e_i + 1}, end_line={min(total, e_i + 200)})"
+            if e_i < total
+            else ""
+        )
+        return f"### {rel} (lines {s_i}-{e_i} of {total})\n{body}{tail}"
 
     def _maybe_validate(self) -> ValidationResult:
         self.register_current_workspace_policy()
@@ -457,7 +496,7 @@ class WorkspaceTools:
         target.unlink()
         return self._maybe_validate()
 
-    def grep_code(self, pattern: str) -> list[str]:
+    def grep_code(self, pattern: str, max_hits: int = 50) -> list[str]:
         pat_str = str(pattern or "")
         if not pat_str:
             return []
@@ -465,14 +504,18 @@ class WorkspaceTools:
             rx = re.compile(pat_str)
         except re.error as exc:
             return [f"Regex error: {exc}"]
+        cap = max(1, int(max_hits))
         hits: list[str] = []
+        total_matches = 0
         for rel in self.list_files():
             p = self.workspace_dir / rel
             for idx, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
                 if rx.search(line):
-                    hits.append(f"{rel}:{idx}: {line}")
-                    if len(hits) >= 200:
-                        return hits
+                    total_matches += 1
+                    if len(hits) < cap:
+                        hits.append(f"{rel}:{idx}: {line[:160]}")
+        if total_matches > cap:
+            hits.append(f"... ({total_matches - cap} more matches truncated)")
         return hits
 
     # --- On-Demand C Replay ---

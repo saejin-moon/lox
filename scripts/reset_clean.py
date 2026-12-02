@@ -109,6 +109,7 @@ def reset_clean(
                 "stepping_stones",
                 "proactive_branches",
                 "v2_runs",
+                "v2_archive",
             ]:
                 try:
                     con.execute(f"DELETE FROM {table}")
