@@ -60,6 +60,8 @@ def test_v2_schema_has_zero_legacy_ticks_table_and_status_cli_runs(
     assert {
         "v2_runs",
         "v2_archive",
+        "v2_generations",
+        "v2_iterations",
         "frontier_checkpoints",
         "expert_runs",
         "expert_ticks",

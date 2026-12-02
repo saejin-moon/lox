@@ -144,6 +144,51 @@ CREATE TABLE IF NOT EXISTS frontier_checkpoints (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS v2_generations (
+    gen_idx INTEGER PRIMARY KEY,
+    mode VARCHAR NOT NULL,
+    track VARCHAR NOT NULL,
+    parent_hash VARCHAR NOT NULL,
+    baseline_mean_primary DOUBLE DEFAULT 0.0,
+    target_cliff_id VARCHAR DEFAULT '',
+    strategic_brief TEXT DEFAULT '',
+    contract_code TEXT DEFAULT '',
+    inner_iterations INTEGER DEFAULT 0,
+    inner_exit_reason VARCHAR DEFAULT '',
+    checkpoints_evaluated INTEGER DEFAULT 0,
+    promoted BOOLEAN DEFAULT FALSE,
+    hot_updated BOOLEAN DEFAULT FALSE,
+    verdicts_json TEXT DEFAULT '[]',
+    usage_json TEXT DEFAULT '{}',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS v2_iterations (
+    event_id VARCHAR PRIMARY KEY,
+    gen_idx INTEGER NOT NULL,
+    iteration INTEGER NOT NULL,
+    workspace_changed BOOLEAN DEFAULT FALSE,
+    turns_used INTEGER DEFAULT 0,
+    policy_hash_before VARCHAR DEFAULT '',
+    policy_hash_after VARCHAR DEFAULT '',
+    hypotheses_json TEXT DEFAULT '[]',
+    evidence_tools_json TEXT DEFAULT '[]',
+    tool_trace_json TEXT DEFAULT '[]',
+    coder_notes TEXT DEFAULT '',
+    validation_ok BOOLEAN,
+    validation_error TEXT DEFAULT '',
+    dev_mean_primary DOUBLE,
+    dev_collapses INTEGER DEFAULT 0,
+    contract_passed BOOLEAN,
+    contract_score DOUBLE,
+    contract_details TEXT DEFAULT '',
+    contract_error TEXT DEFAULT '',
+    auditor_raw_findings_json TEXT DEFAULT '[]',
+    auditor_verified_findings_json TEXT DEFAULT '[]',
+    auditor_raw_text TEXT DEFAULT '',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS expert_runs (
     run_id VARCHAR PRIMARY KEY,
     source VARCHAR,
@@ -264,6 +309,8 @@ def get_schema_markdown(db_path: str | None = None) -> str:
             f"- `v2_runs`: {_fmt_cols('v2_runs', {'action_bytes', 'step_byte_offsets'})}.",
             f"- `v2_archive`: {_fmt_cols('v2_archive', {'policy_code', 'skills_json'})}.",
             f"- `frontier_checkpoints`: {_fmt_cols('frontier_checkpoints', {'blob', 'warmup_offsets_json'})}.",
+            f"- `v2_generations`: {_fmt_cols('v2_generations', {'contract_code'})}.",
+            f"- `v2_iterations`: {_fmt_cols('v2_iterations', {'tool_trace_json', 'auditor_raw_text'})}.",
             f"- `expert_runs`: {_fmt_cols('expert_runs')}.",
             f"- `expert_ticks`: {_fmt_cols('expert_ticks')}.",
         ]

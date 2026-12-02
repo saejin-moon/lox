@@ -36,9 +36,11 @@ from lox.author.roles_v2 import (
     InnerCheckpoint,
     LLMCallable,
     ProactiveStrategist,
+    UsageLedger,
     execute_contract,
     filter_by_execution_witness,
     validate_contract_callable,
+    wrap_llm_with_usage,
 )
 from lox.author.tools.frontier_tools import FrontierToolSurface
 from lox.author.tools_v2 import WorkspaceTools
@@ -160,7 +162,7 @@ class OrchestratorV2Config:
     smoke_steps: int = 200
     role: str = "val-hum-law-fem"
     wiki_db_path: str = DEFAULT_WIKI_DB
-    coder_max_turns_per_step: int = 12
+    coder_max_turns_per_step: int = 16
 
 
 @dataclass(frozen=True)
@@ -259,6 +261,39 @@ class OrchestratorV2:
         cfg = self.config
         mode, track = self._select_mode_and_track(gen_idx)
         parent_policy = self.archive.get_parent(track)
+        ledger = UsageLedger()
+
+        # Wrap role LLM callables temporarily for per-generation token/cache/cost tracking
+        orig_strat_llm = self.strategist.llm_fn
+        orig_aud_llm = self.auditor.llm_fn
+        self.strategist.llm_fn = wrap_llm_with_usage(orig_strat_llm, ledger)
+        self.auditor.llm_fn = wrap_llm_with_usage(orig_aud_llm, ledger)
+        coder_llm_wrapped = wrap_llm_with_usage(self.coder_llm_fn, ledger)
+        try:
+            return self._run_generation_impl(
+                gen_idx=gen_idx,
+                cfg=cfg,
+                mode=mode,
+                track=track,
+                parent_policy=parent_policy,
+                coder_llm_fn=coder_llm_wrapped,
+                ledger=ledger,
+            )
+        finally:
+            self.strategist.llm_fn = orig_strat_llm
+            self.auditor.llm_fn = orig_aud_llm
+
+    def _run_generation_impl(
+        self,
+        *,
+        gen_idx: int,
+        cfg: OrchestratorV2Config,
+        mode: GateMode,
+        track: TrackKind,
+        parent_policy: Any,
+        coder_llm_fn: LLMCallable,
+        ledger: UsageLedger,
+    ) -> GenerationSummary:
 
         ui.info(
             f"[v2 gen={gen_idx}] mode={mode} track={track} "
@@ -345,7 +380,7 @@ class OrchestratorV2:
         coder_session = DiagnosticianCoderSession(
             contract=contract,
             base_runs=base_runs,
-            llm_fn=self.coder_llm_fn,
+            llm_fn=coder_llm_fn,
             max_turns_per_step=cfg.coder_max_turns_per_step,
         )
         extra_specs: list[dict[str, Any]] = []
@@ -392,6 +427,29 @@ class OrchestratorV2:
             )
             if not edit_summary.workspace_changed:
                 exit_reason = "no_change"
+                self.run_store.save_iteration_event(
+                    gen_idx=gen_idx,
+                    iteration=it,
+                    workspace_changed=False,
+                    turns_used=edit_summary.turns_used,
+                    policy_hash_before=edit_summary.policy_hash_before,
+                    policy_hash_after=edit_summary.policy_hash_after,
+                    hypotheses=edit_summary.hypotheses_recorded,
+                    evidence_tools=edit_summary.evidence_tools_used,
+                    tool_trace=edit_summary.tool_trace,
+                    coder_notes=edit_summary.notes,
+                    validation_ok=None,
+                    validation_error="",
+                    dev_mean_primary=None,
+                    dev_collapses=0,
+                    contract_passed=None,
+                    contract_score=None,
+                    contract_details="",
+                    contract_error="",
+                    auditor_raw_findings=[],
+                    auditor_verified_findings=[],
+                    auditor_raw_text="",
+                )
                 break
 
             val = validate_workspace(
@@ -401,6 +459,29 @@ class OrchestratorV2:
                 role=cfg.role,
             )
             if not val.ok:
+                self.run_store.save_iteration_event(
+                    gen_idx=gen_idx,
+                    iteration=it,
+                    workspace_changed=True,
+                    turns_used=edit_summary.turns_used,
+                    policy_hash_before=edit_summary.policy_hash_before,
+                    policy_hash_after=edit_summary.policy_hash_after,
+                    hypotheses=edit_summary.hypotheses_recorded,
+                    evidence_tools=edit_summary.evidence_tools_used,
+                    tool_trace=edit_summary.tool_trace,
+                    coder_notes=edit_summary.notes,
+                    validation_ok=False,
+                    validation_error=val.format_summary(),
+                    dev_mean_primary=None,
+                    dev_collapses=0,
+                    contract_passed=None,
+                    contract_score=None,
+                    contract_details="",
+                    contract_error="",
+                    auditor_raw_findings=[],
+                    auditor_verified_findings=[],
+                    auditor_raw_text="",
+                )
                 audit_feedback = [AuditFinding.from_validation_error(val)]
                 continue
 
@@ -465,6 +546,50 @@ class OrchestratorV2:
             verified_findings = filter_by_execution_witness(
                 raw_findings, dev_runs, min_frac=cfg.auditor_min_frac
             )
+            dev_collapses = sum(
+                1 for r in dev_runs if r.entropy_collapse_step is not None
+            )
+            self.run_store.save_iteration_event(
+                gen_idx=gen_idx,
+                iteration=it,
+                workspace_changed=True,
+                turns_used=edit_summary.turns_used,
+                policy_hash_before=edit_summary.policy_hash_before,
+                policy_hash_after=edit_summary.policy_hash_after,
+                hypotheses=edit_summary.hypotheses_recorded,
+                evidence_tools=edit_summary.evidence_tools_used,
+                tool_trace=edit_summary.tool_trace,
+                coder_notes=edit_summary.notes,
+                validation_ok=True,
+                validation_error="",
+                dev_mean_primary=dev_mean,
+                dev_collapses=dev_collapses,
+                contract_passed=c_score.passed,
+                contract_score=c_score.score,
+                contract_details=c_score.details,
+                contract_error=c_score.error or "",
+                auditor_raw_findings=[
+                    {
+                        "seed": f.seed,
+                        "start_step": f.start_step,
+                        "end_step": f.end_step,
+                        "observed_behavior": f.observed_behavior,
+                        "affected_run_fraction": f.affected_run_fraction,
+                    }
+                    for f in raw_findings
+                ],
+                auditor_verified_findings=[
+                    {
+                        "seed": f.seed,
+                        "start_step": f.start_step,
+                        "end_step": f.end_step,
+                        "observed_behavior": f.observed_behavior,
+                        "affected_run_fraction": f.affected_run_fraction,
+                    }
+                    for f in verified_findings
+                ],
+                auditor_raw_text=self.auditor.last_raw_text,
+            )
 
             # Mechanical exit override: contract passed & zero verified execution witnesses
             if c_score.passed and not verified_findings:
@@ -479,6 +604,23 @@ class OrchestratorV2:
             self.archive.record_no_change(gen_idx)
             materialize_policy(
                 self.archive.cold_trunk.to_snapshot(), self.workspace_dir
+            )
+            self.run_store.save_generation_event(
+                gen_idx=gen_idx,
+                mode=mode,
+                track=track,
+                parent_hash=parent_policy.policy_hash,
+                baseline_mean_primary=base_mean,
+                target_cliff_id=contract.target_cliff_id,
+                strategic_brief=contract.strategic_brief,
+                contract_code=contract.contract_code,
+                inner_iterations=inner_iters,
+                inner_exit_reason=exit_reason,
+                checkpoints_evaluated=0,
+                promoted=False,
+                hot_updated=False,
+                verdicts=[],
+                usage_summary=ledger.to_dict(),
             )
             return self._build_summary(
                 gen_idx=gen_idx,
@@ -504,6 +646,7 @@ class OrchestratorV2:
         promoted = False
         hot_updated = False
         verdict_tags: list[str] = []
+        verdict_dicts: list[dict[str, Any]] = []
 
         for f_idx, cand in enumerate(finalists):
             seed_iter = unseen_seeds(gen_idx, start_offset=f_idx * 10_000)
@@ -521,6 +664,23 @@ class OrchestratorV2:
             )
             verdict_tags.append(
                 f"{verdict.status}(W={verdict.wealth:.2f},n={verdict.n_pairs},d={verdict.mean_delta:+.3f})"
+            )
+            verdict_dicts.append(
+                {
+                    "finalist_idx": f_idx,
+                    "policy_hash": cand.policy_hash,
+                    "status": verdict.status,
+                    "wealth": round(verdict.wealth, 4),
+                    "reverse_wealth": round(verdict.reverse_wealth, 4),
+                    "n_pairs": verdict.n_pairs,
+                    "wins": verdict.wins,
+                    "losses": verdict.losses,
+                    "ties": verdict.ties,
+                    "mean_delta": round(verdict.mean_delta, 4),
+                    "cand_mean_primary": round(verdict.cand_mean_primary, 4),
+                    "inc_mean_primary": round(verdict.inc_mean_primary, 4),
+                    "reason": verdict.reason,
+                }
             )
             if verdict.cand_runs:
                 self.run_store.save_cohort(
@@ -559,6 +719,23 @@ class OrchestratorV2:
 
         # Keep workspace_dir clean and synchronized with the authoritative cold_trunk
         materialize_policy(self.archive.cold_trunk.to_snapshot(), self.workspace_dir)
+        self.run_store.save_generation_event(
+            gen_idx=gen_idx,
+            mode=mode,
+            track=track,
+            parent_hash=parent_policy.policy_hash,
+            baseline_mean_primary=base_mean,
+            target_cliff_id=contract.target_cliff_id,
+            strategic_brief=contract.strategic_brief,
+            contract_code=contract.contract_code,
+            inner_iterations=inner_iters,
+            inner_exit_reason=exit_reason,
+            checkpoints_evaluated=len(finalists),
+            promoted=promoted,
+            hot_updated=hot_updated,
+            verdicts=verdict_dicts,
+            usage_summary=ledger.to_dict(),
+        )
 
         return self._build_summary(
             gen_idx=gen_idx,

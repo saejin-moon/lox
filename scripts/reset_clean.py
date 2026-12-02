@@ -76,7 +76,7 @@ def reset_clean(
         con = duckdb.connect(db_path)
         try:
             tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
-            for table in ("v2_runs", "v2_archive"):
+            for table in ("v2_runs", "v2_archive", "v2_generations", "v2_iterations"):
                 if table in tables:
                     con.execute(f"DELETE FROM {table}")
                     print(f"Cleared table `{table}`")

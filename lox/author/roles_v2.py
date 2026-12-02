@@ -26,6 +26,9 @@ from lox.analytics.unsupervised import (
 from lox.author.llm_client import (
     call_llm_api,
     compact_messages_blockwise,
+    extract_cached_tokens,
+    extract_usage_cost,
+    extract_usage_tokens,
     resolve_api_key,
 )
 from lox.author.parsing import parse_tool_args, safe_as_int
@@ -197,10 +200,91 @@ class EditSummary:
     changed_files: list[str] = field(default_factory=list)
     hypotheses_recorded: list[str] = field(default_factory=list)
     evidence_tools_used: list[str] = field(default_factory=list)
+    tool_trace: list[dict[str, str]] = field(default_factory=list)
     notes: str = ""
     turns_used: int = 0
     policy_hash_before: str = ""
     policy_hash_after: str = ""
+
+
+class UsageLedger:
+    """Thread-safe per-generation token, cache, and cost accumulator across LLM roles."""
+
+    def __init__(self) -> None:
+        self.calls: int = 0
+        self.prompt_tokens: int = 0
+        self.completion_tokens: int = 0
+        self.reasoning_tokens: int = 0
+        self.cached_tokens: int = 0
+        self.cost_usd: float = 0.0
+        self.by_role: dict[str, dict[str, Any]] = {}
+
+    def record(self, role: str, resp: dict[str, Any]) -> None:
+        usage = resp.get("_usage")
+        if not isinstance(usage, dict):
+            return
+        p_t, c_t, r_t = extract_usage_tokens(usage)
+        cached_t = extract_cached_tokens(usage)
+        cost = extract_usage_cost(usage)
+        cost_f = float(cost) if cost is not None else 0.0
+
+        self.calls += 1
+        self.prompt_tokens += p_t
+        self.completion_tokens += c_t
+        self.reasoning_tokens += r_t
+        self.cached_tokens += cached_t
+        self.cost_usd += cost_f
+
+        bucket = self.by_role.setdefault(
+            str(role),
+            {
+                "calls": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "reasoning_tokens": 0,
+                "cached_tokens": 0,
+                "cost_usd": 0.0,
+            },
+        )
+        bucket["calls"] += 1
+        bucket["prompt_tokens"] += p_t
+        bucket["completion_tokens"] += c_t
+        bucket["reasoning_tokens"] += r_t
+        bucket["cached_tokens"] += cached_t
+        bucket["cost_usd"] += cost_f
+
+    def to_dict(self) -> dict[str, Any]:
+        cache_rate = (
+            round(self.cached_tokens / self.prompt_tokens, 4)
+            if self.prompt_tokens > 0
+            else 0.0
+        )
+        return {
+            "calls": self.calls,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "cached_tokens": self.cached_tokens,
+            "cache_hit_rate": cache_rate,
+            "cost_usd": round(self.cost_usd, 6),
+            "by_role": self.by_role,
+        }
+
+
+def wrap_llm_with_usage(llm_fn: LLMCallable, ledger: UsageLedger) -> LLMCallable:
+    """Wraps an `LLMCallable` to record `_usage` metrics into `ledger` cleanly."""
+
+    def _wrapped(
+        messages: list[dict[str, Any]],
+        tool_specs: list[dict[str, Any]],
+        allow_tools: bool,
+        agent_role: str,
+    ) -> dict[str, Any]:
+        resp = llm_fn(messages, tool_specs, allow_tools, agent_role)
+        ledger.record(agent_role, resp)
+        return resp
+
+    return _wrapped
 
 
 @dataclass(frozen=True)
@@ -747,7 +831,7 @@ class ProactiveStrategist:
         prev_compact = 0
 
         for turn in range(self.max_turns + 1):
-            allow_tools = turn < self.max_turns
+            allow_tools = True
             msg_view, prev_compact = compact_messages_blockwise(
                 messages, prev_compact_asst_idx=prev_compact
             )
@@ -942,6 +1026,7 @@ class DiagnosticianCoderSession:
         hypotheses: list[str] = []
         evidence_used: list[str] = []
         changed_files: list[str] = []
+        tool_trace: list[dict[str, str]] = []
         final_notes = ""
         turns_used = 0
 
@@ -982,6 +1067,29 @@ class DiagnosticianCoderSession:
                         changed_files=changed_files,
                         extra_map=extra_map,
                     )
+                out_s = str(out)
+                low_out = out_s.lower()
+                status_tag = (
+                    "err"
+                    if (
+                        low_out.startswith(
+                            (
+                                "error:",
+                                "runtime error",
+                                "sandbox",
+                                "sql error",
+                                "tool_arg_error",
+                                "differential_diagnosis_gate_blocked",
+                            )
+                        )
+                        or "ok=false" in low_out[:80]
+                    )
+                    else "ok"
+                )
+                trace_entry: dict[str, str] = {"tool": t_name, "status": status_tag}
+                if status_tag == "err":
+                    trace_entry["preview"] = out_s[:140]
+                tool_trace.append(trace_entry)
                 self.messages.append(
                     {
                         "role": "tool",
@@ -989,7 +1097,7 @@ class DiagnosticianCoderSession:
                             tc.get("id") or f"coder_{self.iteration}_{turn}"
                         ),
                         "name": t_name,
-                        "content": str(out),
+                        "content": out_s,
                     }
                 )
 
@@ -1022,6 +1130,7 @@ class DiagnosticianCoderSession:
             changed_files=sorted(set(changed_files)),
             hypotheses_recorded=hypotheses,
             evidence_tools_used=evidence_used,
+            tool_trace=tool_trace,
             notes=final_notes,
             turns_used=turns_used,
             policy_hash_before=hash_before,
@@ -1129,6 +1238,7 @@ class ExecutionAuditor:
     def __init__(self, llm_fn: LLMCallable, max_turns: int = 4) -> None:
         self.llm_fn = llm_fn
         self.max_turns = max(1, int(max_turns))
+        self.last_raw_text: str = ""
 
     def audit(
         self,
@@ -1139,6 +1249,7 @@ class ExecutionAuditor:
         base_runs: list[RunRecord],
         tools: WorkspaceTools,
     ) -> list[AuditFinding]:
+        self.last_raw_text = ""
         dev_mean = (
             float(np.mean([r.primary_metric for r in dev_runs])) if dev_runs else 0.0
         )
@@ -1174,14 +1285,16 @@ class ExecutionAuditor:
         ]
 
         for turn in range(self.max_turns):
-            allow_tools = turn < (self.max_turns - 1)
+            # Keep tools enabled on all turns so submit_audit() is always callable!
+            allow_tools = True
             resp = self.llm_fn(
                 messages, AUDITOR_TOOL_SPECS, allow_tools, "execution_auditor"
             )
             content = str(resp.get("content") or "")
+            self.last_raw_text = content
             tool_calls = resp.get("tool_calls") or []
             messages.append(_build_assistant_message(resp))
-            if tool_calls and allow_tools:
+            if tool_calls:
                 for tc in tool_calls:
                     fn_obj = tc.get("function") or {}
                     t_name = str(fn_obj.get("name") or "")
@@ -1205,10 +1318,14 @@ class ExecutionAuditor:
             parsed = _parse_json_object(content)
             if parsed is None:
                 _LOG.warning(
-                    "ExecutionAuditor returned non-JSON output; treating as no findings."
+                    "ExecutionAuditor returned non-JSON output (%r); treating as no findings.",
+                    content[:160],
                 )
                 return []
             return _parse_audit_findings(parsed.get("findings"))
+        self.last_raw_text = (
+            self.last_raw_text or "exhausted max_turns without submit_audit"
+        )
         return []
 
 
@@ -1226,7 +1343,9 @@ __all__ = [
     "LLMCallable",
     "LLMConfig",
     "ProactiveStrategist",
+    "UsageLedger",
     "execute_contract",
     "filter_by_execution_witness",
     "validate_contract_callable",
+    "wrap_llm_with_usage",
 ]

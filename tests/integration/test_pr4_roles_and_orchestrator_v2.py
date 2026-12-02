@@ -964,6 +964,10 @@ def test_orchestrator_v2_live_nle_zero_ticks_written(tmp_path: Path) -> None:
         assert "ticks" not in tables
         assert v2_runs_cnt is not None and int(v2_runs_cnt[0]) >= 4
         assert v2_arch_cnt is not None and int(v2_arch_cnt[0]) >= 2
+        v2_gen_cnt = con.execute("SELECT COUNT(*) FROM v2_generations").fetchone()
+        v2_it_cnt = con.execute("SELECT COUNT(*) FROM v2_iterations").fetchone()
+        assert v2_gen_cnt is not None and int(v2_gen_cnt[0]) == 1
+        assert v2_it_cnt is not None and int(v2_it_cnt[0]) == 1
     finally:
         con.close()
 

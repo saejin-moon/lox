@@ -91,6 +91,44 @@ def main(argv: list[str] | None = None) -> int:
                         f"max_primary={float(mxp):.2f} | avg_steps={float(ms):.0f} | collapses={int(col)}"
                     )
 
+        if "v2_generations" in tables:
+            g_rows = con.execute(
+                """
+                SELECT gen_idx, mode, track, ROUND(baseline_mean_primary, 3),
+                       inner_iterations, inner_exit_reason, promoted, hot_updated,
+                       usage_json, verdicts_json
+                FROM v2_generations
+                ORDER BY gen_idx DESC
+                LIMIT ?
+                """,
+                [max(1, int(args.recent_gens))],
+            ).fetchall()
+            print("\n[Synthesis Generations (`v2_generations`)]")
+            if not g_rows:
+                print("  (none yet)")
+            else:
+                import json
+
+                for r in g_rows:
+                    gi, md, trk, bmp, ii, ex, prom, hot, u_j, v_j = r
+                    u = json.loads(str(u_j or "{}"))
+                    v = json.loads(str(v_j or "[]"))
+                    v_s = (
+                        ", ".join(
+                            f"{x.get('status')}(W={x.get('wealth')},n={x.get('n_pairs')})"
+                            for x in v
+                        )
+                        or "-"
+                    )
+                    p_tok = int(u.get("prompt_tokens", 0) or 0)
+                    c_hit = float(u.get("cache_hit_rate", 0.0) or 0.0)
+                    cost = float(u.get("cost_usd", 0.0) or 0.0)
+                    print(
+                        f"  gen={int(gi):3d} | {md:10s} {trk:4s} | base={float(bmp):.3f} | "
+                        f"iters={int(ii):2d} ({ex}) | prom={bool(prom)} hot={bool(hot)} | "
+                        f"tok={p_tok} cache={c_hit:.0%} ${cost:.4f} | {v_s}"
+                    )
+
         if "frontier_checkpoints" in tables:
             fc_rows = con.execute(
                 """

@@ -94,6 +94,22 @@ def extract_usage_cost(usage: Any) -> float | None:
     return cost_f
 
 
+def extract_cached_tokens(usage: Any) -> int:
+    """Safely extracts provider-reported `cached_tokens` from `prompt_tokens_details`."""
+    if not isinstance(usage, dict):
+        return 0
+    details = usage.get("prompt_tokens_details")
+    raw = details.get("cached_tokens") if isinstance(details, dict) else None
+    if raw is None:
+        raw = usage.get("cached_tokens")
+    if raw is None or isinstance(raw, bool):
+        return 0
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _compact_before_cutoff(
     messages: list[dict[str, Any]],
     *,

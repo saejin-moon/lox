@@ -278,5 +278,126 @@ class RunStore:
         finally:
             con.close()
 
+    def save_generation_event(
+        self,
+        *,
+        gen_idx: int,
+        mode: str,
+        track: str,
+        parent_hash: str,
+        baseline_mean_primary: float,
+        target_cliff_id: str,
+        strategic_brief: str,
+        contract_code: str,
+        inner_iterations: int,
+        inner_exit_reason: str,
+        checkpoints_evaluated: int,
+        promoted: bool,
+        hot_updated: bool,
+        verdicts: list[dict[str, Any]],
+        usage_summary: dict[str, Any],
+    ) -> None:
+        """Persists O(1) per-generation synthesis telemetry into `v2_generations`."""
+        con = connect_db(self.db_path, read_only=False)
+        try:
+            con.execute(
+                """
+                INSERT OR REPLACE INTO v2_generations (
+                    gen_idx, mode, track, parent_hash, baseline_mean_primary,
+                    target_cliff_id, strategic_brief, contract_code,
+                    inner_iterations, inner_exit_reason, checkpoints_evaluated,
+                    promoted, hot_updated, verdicts_json, usage_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    int(gen_idx),
+                    str(mode),
+                    str(track),
+                    str(parent_hash),
+                    float(baseline_mean_primary),
+                    str(target_cliff_id),
+                    str(strategic_brief),
+                    str(contract_code),
+                    int(inner_iterations),
+                    str(inner_exit_reason),
+                    int(checkpoints_evaluated),
+                    bool(promoted),
+                    bool(hot_updated),
+                    json.dumps(verdicts),
+                    json.dumps(usage_summary),
+                ],
+            )
+        finally:
+            con.close()
+
+    def save_iteration_event(
+        self,
+        *,
+        gen_idx: int,
+        iteration: int,
+        workspace_changed: bool,
+        turns_used: int,
+        policy_hash_before: str,
+        policy_hash_after: str,
+        hypotheses: list[str],
+        evidence_tools: list[str],
+        tool_trace: list[dict[str, str]],
+        coder_notes: str,
+        validation_ok: bool | None,
+        validation_error: str,
+        dev_mean_primary: float | None,
+        dev_collapses: int,
+        contract_passed: bool | None,
+        contract_score: float | None,
+        contract_details: str,
+        contract_error: str,
+        auditor_raw_findings: list[dict[str, Any]],
+        auditor_verified_findings: list[dict[str, Any]],
+        auditor_raw_text: str,
+    ) -> None:
+        """Persists O(1) per-iteration Coder/Contract/Auditor telemetry into `v2_iterations`."""
+        event_id = f"g{int(gen_idx)}_it{int(iteration)}"
+        con = connect_db(self.db_path, read_only=False)
+        try:
+            con.execute(
+                """
+                INSERT OR REPLACE INTO v2_iterations (
+                    event_id, gen_idx, iteration, workspace_changed, turns_used,
+                    policy_hash_before, policy_hash_after, hypotheses_json,
+                    evidence_tools_json, tool_trace_json, coder_notes,
+                    validation_ok, validation_error, dev_mean_primary, dev_collapses,
+                    contract_passed, contract_score, contract_details, contract_error,
+                    auditor_raw_findings_json, auditor_verified_findings_json,
+                    auditor_raw_text
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    event_id,
+                    int(gen_idx),
+                    int(iteration),
+                    bool(workspace_changed),
+                    int(turns_used),
+                    str(policy_hash_before),
+                    str(policy_hash_after),
+                    json.dumps(hypotheses),
+                    json.dumps(evidence_tools),
+                    json.dumps(tool_trace),
+                    str(coder_notes)[:2000],
+                    validation_ok,
+                    str(validation_error)[:2000],
+                    dev_mean_primary,
+                    int(dev_collapses),
+                    contract_passed,
+                    contract_score,
+                    str(contract_details)[:1000],
+                    str(contract_error)[:1000],
+                    json.dumps(auditor_raw_findings),
+                    json.dumps(auditor_verified_findings),
+                    str(auditor_raw_text)[:2000],
+                ],
+            )
+        finally:
+            con.close()
+
 
 __all__ = ["RunStore"]
