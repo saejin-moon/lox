@@ -108,6 +108,7 @@ def reset_clean(
                 "tournament_attempts",
                 "stepping_stones",
                 "proactive_branches",
+                "v2_runs",
             ]:
                 try:
                     con.execute(f"DELETE FROM {table}")

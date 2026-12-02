@@ -68,6 +68,32 @@ class BenchmarkAdapter(abc.ABC):
         """
         ...
 
+    def raw_progress_metrics(
+        self, run: dict[str, Any]
+    ) -> tuple[float, dict[str, float]]:
+        """
+        Returns `(primary_metric, aux_metrics)` with ZERO heuristic blending.
+        Subclasses should override to return the pure primary objective alongside
+        unblended secondary observables.
+        """
+        raw_d = run.get("max_depth")
+        if raw_d is None:
+            raw_d = run.get("depth")
+        primary = 1.0 if raw_d is None else float(raw_d)
+        aux: dict[str, float] = {}
+        for k in ("turns", "score", "steps"):
+            if run.get(k) is not None:
+                aux[k] = float(run[k])
+        return primary, aux
+
+    def snapshot_state(self, state: Any) -> dict[str, Any]:
+        """Captures a compact domain-agnostic dict snapshot of `state` for `penultimate_state`."""
+        return {
+            "step": int(getattr(state, "step_count", 0) or 0),
+            "turn": int(getattr(state, "turn", 0) or 0),
+            "depth": int(getattr(state, "depth", 0) or 0),
+        }
+
     def is_horizon_waste(self, run: dict[str, Any]) -> bool:
         """
         Domain-agnostic horizon/stall waste check: True if a non-shard episode

@@ -40,6 +40,7 @@ _EXPECTED_TABLES: tuple[str, ...] = (
     "tournament_attempts",
     "stepping_stones",
     "proactive_branches",
+    "v2_runs",
 )
 
 _EXPECTED_VIEWS: tuple[str, ...] = (

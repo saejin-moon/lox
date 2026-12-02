@@ -451,6 +451,25 @@ CREATE TABLE IF NOT EXISTS proactive_branches (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS v2_runs (
+    run_id VARCHAR PRIMARY KEY,
+    cohort_id VARCHAR DEFAULT '',
+    generation INTEGER DEFAULT 0,
+    policy_hash VARCHAR,
+    seed INTEGER,
+    primary_metric DOUBLE,
+    aux_metrics_json TEXT DEFAULT '{}',
+    steps INTEGER DEFAULT 0,
+    terminal_reason VARCHAR DEFAULT 'horizon',
+    penultimate_state_json TEXT DEFAULT '{}',
+    action_hist_json TEXT DEFAULT '{}',
+    fn_call_counts_json TEXT DEFAULT '{}',
+    entropy_collapse_step INTEGER,
+    action_bytes BLOB,
+    step_byte_offsets BLOB,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE OR REPLACE VIEW champion_runs AS
 SELECT * FROM runs
 WHERE batch_id = (
@@ -862,6 +881,7 @@ def get_schema_markdown(
                 f"- `tournament_attempts`: {_fmt_cols('tournament_attempts')}.",
                 f"- `stepping_stones`: {_fmt_cols('stepping_stones', {'policy_code', 'skills_json'})}.",
                 f"- `proactive_branches`: {_fmt_cols('proactive_branches', {'policy_code', 'skills_json', 'best_policy_code', 'best_skills_json'})}.",
+                f"- `v2_runs`: {_fmt_cols('v2_runs', {'action_bytes', 'step_byte_offsets'})}.",
                 f"- `expert_runs`: {_fmt_cols('expert_runs')}.",
                 f"- `expert_ticks`: {_fmt_cols('expert_ticks')}.",
             ]

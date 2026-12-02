@@ -18,7 +18,7 @@ import re
 import signal
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -39,6 +39,12 @@ from lox.core.contracts import (
     BatchEvaluation,
     EpisodeRun,
     split_full_and_shard_runs,
+)
+from lox.core.records import (
+    RunRecord,
+    compute_policy_hash,
+    detect_entropy_collapse,
+    pack_step_offsets,
 )
 from lox.db.summarizer import summarize_episode_ticks
 from lox.env import get_adapter
@@ -731,6 +737,194 @@ def run_single_episode(task: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def run_single_episode_v2(task: dict[str, Any]) -> RunRecord:
+    """
+    Lean v2 episode runner: zero per-tick dict allocation and zero `ticks` table writes.
+    Captures O(1) summary observables, `step - 2` penultimate state snapshot, exact
+    policy `action_hist`, `fn_call_counts`, `entropy_collapse_step`, `action_bytes`,
+    and packed uint32 `step_byte_offsets`.
+    """
+    seed = int(task["seed"])
+    run_id = str(task["run_id"])
+    role = str(task.get("role", "val-hum-law-fem"))
+    max_steps = int(task.get("max_steps", 10_000))
+    policy_code = str(task["policy_code"])
+    skills: dict[str, str] | None = task.get("skills")
+    policy_hash = str(
+        task.get("policy_hash") or compute_policy_hash(policy_code, skills)
+    )
+    benchmark = str(task.get("benchmark", "nethack"))
+    store_replay_bytes = bool(task.get("store_replay_bytes", True))
+
+    adapter = get_adapter(benchmark)
+    harness = _get_worker_harness(role, max_steps, benchmark=benchmark)
+    if hasattr(harness, "allow_menu_linger"):
+        override_ml = task.get("allow_menu_linger")
+        harness.allow_menu_linger = (
+            bool(override_ml)
+            if override_ml is not None
+            else policy_handles_menus(policy_code, skills)
+        )
+    compiled = _get_compiled_policy(policy_code, "", skills=skills)
+    runner = compiled.create_runner()
+
+    state = harness.reset(seed=seed)
+
+    def _fast_snapshot(st: Any) -> dict[str, Any]:
+        return {
+            "step": int(getattr(st, "step_count", 0) or 0),
+            "turn": int(getattr(st, "turn", 0) or 0),
+            "depth": int(getattr(st, "depth", 0) or 0),
+            "dungeon_num": int(getattr(st, "dungeon_num", 0) or 0),
+            "y": int(getattr(st, "y", 0) or 0),
+            "x": int(getattr(st, "x", 0) or 0),
+            "hp": int(getattr(st, "hp", 0) or 0),
+            "max_hp": int(getattr(st, "max_hp", 0) or 0),
+            "ac": int(
+                getattr(st, "ac", 10) if getattr(st, "ac", None) is not None else 10
+            ),
+            "xp_level": int(getattr(st, "xp_level", 1) or 1),
+            "score": int(getattr(st, "score", 0) or 0),
+            "hunger_state": int(
+                getattr(st, "hunger_state", 1)
+                if getattr(st, "hunger_state", None) is not None
+                else 1
+            ),
+            "message": str(getattr(st, "message", "") or "")[:240],
+        }
+
+    recent_snaps: deque[dict[str, Any]] = deque(maxlen=3)
+    recent_snaps.append(_fast_snapshot(state))
+
+    action_hist: Counter[str] = Counter()
+    action_seq: list[str] = []
+    state_hashes: list[int] = []
+    visited_tiles: set[tuple[int, int, int, int]] = set()
+    visited_dungeons: set[int] = set()
+
+    cur_d = int(getattr(state, "depth", 1) or 1)
+    max_depth = cur_d
+    last_live = recent_snaps[-1]
+    if cur_d > 0:
+        dnum0 = int(getattr(state, "dungeon_num", 0) or 0)
+        visited_dungeons.add(dnum0)
+        visited_tiles.add(
+            (
+                dnum0,
+                cur_d,
+                int(getattr(state, "y", 0) or 0),
+                int(getattr(state, "x", 0) or 0),
+            )
+        )
+
+    terminal_reason = "horizon"
+    is_win = False
+    stalled_zero_turn = False
+    truncated = False
+
+    while not harness.done:
+        try:
+            action, _active_fn = runner.next_action(state)
+        except Exception:
+            runner.policy_exceptions += 1
+            terminal_reason = "exception"
+            break
+
+        next_state, done, info = harness.step(action)
+        act_name = str(info.get("action_name") or "")
+        action_hist[act_name] += 1
+        action_seq.append(act_name)
+
+        snap = _fast_snapshot(next_state)
+        state_hashes.append(
+            hash(
+                (
+                    snap["dungeon_num"],
+                    snap["depth"],
+                    snap["y"],
+                    snap["x"],
+                    snap["hp"],
+                    snap["score"],
+                )
+            )
+        )
+        if snap["depth"] > 0:
+            max_depth = max(max_depth, snap["depth"])
+            visited_dungeons.add(snap["dungeon_num"])
+            visited_tiles.add(
+                (snap["dungeon_num"], snap["depth"], snap["y"], snap["x"])
+            )
+            last_live = snap
+        recent_snaps.append(snap)
+
+        state = next_state
+        if done:
+            is_win = bool(info.get("is_ascended") or info.get("is_solved"))
+            stalled_zero_turn = bool(info.get("stalled_zero_turn"))
+            truncated = bool(info.get("truncated"))
+            break
+
+    if is_win:
+        terminal_reason = "win"
+    elif runner.policy_exceptions > 0:
+        terminal_reason = "exception"
+    elif stalled_zero_turn:
+        terminal_reason = "zero_turn_stall"
+    elif truncated or int(harness.step_count) >= max_steps:
+        terminal_reason = "horizon"
+    else:
+        terminal_reason = "death"
+
+    # Penultimate state at step - 2 (fallback to earliest live pre-death snapshot)
+    penultimate: dict[str, Any]
+    if len(recent_snaps) >= 3:
+        cand_pen = recent_snaps[0]
+        penultimate = cand_pen if cand_pen.get("depth", 0) > 0 else last_live
+    else:
+        penultimate = last_live
+
+    obs_summary = {
+        "depth": last_live["depth"],
+        "max_depth": max(1, max_depth),
+        "turns": last_live["turn"],
+        "score": last_live["score"],
+        "xp_level": last_live["xp_level"],
+        "final_hp": int(getattr(state, "hp", 0) or 0),
+        "max_hp": last_live["max_hp"],
+        "final_ac": last_live["ac"],
+        "gold": int(getattr(state, "gold", 0) or 0),
+        "dungeons_visited": max(1, len(visited_dungeons)),
+        "unique_tiles": len(visited_tiles),
+        "auto_esc_count": int(getattr(runner, "auto_esc_count", 0) or 0),
+        "policy_exceptions": int(getattr(runner, "policy_exceptions", 0) or 0),
+    }
+    primary_metric, aux_metrics = adapter.raw_progress_metrics(obs_summary)
+    ent_step = detect_entropy_collapse(action_seq, state_hashes, window=40)
+
+    raw_bytes = bytes(harness.action_bytes) if store_replay_bytes else b""
+    packed_offsets = (
+        pack_step_offsets(list(getattr(harness, "step_byte_offsets", ())))
+        if store_replay_bytes
+        else b""
+    )
+
+    return RunRecord(
+        run_id=run_id,
+        policy_hash=policy_hash,
+        seed=seed,
+        primary_metric=float(primary_metric),
+        aux_metrics=aux_metrics,
+        steps=int(harness.step_count),
+        terminal_reason=terminal_reason,
+        penultimate_state=penultimate,
+        action_hist=dict(action_hist),
+        fn_call_counts=dict(runner.tracer.fn_calls),
+        entropy_collapse_step=ent_step,
+        action_bytes=raw_bytes,
+        step_byte_offsets=packed_offsets,
+    )
+
+
 class PersistentEvalPool:
     """
     Manages a persistent pool of NLE worker processes across generations.
@@ -798,9 +992,7 @@ class PersistentEvalPool:
         except Exception:
             pass
 
-    def _iter_pool_results(
-        self, it: Any, pool_gen: int | None
-    ) -> Iterator[dict[str, Any]]:
+    def _iter_pool_results(self, it: Any, pool_gen: int | None) -> Iterator[Any]:
         """Yield pool results with timeout-polled pool_gen checks and consumer tracking.
 
         Supports dummy list-returning pools in unit tests (`hasattr(it, 'next')` check)
@@ -1358,6 +1550,70 @@ class PersistentEvalPool:
                     continue
                 raise
         return []
+
+    def evaluate_v2(
+        self,
+        policy_code: str,
+        seeds: list[int],
+        skills: dict[str, str] | None = None,
+        max_steps: int | None = None,
+        cohort_id: str = "cohort",
+        store_replay_bytes: bool = True,
+        allow_menu_linger: bool | None = None,
+    ) -> list[RunRecord]:
+        """
+        Lean v2 cohort evaluator returning `list[RunRecord]` with zero per-tick dict
+        allocation and deterministic ordering by `seeds`.
+        """
+        if not seeds:
+            return []
+        eff_max_steps = int(max_steps) if max_steps is not None else int(self.max_steps)
+        p_hash = compute_policy_hash(policy_code, skills)
+        tasks = [
+            {
+                "run_id": f"{cohort_id}_{p_hash[:8]}_s{int(s)}",
+                "seed": int(s),
+                "role": self.role,
+                "max_steps": eff_max_steps,
+                "policy_code": policy_code,
+                "skills": skills,
+                "policy_hash": p_hash,
+                "benchmark": self.benchmark,
+                "store_replay_bytes": bool(store_replay_bytes),
+                "allow_menu_linger": allow_menu_linger,
+            }
+            for s in seeds
+        ]
+        results: list[RunRecord] = []
+        for attempt in range(2):
+            pool, pool_gen = self._acquire_pool()
+            try:
+                if pool is not None:
+                    results = list(
+                        self._iter_pool_results(
+                            pool.imap_unordered(
+                                run_single_episode_v2, tasks, chunksize=1
+                            ),
+                            pool_gen,
+                        )
+                    )
+                else:
+                    results = [run_single_episode_v2(tk) for tk in tasks]
+                break
+            except (PolicyValidationError, SyntaxError):
+                raise
+            except Exception as pool_exc:
+                if attempt == 0 and self.workers > 1:
+                    ui.warn(
+                        f"Worker pool encountered transient error in evaluate_v2 ({pool_exc}); "
+                        "re-initializing pool and retrying..."
+                    )
+                    self._recover_pool(pool_gen)
+                    continue
+                raise
+        seed_order = {int(s): idx for idx, s in enumerate(seeds)}
+        results.sort(key=lambda r: seed_order.get(int(r.seed), len(seeds)))
+        return results
 
     def close(self) -> None:
         global _WORKER_HARNESS

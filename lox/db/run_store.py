@@ -1,0 +1,282 @@
+"""
+Lean DuckDB `RunStore` for LOX v2 ("Hard Code Nothing").
+Persists `RunRecord` rows into `v2_runs` with ZERO `ticks` table writes, and
+maintains a thread-safe ephemeral ring buffer for counterfactual (`cf:...`) runs.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+from collections import OrderedDict
+from typing import Any
+
+import pyarrow as pa
+
+from lox.author.tools.db_tools import (
+    strip_sql_comments_and_literals,
+    validate_readonly_sql,
+)
+from lox.core.records import RunRecord
+from lox.db.schema import DEFAULT_DB_PATH, connect_db, init_db
+
+_LOG = logging.getLogger(__name__)
+
+
+def _row_to_run_record(row: tuple[Any, ...]) -> RunRecord:
+    (
+        run_id,
+        policy_hash,
+        seed,
+        primary_metric,
+        aux_json,
+        steps,
+        terminal_reason,
+        penult_json,
+        act_hist_json,
+        fn_counts_json,
+        ent_step,
+        act_bytes,
+        step_offsets,
+    ) = row
+    try:
+        aux = json.loads(aux_json) if aux_json else {}
+    except Exception:
+        aux = {}
+    try:
+        penult = json.loads(penult_json) if penult_json else {}
+    except Exception:
+        penult = {}
+    try:
+        act_hist = json.loads(act_hist_json) if act_hist_json else {}
+    except Exception:
+        act_hist = {}
+    try:
+        fn_counts = json.loads(fn_counts_json) if fn_counts_json else {}
+    except Exception:
+        fn_counts = {}
+    return RunRecord(
+        run_id=str(run_id),
+        policy_hash=str(policy_hash or ""),
+        seed=0 if seed is None else int(seed),
+        primary_metric=0.0 if primary_metric is None else float(primary_metric),
+        aux_metrics={str(k): float(v) for k, v in aux.items() if v is not None},
+        steps=0 if steps is None else int(steps),
+        terminal_reason=str(terminal_reason or "horizon"),
+        penultimate_state=penult if isinstance(penult, dict) else {},
+        action_hist={str(k): int(v) for k, v in act_hist.items()},
+        fn_call_counts={str(k): int(v) for k, v in fn_counts.items()},
+        entropy_collapse_step=None if ent_step is None else int(ent_step),
+        action_bytes=bytes(act_bytes) if act_bytes is not None else b"",
+        step_byte_offsets=bytes(step_offsets) if step_offsets is not None else b"",
+    )
+
+
+class RunStore:
+    """
+    Zero-`ticks` persistence layer over DuckDB `v2_runs` + bounded in-memory ephemeral
+    ring buffer (used by counterfactual rollouts and `trace_window`).
+    """
+
+    def __init__(
+        self,
+        db_path: str = DEFAULT_DB_PATH,
+        ephemeral_capacity: int = 256,
+    ) -> None:
+        self.db_path = db_path
+        self._ephemeral_capacity = max(8, int(ephemeral_capacity))
+        self._ephemeral: OrderedDict[str, RunRecord] = OrderedDict()
+        self._ephemeral_lock = threading.RLock()
+        con = init_db(self.db_path)
+        con.close()
+
+    def register_ephemeral_run(self, record: RunRecord) -> None:
+        """Stores a transient run (e.g. `cf:<seq>:<ckpt_id>`) in the in-memory ring buffer."""
+        with self._ephemeral_lock:
+            self._ephemeral[record.run_id] = record
+            self._ephemeral.move_to_end(record.run_id)
+            while len(self._ephemeral) > self._ephemeral_capacity:
+                self._ephemeral.popitem(last=False)
+
+    def get_ephemeral_run(self, run_id: str) -> RunRecord | None:
+        with self._ephemeral_lock:
+            return self._ephemeral.get(str(run_id))
+
+    def save_cohort(
+        self,
+        records: list[RunRecord],
+        cohort_id: str = "",
+        generation: int = 0,
+        store_replay_bytes: bool = True,
+    ) -> int:
+        """Bulk-inserts `RunRecord` rows into `v2_runs` via PyArrow with zero `ticks` writes."""
+        if not records:
+            return 0
+        cols = {
+            "run_id": [r.run_id for r in records],
+            "cohort_id": [str(cohort_id) for _ in records],
+            "generation": [int(generation) for _ in records],
+            "policy_hash": [r.policy_hash for r in records],
+            "seed": [int(r.seed) for r in records],
+            "primary_metric": [float(r.primary_metric) for r in records],
+            "aux_metrics_json": [json.dumps(r.aux_metrics) for r in records],
+            "steps": [int(r.steps) for r in records],
+            "terminal_reason": [str(r.terminal_reason) for r in records],
+            "penultimate_state_json": [
+                json.dumps(r.penultimate_state) for r in records
+            ],
+            "action_hist_json": [json.dumps(r.action_hist) for r in records],
+            "fn_call_counts_json": [json.dumps(r.fn_call_counts) for r in records],
+            "entropy_collapse_step": [
+                None
+                if r.entropy_collapse_step is None
+                else int(r.entropy_collapse_step)
+                for r in records
+            ],
+            "action_bytes": [
+                bytes(r.action_bytes) if store_replay_bytes else b"" for r in records
+            ],
+            "step_byte_offsets": [
+                bytes(r.step_byte_offsets) if store_replay_bytes else b""
+                for r in records
+            ],
+        }
+        tbl = pa.Table.from_pydict(cols)
+        con = connect_db(self.db_path, read_only=False)
+        try:
+            con.execute("BEGIN TRANSACTION")
+            con.register("_tmp_v2_runs", tbl)
+            con.execute(
+                """
+                INSERT OR REPLACE INTO v2_runs (
+                    run_id, cohort_id, generation, policy_hash, seed,
+                    primary_metric, aux_metrics_json, steps, terminal_reason,
+                    penultimate_state_json, action_hist_json, fn_call_counts_json,
+                    entropy_collapse_step, action_bytes, step_byte_offsets
+                )
+                SELECT
+                    run_id, cohort_id, generation, policy_hash, seed,
+                    primary_metric, aux_metrics_json, steps, terminal_reason,
+                    penultimate_state_json, action_hist_json, fn_call_counts_json,
+                    entropy_collapse_step, action_bytes, step_byte_offsets
+                FROM _tmp_v2_runs
+                """
+            )
+            con.unregister("_tmp_v2_runs")
+            con.execute("COMMIT")
+            return len(records)
+        except Exception:
+            try:
+                con.execute("ROLLBACK")
+            except Exception as rb_exc:
+                _LOG.warning("RunStore rollback warning: %s", rb_exc)
+            raise
+        finally:
+            con.close()
+
+    def get_run(self, run_id: str) -> RunRecord | None:
+        """Resolves `run_id` from ephemeral ring buffer first, then DuckDB `v2_runs`."""
+        eph = self.get_ephemeral_run(run_id)
+        if eph is not None:
+            return eph
+        con = connect_db(self.db_path, read_only=True)
+        try:
+            row = con.execute(
+                """
+                SELECT
+                    run_id, policy_hash, seed, primary_metric, aux_metrics_json,
+                    steps, terminal_reason, penultimate_state_json,
+                    action_hist_json, fn_call_counts_json, entropy_collapse_step,
+                    action_bytes, step_byte_offsets
+                FROM v2_runs
+                WHERE run_id = ?
+                LIMIT 1
+                """,
+                [str(run_id)],
+            ).fetchone()
+            return _row_to_run_record(row) if row is not None else None
+        finally:
+            con.close()
+
+    def load_cohort(
+        self,
+        cohort_id: str | None = None,
+        policy_hash: str | None = None,
+        generation: int | None = None,
+        limit: int = 512,
+    ) -> list[RunRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if cohort_id is not None:
+            clauses.append("cohort_id = ?")
+            params.append(str(cohort_id))
+        if policy_hash is not None:
+            clauses.append("policy_hash = ?")
+            params.append(str(policy_hash))
+        if generation is not None:
+            clauses.append("generation = ?")
+            params.append(int(generation))
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(max(1, int(limit)))
+        con = connect_db(self.db_path, read_only=True)
+        try:
+            rows = con.execute(
+                f"""
+                SELECT
+                    run_id, policy_hash, seed, primary_metric, aux_metrics_json,
+                    steps, terminal_reason, penultimate_state_json,
+                    action_hist_json, fn_call_counts_json, entropy_collapse_step,
+                    action_bytes, step_byte_offsets
+                FROM v2_runs
+                {where_sql}
+                ORDER BY seed ASC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [_row_to_run_record(r) for r in rows]
+        finally:
+            con.close()
+
+    def query_sql(self, sql: str, max_rows: int = 50) -> str:
+        """Executes a strictly validated read-only SQL query over `v2_runs` / views."""
+        err, clean, lead_kw = validate_readonly_sql(sql)
+        if err is not None:
+            return err
+        low = strip_sql_comments_and_literals(clean).lower()
+        final_sql = clean
+        if lead_kw in ("select", "with") and " limit " not in f" {low} ":
+            final_sql = f"{clean} LIMIT {int(max_rows)}"
+
+        con = connect_db(self.db_path, read_only=True)
+        try:
+            try:
+                con.execute("SET enable_external_access = false")
+            except Exception:
+                pass
+            cur = con.execute(final_sql)
+            cols = [d[0] for d in (cur.description or ())]
+            rows = cur.fetchmany(int(max_rows))
+            if not cols:
+                return "(no columns returned)"
+            lines = [" | ".join(cols)]
+            lines.append(" | ".join("---" for _ in cols))
+            for r in rows:
+                vals: list[str] = []
+                for v in r:
+                    if isinstance(v, (bytes, bytearray, memoryview)):
+                        vals.append(f"<bytes:{len(v)}>")
+                    else:
+                        vals.append(str(v))
+                lines.append(" | ".join(vals))
+            if not rows:
+                lines.append("(0 rows)")
+            return "\n".join(lines)
+        except Exception as exc:
+            return f"SQL Error: {type(exc).__name__}: {exc}"
+        finally:
+            con.close()
+
+
+__all__ = ["RunStore"]
