@@ -985,9 +985,12 @@ def test_prompts_v2_gamestate_and_runrecord_contracts() -> None:
         LOX_V2_POLICY_API_BRIEF,
         STRATEGIST_SYSTEM_PROMPT,
     )
+
+    # Verify every `.attr` documented in LOX_V2_POLICY_API_BRIEF exists on a live GameState,
+    # WorldMemory, and Action enum.
+    from lox.env.actions import Action
     from lox.env.harness import NetHackHarness
 
-    # Verify every `.attr` documented in LOX_V2_POLICY_API_BRIEF exists on a live GameState
     h = NetHackHarness(max_steps=40)
     try:
         st = h.reset(seed=1)
@@ -1000,6 +1003,24 @@ def test_prompts_v2_gamestate_and_runrecord_contracts() -> None:
         assert len(documented_attrs) >= 20
         missing = [a for a in documented_attrs if not hasattr(st, a)]
         assert not missing, f"Documented GameState attributes missing: {missing}"
+
+        mem_line = [
+            ln for ln in LOX_V2_POLICY_API_BRIEF.splitlines() if "`state.mem`" in ln
+        ][0]
+        mem_attrs = re.findall(r"`\.([a-zA-Z_][a-zA-Z0-9_]*)`", mem_line)
+        assert len(mem_attrs) >= 10
+        missing_mem = [a for a in mem_attrs if not hasattr(st.mem, a)]
+        assert not missing_mem, (
+            f"Documented WorldMemory attributes missing: {missing_mem}"
+        )
+
+        act_line = [
+            ln for ln in LOX_V2_POLICY_API_BRIEF.splitlines() if "Common `Action`" in ln
+        ][0]
+        act_names = re.findall(r"`([A-Z_]+)`", act_line)
+        assert len(act_names) >= 20
+        missing_act = [a for a in act_names if not hasattr(Action, a)]
+        assert not missing_act, f"Documented Action members missing: {missing_act}"
     finally:
         h.close()
 
@@ -1224,3 +1245,334 @@ def test_submit_contract_submit_audit_and_no_consecutive_user_messages(
     sess = DiagnosticianCoderSession(contract, base_runs, inspect_coder_llm)
     sess.step(audit_findings=[], tools=tools)
     assert seen_roles == ["system", "user"]
+
+
+def test_validate_workspace_catches_invalid_action_and_worldmemory_attrs(
+    tmp_path: Path,
+) -> None:
+    from lox.lang.validate_v2 import validate_workspace
+
+    ws = tmp_path / "bad_api_ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "policy.py").write_text(
+        """\
+from lox.env.actions import Action
+
+
+class Policy:
+    def step(self, state):
+        if state.mem.stairs_down_mask is not None:
+            return Action.key(">")
+        return Action.WAIT
+""",
+        encoding="utf-8",
+    )
+    res = validate_workspace(ws, smoke_steps=5)
+    assert not res.ok
+    joined = "\n".join(res.sandbox_errors)
+    assert "Action.key" in joined
+    assert "state.mem.stairs_down_mask" in joined
+
+
+def test_strategist_receives_cohort_telemetry_summary(tmp_path: Path) -> None:
+    from lox.analytics.unsupervised import build_transition_dag, compute_hazard_cliffs
+    from lox.engine.archive import ArchivedPolicy
+
+    db_path = str(tmp_path / "strat_tel.duckdb")
+    ws_dir = tmp_path / "ws"
+    materialize_policy(PolicySnapshot(policy_code=POLICY_BASE), ws_dir)
+    store = RunStore(db_path=db_path)
+    runs = [
+        RunRecord(
+            run_id=f"r{i}",
+            seed=i + 1,
+            policy_hash="abc",
+            primary_metric=1.0,
+            aux_metrics={
+                "turns": float(1000 + 100 * i),
+                "unique_tiles": float(40 + 20 * i),
+            },
+            steps=500,
+            terminal_reason="death",
+            action_hist={"SEARCH": 300, "E": 100, "W": 100},
+            action_bytes=b".",
+            step_byte_offsets=pack_step_offsets([0, 1]),
+        )
+        for i in range(4)
+    ]
+    tools = WorkspaceTools(
+        workspace_dir=ws_dir,
+        run_store=store,
+        cohort_runs=runs,
+        auto_validate=False,
+    )
+    captured_prompts: list[str] = []
+
+    def strat_llm(
+        messages: list[dict[str, Any]],
+        tool_specs: list[dict[str, Any]],
+        allow_tools: bool,
+        agent_role: str,
+    ) -> dict[str, Any]:
+        _ = (tool_specs, allow_tools, agent_role)
+        captured_prompts.append(str(messages[-1].get("content") or ""))
+        return {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "sc_tel",
+                    "function": {
+                        "name": "submit_contract",
+                        "arguments": json.dumps(
+                            {
+                                "strategic_brief": "Telemetry test",
+                                "target_cliff_id": "",
+                                "contract_code": DEFAULT_CAPABILITY_CONTRACT_CODE,
+                            }
+                        ),
+                    },
+                }
+            ],
+        }
+
+    ProactiveStrategist(strat_llm).plan(
+        mode="CAPABILITY",
+        parent_policy=ArchivedPolicy.from_snapshot(
+            PolicySnapshot(policy_code=POLICY_BASE)
+        ),
+        hazard_cliffs=compute_hazard_cliffs(runs),
+        transition_dag=build_transition_dag(runs),
+        tools=tools,
+        base_runs=runs,
+    )
+    assert captured_prompts
+    prompt = captured_prompts[0]
+    assert "### Cohort Telemetry Summary" in prompt
+    assert "SEARCH:1200" in prompt
+    assert "unique_tiles[" in prompt
+    assert "turns[" in prompt
+
+
+def test_purify_inner_loop_enforces_loc_target_and_clears_stale_iterations(
+    tmp_path: Path,
+) -> None:
+    db_path = str(tmp_path / "purify_gate.duckdb")
+    ws_dir = tmp_path / "ws"
+    store = RunStore(db_path=db_path)
+
+    # Seed bloated promoted cold_trunk (generation=1 so gen=5 enters PURIFY)
+    bloated_snap = PolicySnapshot(policy_code=POLICY_BLOATED)
+    archive = TemperingArchive(db_path=db_path, initial_policy=bloated_snap)
+    archive.promote_to_cold_trunk(
+        bloated_snap,
+        EValueVerdict(
+            status="PROMOTE",
+            wealth=25.0,
+            reverse_wealth=1.0,
+            n_pairs=16,
+            wins=16,
+            losses=0,
+            ties=0,
+            mean_delta=1.0,
+            cand_mean_primary=2.0,
+            inc_mean_primary=1.0,
+            cand_exceptions=0,
+            inc_exceptions=0,
+            reason="init",
+        ),
+        generation=1,
+    )
+
+    # Insert a stale ghost iteration row for gen=5 (it=9) to verify cleanup on start
+    store.save_iteration_event(
+        gen_idx=5,
+        iteration=9,
+        workspace_changed=True,
+        turns_used=1,
+        policy_hash_before="old",
+        policy_hash_after="old2",
+        hypotheses=[],
+        evidence_tools=[],
+        tool_trace=[],
+        coder_notes="stale ghost row",
+        validation_ok=True,
+        validation_error="",
+        dev_mean_primary=1.0,
+        dev_collapses=0,
+        contract_passed=False,
+        contract_score=0.0,
+        contract_details="",
+        contract_error="",
+        auditor_raw_findings=[],
+        auditor_verified_findings=[],
+        auditor_raw_text="",
+    )
+
+    # Half-trimmed policy: only ~6% smaller (<20%), then fully purified policy (>50% smaller)
+    half_trimmed = POLICY_BLOATED.replace(
+        "        y = 2\n        return x + y\n", "        return x + 2\n"
+    )
+
+    def strat_llm(
+        messages: list[dict[str, Any]],
+        tool_specs: list[dict[str, Any]],
+        allow_tools: bool,
+        agent_role: str,
+    ) -> dict[str, Any]:
+        _ = (messages, tool_specs, allow_tools, agent_role)
+        return {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "sc_p",
+                    "function": {
+                        "name": "submit_contract",
+                        "arguments": json.dumps(
+                            {
+                                "strategic_brief": "Purify dead helpers",
+                                "target_cliff_id": "",
+                                "contract_code": (
+                                    "def evaluate_contract(cohort, baseline):\n"
+                                    "    return {'passed': True, 'score': 1.0, 'details': 'ok'}\n"
+                                ),
+                            }
+                        ),
+                    },
+                }
+            ],
+        }
+
+    def aud_llm(
+        messages: list[dict[str, Any]],
+        tool_specs: list[dict[str, Any]],
+        allow_tools: bool,
+        agent_role: str,
+    ) -> dict[str, Any]:
+        _ = (messages, tool_specs, allow_tools, agent_role)
+        return {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "sa_p",
+                    "function": {
+                        "name": "submit_audit",
+                        "arguments": '{"findings": []}',
+                    },
+                }
+            ],
+        }
+
+    coder_state = {"calls": 0, "saw_loc_feedback": False}
+
+    def coder_llm(
+        messages: list[dict[str, Any]],
+        tool_specs: list[dict[str, Any]],
+        allow_tools: bool,
+        agent_role: str,
+    ) -> dict[str, Any]:
+        _ = (tool_specs, allow_tools, agent_role)
+        coder_state["calls"] += 1
+        last_user = str(messages[-1].get("content") or "")
+        if "PURIFY LOC reduction target not yet met" in last_user:
+            coder_state["saw_loc_feedback"] = True
+        if coder_state["calls"] == 1:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "h1",
+                        "function": {
+                            "name": "record_hypotheses",
+                            "arguments": json.dumps(
+                                {
+                                    "hypotheses": [
+                                        "Unused helper A is dead code",
+                                        "Unused helper B is dead code",
+                                    ],
+                                    "discriminating_check": "python_slice_logs",
+                                }
+                            ),
+                        },
+                    },
+                    {
+                        "id": "e1",
+                        "function": {
+                            "name": "python_slice_logs",
+                            "arguments": json.dumps({"code": "result = len(runs)"}),
+                        },
+                    },
+                ],
+            }
+        if coder_state["calls"] == 2:
+            # Iteration 1 edit: small trim (<20% LOC reduction) -> must NOT stop as SATISFIED
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "w1",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps(
+                                {"path": "policy.py", "content": half_trimmed}
+                            ),
+                        },
+                    }
+                ],
+            }
+        if coder_state["calls"] == 3:
+            return {"content": "Trimmed helper A slightly."}
+        if coder_state["calls"] == 4:
+            # Iteration 2 edit: full trim (>50% LOC reduction) -> MUST pass SATISFIED & PROMOTE
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "w2",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps(
+                                {"path": "policy.py", "content": POLICY_PURIFIED}
+                            ),
+                        },
+                    }
+                ],
+            }
+        return {"content": "Removed both dead helpers."}
+
+    pool = _SyntheticEvalPool(lambda _code, _seed: 2.0)
+    orch = OrchestratorV2(
+        archive=archive,
+        run_store=store,
+        eval_pool=pool,  # type: ignore[arg-type]
+        strategist=ProactiveStrategist(strat_llm),
+        auditor=ExecutionAuditor(aud_llm),
+        coder_llm_fn=coder_llm,
+        workspace_dir=ws_dir,
+        config=OrchestratorV2Config(
+            max_inner_iters=4,
+            base_seeds_n=4,
+            dev_seeds_n=4,
+            evalue_batch_size=8,
+            evalue_max_n=128,
+            smoke_steps=10,
+        ),
+    )
+    summary = orch.run_generation(5)
+    assert summary.mode == "PURIFY"
+    assert summary.inner_iterations == 2
+    assert summary.inner_exit_reason == "SATISFIED"
+    assert coder_state["saw_loc_feedback"] is True
+    assert summary.promoted is True
+
+    # Stale ghost iteration 9 from before restart MUST be gone
+    con = connect_db(db_path, read_only=True)
+    try:
+        it_rows = [
+            int(r[0])
+            for r in con.execute(
+                "SELECT iteration FROM v2_iterations WHERE gen_idx = 5 ORDER BY iteration"
+            ).fetchall()
+        ]
+        assert it_rows == [1, 2]
+    finally:
+        con.close()

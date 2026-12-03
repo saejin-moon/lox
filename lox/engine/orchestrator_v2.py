@@ -89,12 +89,19 @@ def materialize_policy(policy: PolicySnapshot, workspace_dir: Path) -> None:
 
 
 def select_top_checkpoints(
-    checkpoints: list[InnerCheckpoint], k: int = 2
+    checkpoints: list[InnerCheckpoint],
+    k: int = 2,
+    *,
+    mode: GateMode = "CAPABILITY",
+    incumbent_loc: int | None = None,
+    min_purify_loc_reduction: float = 0.20,
 ) -> list[InnerCheckpoint]:
     """
     Selects up to `k` distinct-by-hash peak checkpoints from the inner loop:
     1. Best acceptance-contract checkpoint (`passed`, `contract_score.score`, `mean_primary`)
     2. Highest `mean_primary` checkpoint (`mean_primary`, `contract_score.score`)
+    In `PURIFY` mode, prefers checkpoints meeting the required LOC compression ratio
+    when any exist so outer-gate finalists don't automatically bounce off `REJECT_PURIFY_LOC`.
     Never blindly trusts only the final iteration.
     """
     if not checkpoints:
@@ -110,6 +117,17 @@ def select_top_checkpoints(
         ):
             by_hash[ckpt.policy_hash] = ckpt
     pool = list(by_hash.values())
+
+    if mode == "PURIFY" and incumbent_loc is not None and incumbent_loc > 0:
+        safe_inc = max(1, int(incumbent_loc))
+        eligible = [
+            c
+            for c in pool
+            if (1.0 - (float(c.policy.total_loc) / float(safe_inc)))
+            >= float(min_purify_loc_reduction)
+        ]
+        if eligible:
+            pool = eligible
 
     selected: list[InnerCheckpoint] = []
     seen: set[str] = set()
@@ -154,6 +172,7 @@ class OrchestratorV2Config:
     evalue_batch_size: int = 16
     evalue_max_n: int = 256
     purify_interval: int = 5
+    purify_min_loc_reduction: float = 0.20
     hot_stall_threshold: int = 2
     hot_valley_tolerance: float = 0.50
     top_checkpoints_k: int = 2
@@ -294,6 +313,9 @@ class OrchestratorV2:
         coder_llm_fn: LLMCallable,
         ledger: UsageLedger,
     ) -> GenerationSummary:
+
+        # Clear any stale `v2_iterations` rows left over from an interrupted run of `gen_idx`
+        self.run_store.clear_generation_iterations(gen_idx)
 
         ui.info(
             f"[v2 gen={gen_idx}] mode={mode} track={track} "
@@ -591,14 +613,30 @@ class OrchestratorV2:
                 auditor_raw_text=self.auditor.last_raw_text,
             )
 
-            # Mechanical exit override: contract passed & zero verified execution witnesses
-            if c_score.passed and not verified_findings:
+            # Mechanical exit override: contract passed, zero verified execution witnesses,
+            # AND in PURIFY mode the candidate actually meets the outer-gate LOC reduction target.
+            purify_loc_miss: AuditFinding | None = None
+            if mode == "PURIFY":
+                inc_loc = max(1, int(self.archive.cold_trunk.total_loc))
+                cand_loc = int(cand_snap.total_loc)
+                reduction = 1.0 - (float(cand_loc) / float(inc_loc))
+                if reduction < float(cfg.purify_min_loc_reduction):
+                    purify_loc_miss = AuditFinding.from_purify_loc_miss(
+                        cand_loc=cand_loc,
+                        inc_loc=inc_loc,
+                        min_reduction=float(cfg.purify_min_loc_reduction),
+                    )
+
+            if c_score.passed and not verified_findings and purify_loc_miss is None:
                 exit_reason = "SATISFIED"
                 break
 
-            audit_feedback = verified_findings or [
-                AuditFinding.from_contract_miss(c_score)
-            ]
+            next_feedback: list[AuditFinding] = list(verified_findings)
+            if not c_score.passed and not next_feedback:
+                next_feedback.append(AuditFinding.from_contract_miss(c_score))
+            if purify_loc_miss is not None:
+                next_feedback.append(purify_loc_miss)
+            audit_feedback = next_feedback
 
         if not checkpoints:
             self.archive.record_no_change(gen_idx)
@@ -638,10 +676,16 @@ class OrchestratorV2:
             )
 
         # 5. Select peak inner checkpoints (never blindly trust only the last iteration)
-        finalists = select_top_checkpoints(checkpoints, k=cfg.top_checkpoints_k)
+        incumbent_entry = self.archive.cold_trunk
+        finalists = select_top_checkpoints(
+            checkpoints,
+            k=cfg.top_checkpoints_k,
+            mode=mode,
+            incumbent_loc=int(incumbent_entry.total_loc),
+            min_purify_loc_reduction=float(cfg.purify_min_loc_reduction),
+        )
 
         # 6. Outer Gate: Anytime-Valid Sequential E-Value Test on Strictly Unseen Seeds
-        incumbent_entry = self.archive.cold_trunk
         incumbent_snap = incumbent_entry.to_snapshot()
         promoted = False
         hot_updated = False
@@ -661,6 +705,7 @@ class OrchestratorV2:
                 batch_size=cfg.evalue_batch_size,
                 max_n=cfg.evalue_max_n,
                 max_steps=cfg.max_steps,
+                min_purify_loc_reduction=float(cfg.purify_min_loc_reduction),
             )
             verdict_tags.append(
                 f"{verdict.status}(W={verdict.wealth:.2f},n={verdict.n_pairs},d={verdict.mean_delta:+.3f})"

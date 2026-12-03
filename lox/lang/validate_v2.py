@@ -6,6 +6,7 @@ workspace validation.
 
 from __future__ import annotations
 
+import ast
 import json
 import shutil
 import subprocess
@@ -16,9 +17,74 @@ from pathlib import Path
 from typing import Any
 
 from lox.env import get_adapter
+from lox.env.actions import Action
+from lox.env.memory import WorldMemory
 from lox.lang.bundle import load_skills_dir
 from lox.lang.compiler import compile_policy_package
 from lox.lang.sandbox import PolicyValidationError, validate_python_code
+
+_WORLD_MEMORY_PUBLIC_ATTRS: frozenset[str] = frozenset(
+    a for a in dir(WorldMemory()) if not a.startswith("_")
+)
+
+
+def _check_api_attributes(source: str, filename: str) -> list[str]:
+    """
+    Fast AST check catching hallucinated `Action.<attr>` (e.g. `Action.key`) and
+    non-existent `state.mem.<attr>` (e.g. `state.mem.stairs_down_mask`) before smoke execution.
+    """
+    try:
+        tree = ast.parse(source, filename=filename)
+    except SyntaxError:
+        return []
+
+    action_aliases: set[str] = set()
+    redefined_action = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "lox.env.actions":
+            for alias in node.names:
+                if alias.name == "Action":
+                    action_aliases.add(alias.asname or "Action")
+        elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name == "Action":
+                redefined_action = True
+    if not redefined_action and "Action" not in action_aliases:
+        action_aliases.add("Action")
+
+    errors: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute) or node.attr.startswith("_"):
+            continue
+        # 1. Catch invalid `Action.<attr>` (e.g. `Action.key`)
+        if (
+            isinstance(node.value, ast.Name)
+            and node.value.id in action_aliases
+            and not hasattr(Action, node.attr)
+        ):
+            hint = (
+                " Use top-level `from lox.env.actions import key` instead of `Action.key`."
+                if node.attr == "key"
+                else " Check valid `Action` enum members (e.g. `Action.DOWN`, `Action.OPEN`, `Action.EAT`, `Action.WAIT`)."
+            )
+            errors.append(
+                f"{filename}:{node.lineno}: Invalid Action attribute `{node.value.id}.{node.attr}`.{hint}"
+            )
+        # 2. Catch invalid `state.mem.<attr>` / `st.mem.<attr>`
+        elif (
+            isinstance(node.value, ast.Attribute)
+            and node.value.attr == "mem"
+            and isinstance(node.value.value, ast.Name)
+            and node.value.value.id in ("state", "st")
+            and node.attr not in _WORLD_MEMORY_PUBLIC_ATTRS
+        ):
+            errors.append(
+                f"{filename}:{node.lineno}: Invalid WorldMemory attribute "
+                f"`{node.value.value.id}.mem.{node.attr}`. Available attributes include: "
+                "level_exits, remembered_chars, remembered_glyphs, passable_mask, "
+                "safe_passable_mask, door_mask, locked_doors, visited, visit_count, "
+                "searched_counts, stair_graph, consecutive_stalls, is_oscillating."
+            )
+    return errors
 
 
 @dataclass
@@ -181,6 +247,8 @@ def validate_workspace(
         validate_python_code(policy_code, filename="policy.py")
     except (PolicyValidationError, SyntaxError) as exc:
         sandbox_errors.append(f"policy.py: {exc}")
+    else:
+        sandbox_errors.extend(_check_api_attributes(policy_code, "policy.py"))
 
     for sk_key, sk_src in sorted(skills.items()):
         rel_fn = f"skills/{sk_key}.py"
@@ -188,6 +256,8 @@ def validate_workspace(
             validate_python_code(sk_src, filename=rel_fn)
         except (PolicyValidationError, SyntaxError) as exc:
             sandbox_errors.append(f"{rel_fn}: {exc}")
+        else:
+            sandbox_errors.extend(_check_api_attributes(sk_src, rel_fn))
 
     if ruff_errors or sandbox_errors:
         return ValidationResult(

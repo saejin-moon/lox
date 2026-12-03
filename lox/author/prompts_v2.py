@@ -14,8 +14,10 @@ from typing import Any
 LOX_V2_POLICY_API_BRIEF = """\
 Policy API (Python 3.11+, sandboxed):
 - Entrypoint: `policy.py` (`class Policy` with `step(self, state)` or generator `run(self, state)`) returning `Action` / `key(ch)` / `seq(...)` / `repeat(...)` / `extcmd(...)` from `lox.env.actions`.
-- Skills live under `skills/<mod>.py` or `skills/<domain>/<mod>.py` (import directly, e.g. `from skills.nav import ...`).
+- Actions (`from lox.env.actions import Action, key, seq, repeat, extcmd, DIR_DELTAS`): `key(ch)` is a top-level function (NOT `Action.key`). Common `Action` enum members: `N`/`E`/`S`/`W`/`NE`/`SE`/`SW`/`NW`, `UP`/`DOWN`, `WAIT`, `MORE`, `ESC`, `SEARCH`, `OPEN`, `CLOSE`, `KICK`, `PICKUP`, `DROP`, `EAT`, `QUAFF`, `READ`, `WEAR`, `WIELD`, `TAKEOFF`, `APPLY`, `PRAY`, `LOOT`, `FIGHT`, `FIRE`, `ZAP`, `LOOK`.
+- Skills live under `skills/<mod>.py` or `skills/<domain>/<mod>.py` (import directly in `policy.py` or callers so module registration runs, e.g. `from skills.nav import ...`).
 - `state` (`GameState`): `.hp`, `.max_hp`, `.depth`, `.dungeon_num`, `.level_num`, `.turn`, `.step_count`, `.y`, `.x`, `.ac`, `.xp_level`, `.gold`, `.score`, `.message`, `.waiting_for_space`, `.in_yn_prompt`, `.in_menu`, `.in_text_prompt`, `.in_getdir_prompt`, `.in_getobj_prompt`, `.visible_monsters()`, `.visible_objects()`, `.inventory`, `.mem` (`WorldMemory`), `.bfs_distances(...)`, `.path_step(...)`.
+- `state.mem` (`WorldMemory`): `.remembered_chars`, `.remembered_glyphs`, `.passable_mask`, `.safe_passable_mask`, `.door_mask`, `.locked_doors`, `.visited`, `.visit_count`, `.searched_counts`, `.level_exits` (`dict[(dnum, dlvl), dict[(y, x), glyph]]`), `.stair_graph`, `.consecutive_stalls`, `.is_oscillating`, `.last_action_zero_turn`.
 """
 
 STRATEGIST_SYSTEM_PROMPT = f"""\

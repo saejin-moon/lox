@@ -330,6 +330,17 @@ class RunStore:
         finally:
             con.close()
 
+    def clear_generation_iterations(self, gen_idx: int) -> None:
+        """Removes any prior `v2_iterations` rows for `gen_idx` before starting/restarting it."""
+        con = connect_db(self.db_path, read_only=False)
+        try:
+            con.execute(
+                "DELETE FROM v2_iterations WHERE gen_idx = ?",
+                [int(gen_idx)],
+            )
+        finally:
+            con.close()
+
     def save_iteration_event(
         self,
         *,

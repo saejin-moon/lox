@@ -183,6 +183,30 @@ class AuditFinding:
             kind="contract_miss",
         )
 
+    @classmethod
+    def from_purify_loc_miss(
+        cls,
+        *,
+        cand_loc: int,
+        inc_loc: int,
+        min_reduction: float,
+    ) -> AuditFinding:
+        safe_inc = max(1, int(inc_loc))
+        reduction = 1.0 - (float(cand_loc) / float(safe_inc))
+        target_loc = int(safe_inc * (1.0 - float(min_reduction)))
+        return cls(
+            seed=None,
+            start_step=0,
+            end_step=0,
+            observed_behavior=(
+                f"PURIFY LOC reduction target not yet met: {cand_loc} / {safe_inc} LOC "
+                f"({reduction:.1%} reduced; need >= {min_reduction:.0%}, i.e. <= {target_loc} LOC). "
+                "Continue trimming dead code / redundant branches while maintaining non-inferiority."
+            ),
+            affected_run_fraction=1.0,
+            kind="purify_loc_miss",
+        )
+
     def format_for_prompt(self) -> str:
         if self.kind == "execution_witness" and self.seed is not None:
             return (
@@ -527,6 +551,88 @@ def _is_exc_terminal(term: str) -> bool:
     return str(term or "").startswith(("policy_error", "loop_guard", "exception"))
 
 
+def _format_cohort_telemetry_summary(runs: list[RunRecord]) -> str:
+    """
+    Domain-agnostic aggregate telemetry rollup for the Strategist:
+    - Top aggregate action frequencies across all runs (`action_hist`)
+    - Terminal reason breakdown
+    - Quantiles (`p10 / p50 / p90 / max`) of `primary_metric`, `steps`, and numeric `aux_metrics`
+    """
+    if not runs:
+        return "(no runs)"
+
+    n = len(runs)
+    lines: list[str] = []
+
+    # 1. Aggregate action distribution across the cohort
+    action_totals: dict[str, int] = {}
+    action_run_presence: dict[str, int] = {}
+    for r in runs:
+        for k, v in (r.action_hist or {}).items():
+            if v is None or isinstance(v, bool):
+                continue
+            try:
+                cnt = int(v)
+            except (TypeError, ValueError):
+                continue
+            if cnt <= 0:
+                continue
+            key_s = str(k)
+            action_totals[key_s] = action_totals.get(key_s, 0) + cnt
+            action_run_presence[key_s] = action_run_presence.get(key_s, 0) + 1
+
+    total_actions = sum(action_totals.values())
+    if total_actions > 0:
+        top_actions = sorted(action_totals.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
+        act_parts = [
+            f"{k}:{cnt}({100.0 * cnt / total_actions:.1f}%, {action_run_presence.get(k, 0)}/{n} runs)"
+            for k, cnt in top_actions
+        ]
+        lines.append(
+            f"Actions (unique={len(action_totals)}, total={total_actions}): "
+            + ", ".join(act_parts)
+        )
+    else:
+        lines.append("Actions: (none recorded)")
+
+    # 2. Terminal reason distribution
+    reason_counts: dict[str, int] = {}
+    for r in runs:
+        tr = str(r.terminal_reason if r.terminal_reason is not None else "unknown")
+        reason_counts[tr] = reason_counts.get(tr, 0) + 1
+    top_reasons = sorted(reason_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+    lines.append(
+        "Terminals: "
+        + ", ".join(f"{k}={cnt}({100.0 * cnt / n:.0f}%)" for k, cnt in top_reasons)
+    )
+
+    # 3. Quantiles across numeric aux_metrics (sorted, strictly domain-agnostic)
+    aux_buckets: dict[str, list[float]] = {}
+    for r in runs:
+        for k, v in (r.aux_metrics or {}).items():
+            if v is None or isinstance(v, bool):
+                continue
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fv):
+                aux_buckets.setdefault(str(k), []).append(fv)
+
+    if aux_buckets:
+        q_parts: list[str] = []
+        for k in sorted(aux_buckets.keys())[:12]:
+            arr = np.asarray(aux_buckets[k], dtype=np.float64)
+            p10, p50, p90 = np.percentile(arr, [10, 50, 90])
+            vmax = float(np.max(arr))
+            q_parts.append(
+                f"{k}[p10={p10:.1f}, p50={p50:.1f}, p90={p90:.1f}, max={vmax:.1f}]"
+            )
+        lines.append("Aux quantiles: " + " | ".join(q_parts))
+
+    return "\n".join(lines)
+
+
 def _format_cohort_table(
     runs: list[RunRecord], worst_k: int = 8, best_k: int = 2
 ) -> str:
@@ -811,6 +917,8 @@ class ProactiveStrategist:
             f"### Unsupervised Hazard Cliffs\n{cliff_block}\n\n"
             f"{transition_dag.format_summary()}\n"
             f"{frontier_sec}\n"
+            f"### Cohort Telemetry Summary\n"
+            f"{_format_cohort_telemetry_summary(base_runs)}\n\n"
             f"### Baseline Cohort\n"
             f"{_format_cohort_table(base_runs, worst_k=8, best_k=2)}\n\n"
             "Batch any needed inspection calls, then call `submit_contract` "
@@ -1003,11 +1111,12 @@ class DiagnosticianCoderSession:
         hash_before = compute_policy_hash(pol_before, sk_before)
 
         # Mechanical differential diagnosis gate is mandatory on every diagnosis/audit
-        # turn; only a pure syntax/lint/smoke `validation_error` repair skips re-hypothesizing.
-        is_pure_validation_repair = bool(audit_findings) and all(
-            f.kind == "validation_error" for f in audit_findings
+        # turn; only pure mechanical repairs (`validation_error` or `purify_loc_miss`
+        # after contract pass) skip re-hypothesizing.
+        is_pure_mechanical_repair = bool(audit_findings) and all(
+            f.kind in ("validation_error", "purify_loc_miss") for f in audit_findings
         )
-        require_diagnosis = not is_pure_validation_repair
+        require_diagnosis = not is_pure_mechanical_repair
 
         # Avoid consecutive `role="user"` messages on Iteration 1 (breaks strict chat templates).
         if not (self.iteration == 1 and not audit_findings):
@@ -1021,8 +1130,8 @@ class DiagnosticianCoderSession:
                 f"Latest Cohort:\n"
                 f"{_format_cohort_table(active_runs, worst_k=8, best_k=2)}\n\n"
                 + (
-                    "Fix the validation errors above so `validate_workspace` passes."
-                    if is_pure_validation_repair
+                    "Apply the mechanical fix above directly so validation and LOC targets pass."
+                    if is_pure_mechanical_repair
                     else "Batch `record_hypotheses` + discriminating evidence calls before editing."
                 )
             )
