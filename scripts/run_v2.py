@@ -29,7 +29,7 @@ from lox.author.roles_v2 import (
     ProactiveStrategist,
 )
 from lox.db.run_store import RunStore
-from lox.db.schema import DEFAULT_DB_PATH
+from lox.db.schema import DEFAULT_DB_PATH, connect_db
 from lox.engine.archive import TemperingArchive
 from lox.engine.evalue_gate import PolicySnapshot
 from lox.engine.frontier_store import FrontierCheckpointStore
@@ -55,6 +55,30 @@ def _load_policy_from_dir(src_dir: Path) -> PolicySnapshot | None:
     sk_dir = src_dir / "skills"
     skills = load_skills_dir(sk_dir) if sk_dir.is_dir() else {}
     return PolicySnapshot(policy_code=pol_code, skills=skills)
+
+
+def _resolve_start_gen(
+    db_path: str, explicit_start_gen: int | None, fresh_archive: bool
+) -> int:
+    """Auto-resumes at `MAX(completed gen) + 1` unless `--start-gen` or `--fresh-archive` is set."""
+    if explicit_start_gen is not None:
+        return int(explicit_start_gen)
+    if fresh_archive or not os.path.exists(db_path):
+        return 1
+    con = connect_db(db_path, read_only=True)
+    try:
+        tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
+        if "v2_generations" in tables:
+            row = con.execute("SELECT MAX(gen_idx) FROM v2_generations").fetchone()
+            if row is not None and row[0] is not None:
+                return int(row[0]) + 1
+        if "v2_archive" in tables:
+            row_a = con.execute("SELECT MAX(generation) FROM v2_archive").fetchone()
+            if row_a is not None and row_a[0] is not None and int(row_a[0]) > 0:
+                return int(row_a[0]) + 1
+        return 1
+    finally:
+        con.close()
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -102,7 +126,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) // 2))
     p.add_argument("--role", default="val-hum-law-fem", help="NetHack role string.")
     p.add_argument(
-        "--start-gen", type=int, default=1, help="Starting generation index."
+        "--start-gen",
+        type=int,
+        default=None,
+        help="Starting generation index (default: auto-resume from last completed generation + 1).",
     )
     p.add_argument("--generations", type=int, default=20, help="Number of generations.")
     p.add_argument("--max-inner-iters", type=int, default=16)
@@ -186,6 +213,11 @@ def main(argv: list[str] | None = None) -> int:
         role=str(args.role),
     )
 
+    start_gen = _resolve_start_gen(
+        args.db_path, args.start_gen, bool(args.fresh_archive)
+    )
+    ui.info(f"[v2 launch] start_gen={start_gen} (generations={int(args.generations)})")
+
     eval_pool = PersistentEvalPool(
         workers=max(1, int(args.workers)),
         role=str(args.role),
@@ -208,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
             checkpoint_adapter=ckpt_adapter,
         )
         summaries = orch.run_campaign(
-            start_gen=int(args.start_gen),
+            start_gen=start_gen,
             num_generations=int(args.generations),
         )
         promoted_cnt = sum(1 for s in summaries if s.promoted)
