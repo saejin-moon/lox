@@ -773,7 +773,7 @@ def _parse_json_object(content: str) -> dict[str, Any] | None:
 class ProactiveStrategist:
     """Inspects unsupervised cohort telemetry once per generation and emits a `GenerationContract`."""
 
-    def __init__(self, llm_fn: LLMCallable, max_turns: int = 6) -> None:
+    def __init__(self, llm_fn: LLMCallable, max_turns: int = 8) -> None:
         self.llm_fn = llm_fn
         self.max_turns = max(1, int(max_turns))
 
@@ -880,6 +880,16 @@ class ProactiveStrategist:
                             "tool_call_id": str(tc.get("id") or f"strat_{turn}"),
                             "name": t_name,
                             "content": str(out),
+                        }
+                    )
+                if self.max_turns >= 2 and turn == (self.max_turns - 1):
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Final turn: call `submit_contract(strategic_brief, "
+                                "target_cliff_id, contract_code)` now."
+                            ),
                         }
                     )
                 continue
@@ -1235,7 +1245,7 @@ class ExecutionAuditor:
     `filter_by_execution_witness` by the caller.
     """
 
-    def __init__(self, llm_fn: LLMCallable, max_turns: int = 4) -> None:
+    def __init__(self, llm_fn: LLMCallable, max_turns: int = 6) -> None:
         self.llm_fn = llm_fn
         self.max_turns = max(1, int(max_turns))
         self.last_raw_text: str = ""
@@ -1311,6 +1321,13 @@ class ExecutionAuditor:
                             "tool_call_id": str(tc.get("id") or f"aud_{turn}"),
                             "name": t_name,
                             "content": str(out),
+                        }
+                    )
+                if self.max_turns >= 3 and turn == (self.max_turns - 2):
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "Final turn next: call `submit_audit(findings=...)` now.",
                         }
                     )
                 continue

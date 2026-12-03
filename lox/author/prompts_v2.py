@@ -179,7 +179,7 @@ _TOOL_QUERY_RUNS_SQL = _fn_spec(
 
 _TOOL_PYTHON_SLICE = _fn_spec(
     "python_slice_logs",
-    "Sandboxed Python over `runs` (list of RunRecord summary dicts); use print(...).",
+    "Sandboxed Python over `runs` (list of RunRecord dicts); math/statistics/collections/json/np pre-bound (no imports); inspect keys via list(runs[0].keys()); use print(...).",
     {"code": {"type": "string", "description": "Python snippet."}},
     ["code"],
 )
