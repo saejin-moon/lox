@@ -11,10 +11,112 @@ import os
 import re
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 from lox.ui.console import ui
+
+
+def _is_local_endpoint(url: str) -> bool:
+    """Returns True when `url` targets loopback/local-host interfaces."""
+    try:
+        host = (urlparse(str(url or "")).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+
+
+def resolve_chat_completions_url(provider: str, base_url: str | None = None) -> str:
+    """
+    Resolves and normalizes the OpenAI-compatible `/chat/completions` URL for `provider`.
+    Handles standard OpenAI base URLs (bare host `:8080`, `/v1`, or full `/v1/chat/completions`).
+    """
+    prov = str(provider or "openrouter").strip().lower()
+    raw = str(base_url or "").strip()
+    if not raw:
+        if prov == "openrouter":
+            return "https://openrouter.ai/api/v1/chat/completions"
+        if prov == "gemini":
+            return "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        if prov == "polystrata":
+            raw = (
+                os.environ.get("POLYSTRATA_BASE_URL")
+                or os.environ.get("STRATA_BASE_URL")
+                or "http://127.0.0.1:8080/v1"
+            ).strip()
+        else:
+            return "https://api.openai.com/v1/chat/completions"
+
+    cleaned = raw.rstrip("/")
+    if cleaned.endswith(("/chat/completions", "/completions", "/messages")):
+        return cleaned
+    if cleaned.endswith(("/v1", "/openai")):
+        return f"{cleaned}/chat/completions"
+    return f"{cleaned}/v1/chat/completions"
+
+
+def _split_think_tags(content: str) -> tuple[str, str]:
+    """
+    Separates `<think>...</think>` (and truncated unclosed `<think>...`) blocks from `content`.
+    Returns `(cleaned_content, extracted_thinking)`.
+    """
+    raw = str(content or "")
+    if "<think>" not in raw:
+        return raw, ""
+
+    blocks: list[str] = [
+        m.strip()
+        for m in re.findall(r"<think>(.*?)</think>", raw, flags=re.DOTALL)
+        if m.strip()
+    ]
+    cleaned = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL)
+    if "<think>" in cleaned:
+        before, after = cleaned.split("<think>", 1)
+        cleaned = before
+        if after.strip():
+            blocks.append(after.strip())
+    return cleaned.strip(), "\n\n".join(blocks)
+
+
+def probe_openai_compat_models(
+    provider: str,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    timeout_s: float = 5.0,
+) -> list[str]:
+    """
+    Probes `/v1/models` on a local or OpenAI-compatible server (e.g. PolyStrata) at startup.
+    Returns discovered model IDs or `[]` (logging a warning on connection failure).
+    """
+    comp_url = resolve_chat_completions_url(provider, base_url)
+    if comp_url.endswith("/chat/completions"):
+        models_url = comp_url[: -len("/chat/completions")] + "/models"
+    else:
+        parsed = urlparse(comp_url)
+        models_url = f"{parsed.scheme}://{parsed.netloc}/v1/models"
+    key = resolve_api_key(provider, api_key) or "polystrata-local"
+    try:
+        with httpx.Client(timeout=timeout_s) as client:
+            resp = client.get(
+                models_url,
+                headers={"Authorization": f"Bearer {key}"},
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+    except Exception as exc:
+        ui.warn(
+            f"[llm probe] Could not reach {models_url} ({type(exc).__name__}: {str(exc)[:120]})"
+        )
+        return []
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        return []
+    return [
+        str(item["id"])
+        for item in data
+        if isinstance(item, dict) and item.get("id") is not None
+    ]
 
 
 def resolve_api_key(provider: str, explicit_key: str | None = None) -> str:
@@ -30,6 +132,9 @@ def resolve_api_key(provider: str, explicit_key: str | None = None) -> str:
         "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
         "openai": ("OPENAI_API_KEY",),
         "anthropic": ("ANTHROPIC_API_KEY",),
+        "polystrata": ("POLYSTRATA_API_KEY", "STRATA_API_KEY"),
+        "openai_compat": ("OPENAI_API_KEY", "LOCAL_API_KEY"),
+        "local": ("LOCAL_API_KEY", "OPENAI_API_KEY"),
     }
     primary = env_order_by_provider.get(
         prov, ("OPENROUTER_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY")
@@ -354,17 +459,14 @@ def call_llm_api(
     allow_tools: bool = True,
     tool_specs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Dispatches a single chat completion request to OpenRouter, OpenAI, or Gemini."""
-    prov = str(provider or "openrouter").lower()
-    if prov == "openrouter":
-        url = base_url or "https://openrouter.ai/api/v1/chat/completions"
-    elif prov == "gemini":
-        url = (
-            base_url
-            or "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-        )
-    else:
-        url = base_url or "https://api.openai.com/v1/chat/completions"
+    """Dispatches a single chat completion request to OpenRouter, OpenAI, Gemini, or PolyStrata."""
+    prov = str(provider or "openrouter").strip().lower()
+    url = resolve_chat_completions_url(prov, base_url)
+    is_local_target = prov in (
+        "polystrata",
+        "local",
+        "openai_compat",
+    ) or _is_local_endpoint(url)
 
     model_id = str(model)
     if prov == "openrouter" and ":" not in model_id:
@@ -465,7 +567,7 @@ def call_llm_api(
                         }
                         break
 
-    eff = str(reasoning_effort or "").lower() if prov == "openrouter" else ""
+    eff = str(reasoning_effort or "").strip().lower()
     effective_max_tokens = max(1, int(max_tokens))
     payload: dict[str, Any] = {
         "model": model_id,
@@ -477,17 +579,34 @@ def call_llm_api(
         # Keep tool definitions static across turns so provider prefix caches match on wrap-up turns.
         payload["tools"] = tool_specs
         payload["tool_choice"] = "auto" if allow_tools else "none"
-    if prov == "openrouter" and eff and eff != "none":
-        payload["reasoning"] = {"effort": eff}
+    if prov == "openrouter":
+        if eff and eff != "none":
+            payload["reasoning"] = {"effort": eff}
+    elif prov == "polystrata" and eff:
+        payload["reasoning_effort"] = "off" if eff == "none" else eff
+    elif prov in ("openai", "openai_compat", "local") and eff and eff != "none":
+        payload["reasoning_effort"] = eff
+
+    eff_api_key = str(api_key or "").strip()
+    if is_local_target and not eff_api_key:
+        eff_api_key = "polystrata-local"
 
     headers = {
-        "Authorization": f"Bearer {api_key}",
+        "Authorization": f"Bearer {eff_api_key}",
         "Content-Type": "application/json",
     }
-    if not api_key or api_key in ("your-api-key", "sk-or-v1-..."):
+    if (not is_local_target) and (
+        not eff_api_key or eff_api_key in ("your-api-key", "sk-or-v1-...")
+    ):
         raise PermissionError(
             f"Missing or placeholder API key for provider '{prov}'. Set the matching API key in `.env` or pass `--api-key`."
         )
+
+    req_timeout: float | httpx.Timeout = (
+        httpx.Timeout(connect=10.0, read=600.0, write=30.0, pool=30.0)
+        if is_local_target
+        else 180.0
+    )
 
     should_strip_routing = False
     attempt_usages: list[dict[str, Any]] = []
@@ -499,7 +618,7 @@ def call_llm_api(
                     payload["model"] = str(payload["model"])[: -len(suffix)]
                     break
         try:
-            with httpx.Client(timeout=180.0) as client:
+            with httpx.Client(timeout=req_timeout) as client:
                 resp = client.post(url, headers=headers, json=payload)
                 _raise_if_auth_error(resp)
                 # Step down oversized max_tokens if an individual OpenRouter provider caps at 32768
@@ -511,7 +630,7 @@ def call_llm_api(
                     payload["max_tokens"] = 32768
                     resp = client.post(url, headers=headers, json=payload)
                     _raise_if_auth_error(resp)
-                # Only downgrade/strip `reasoning` on parameter-rejection 400/422 responses
+                # Only downgrade/strip `reasoning` or `reasoning_effort` on parameter-rejection 400/422 responses
                 if resp.status_code in (400, 422) and "reasoning" in payload:
                     cur_eff = str(payload["reasoning"].get("effort", "")).lower()
                     if cur_eff == "max":
@@ -520,6 +639,16 @@ def call_llm_api(
                         _raise_if_auth_error(resp)
                     if resp.status_code in (400, 422):
                         payload.pop("reasoning", None)
+                        resp = client.post(url, headers=headers, json=payload)
+                        _raise_if_auth_error(resp)
+                if resp.status_code in (400, 422) and "reasoning_effort" in payload:
+                    cur_re = str(payload.get("reasoning_effort") or "").lower()
+                    if cur_re in ("xhigh", "max"):
+                        payload["reasoning_effort"] = "high"
+                        resp = client.post(url, headers=headers, json=payload)
+                        _raise_if_auth_error(resp)
+                    if resp.status_code in (400, 422):
+                        payload.pop("reasoning_effort", None)
                         resp = client.post(url, headers=headers, json=payload)
                         _raise_if_auth_error(resp)
                 resp.raise_for_status()
@@ -542,27 +671,26 @@ def call_llm_api(
                     raise ValueError(
                         f"Empty choices in LLM response: {str(data)[:200]}"
                     )
-                msg_obj = choices[0].get("message") or {}
+                msg_obj = dict(choices[0].get("message") or {})
                 usage = data.get("usage") or {}
                 if isinstance(usage, dict) and usage:
                     attempt_usages.append(usage)
                 msg_obj["_usage"] = usage
                 if len(attempt_usages) > 1:
                     msg_obj["_retry_usages"] = list(attempt_usages[:-1])
-                reasoning = (
+                raw_reasoning = (
                     msg_obj.get("reasoning") or msg_obj.get("reasoning_content") or ""
                 )
-                content = msg_obj.get("content") or ""
-                if not reasoning and content:
-                    m_think = re.findall(
-                        r"<think>(.*?)</think>", content, flags=re.DOTALL
-                    )
-                    if m_think:
-                        reasoning = "\n\n".join(t.strip() for t in m_think)
-                msg_obj["_reasoning"] = reasoning
+                raw_content = str(msg_obj.get("content") or "")
+                clean_content, think_reasoning = _split_think_tags(raw_content)
+                if think_reasoning and not raw_reasoning:
+                    raw_reasoning = think_reasoning
+                if "<think>" in raw_content:
+                    msg_obj["content"] = clean_content
+                msg_obj["_reasoning"] = raw_reasoning
 
-                if not content and not msg_obj.get("tool_calls"):
-                    if reasoning:
+                if not clean_content and not msg_obj.get("tool_calls"):
+                    if raw_reasoning:
                         raise ReasoningExhaustedError(
                             "LLM exhausted max_tokens inside reasoning without emitting content or tool_calls"
                         )
@@ -581,12 +709,26 @@ def call_llm_api(
                 if isinstance(payload.get("reasoning"), dict)
                 else ""
             )
+            cur_re_eff = str(payload.get("reasoning_effort") or "").lower()
             if (not reasoning_retried) and cur_eff in ("max", "high", "medium"):
                 reasoning_retried = True
                 payload["reasoning"] = {"effort": "low"}
                 ui.warn(
                     f"[{agent_role}] Reasoning exhausted max_tokens at effort={cur_eff}; "
                     "retrying once with effort=low..."
+                )
+                continue
+            if (not reasoning_retried) and cur_re_eff in (
+                "xhigh",
+                "max",
+                "high",
+                "medium",
+            ):
+                reasoning_retried = True
+                payload["reasoning_effort"] = "low"
+                ui.warn(
+                    f"[{agent_role}] Reasoning exhausted max_tokens at reasoning_effort={cur_re_eff}; "
+                    "retrying once with reasoning_effort=low..."
                 )
                 continue
             _attach_failed_usages(exc, attempt_usages)

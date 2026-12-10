@@ -23,6 +23,10 @@ if _REPO_ROOT not in sys.path:
 
 from dotenv import load_dotenv
 
+from lox.author.llm_client import (
+    probe_openai_compat_models,
+    resolve_chat_completions_url,
+)
 from lox.author.roles import (
     ExecutionAuditor,
     LLMConfig,
@@ -103,11 +107,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Ignore existing archive rows and seed fresh from workspace/starter.",
     )
-    p.add_argument("--provider", default="openrouter", help="LLM provider.")
+    p.add_argument(
+        "--provider",
+        default="openrouter",
+        help="Primary LLM provider (openrouter, openai, gemini, polystrata, openai_compat).",
+    )
     p.add_argument(
         "--model",
         default="z-ai/glm-5.3-flash:nitro",
         help="Primary LLM model (used by Diagnostician-Coder and default for others).",
+    )
+    p.add_argument(
+        "--strategist-provider",
+        default=None,
+        help="Optional provider override for ProactiveStrategist (e.g. openrouter while Coder runs polystrata).",
     )
     p.add_argument(
         "--strategist-model",
@@ -115,9 +128,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional override model for ProactiveStrategist.",
     )
     p.add_argument(
+        "--strategist-base-url",
+        default=None,
+        help="Optional base URL override for ProactiveStrategist.",
+    )
+    p.add_argument(
+        "--strategist-api-key",
+        default=None,
+        help="Optional API key override for ProactiveStrategist.",
+    )
+    p.add_argument(
+        "--auditor-provider",
+        default=None,
+        help="Optional provider override for ExecutionAuditor.",
+    )
+    p.add_argument(
         "--auditor-model",
         default=None,
         help="Optional override model for ExecutionAuditor.",
+    )
+    p.add_argument(
+        "--auditor-base-url",
+        default=None,
+        help="Optional base URL override for ExecutionAuditor.",
+    )
+    p.add_argument(
+        "--auditor-api-key",
+        default=None,
+        help="Optional API key override for ExecutionAuditor.",
     )
     p.add_argument("--api-key", default=None, help="Explicit API key override.")
     p.add_argument("--base-url", default=None, help="Optional custom OpenAI base URL.")
@@ -174,6 +212,91 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def build_role_llm_configs(
+    args: argparse.Namespace,
+) -> tuple[LLMConfig, LLMConfig, LLMConfig]:
+    """Builds `(coder_cfg, strategist_cfg, auditor_cfg)` with optional per-role overrides."""
+    coder_cfg = LLMConfig(
+        provider=args.provider,
+        model=args.model,
+        api_key=args.api_key,
+        base_url=args.base_url,
+        max_tokens=max(1024, int(args.max_tokens)),
+        reasoning_effort=args.reasoning_effort,
+        routing=args.routing,
+    )
+    strat_prov = args.strategist_provider or args.provider
+    # Only inherit --base-url / --api-key when Strategist shares the primary provider;
+    # otherwise let the Strategist provider resolve its own default endpoint and env key.
+    strat_same_prov = (
+        str(strat_prov).strip().lower() == str(args.provider).strip().lower()
+    )
+    strat_cfg = LLMConfig(
+        provider=strat_prov,
+        model=args.strategist_model or args.model,
+        api_key=(
+            args.strategist_api_key
+            if args.strategist_api_key is not None
+            else (args.api_key if strat_same_prov else None)
+        ),
+        base_url=(
+            args.strategist_base_url
+            if args.strategist_base_url is not None
+            else (args.base_url if strat_same_prov else None)
+        ),
+        max_tokens=max(1024, int(args.max_tokens)),
+        reasoning_effort=args.reasoning_effort,
+        routing=args.routing
+        if strat_same_prov or str(strat_prov).lower() == "openrouter"
+        else "",
+    )
+    aud_prov = args.auditor_provider or args.provider
+    aud_same_prov = str(aud_prov).strip().lower() == str(args.provider).strip().lower()
+    aud_cfg = LLMConfig(
+        provider=aud_prov,
+        model=args.auditor_model or args.model,
+        api_key=(
+            args.auditor_api_key
+            if args.auditor_api_key is not None
+            else (args.api_key if aud_same_prov else None)
+        ),
+        base_url=(
+            args.auditor_base_url
+            if args.auditor_base_url is not None
+            else (args.base_url if aud_same_prov else None)
+        ),
+        max_tokens=max(1024, int(args.auditor_max_tokens)),
+        reasoning_effort="low" if args.reasoning_effort != "none" else "none",
+        routing=args.routing
+        if aud_same_prov or str(aud_prov).lower() == "openrouter"
+        else "",
+    )
+    return coder_cfg, strat_cfg, aud_cfg
+
+
+def _probe_local_endpoints(configs: tuple[LLMConfig, ...]) -> None:
+    """Checks `/v1/models` once per unique local/OpenAI-compat endpoint for early startup diagnostics."""
+    seen: set[tuple[str, str]] = set()
+    for cfg in configs:
+        prov = str(cfg.provider or "").strip().lower()
+        url = resolve_chat_completions_url(prov, cfg.base_url)
+        if prov not in ("polystrata", "local", "openai_compat") and not (
+            "127.0.0.1" in url or "localhost" in url or "::1" in url
+        ):
+            continue
+        key = (url, cfg.model)
+        if key in seen:
+            continue
+        seen.add(key)
+        models = probe_openai_compat_models(prov, cfg.base_url, cfg.api_key)
+        if models:
+            ui.info(f"[lox llm probe] {prov} -> {url} (loaded models={models[:5]})")
+            if cfg.model not in models:
+                ui.warn(
+                    f"[lox llm probe] Requested model '{cfg.model}' not in {prov} /models list: {models}"
+                )
+
+
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     args = parse_args(argv)
@@ -202,33 +325,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     materialize_policy(archive.cold_trunk.to_snapshot(), workspace_dir)
 
-    coder_cfg = LLMConfig(
-        provider=args.provider,
-        model=args.model,
-        api_key=args.api_key,
-        base_url=args.base_url,
-        max_tokens=max(1024, int(args.max_tokens)),
-        reasoning_effort=args.reasoning_effort,
-        routing=args.routing,
-    )
-    strat_cfg = LLMConfig(
-        provider=args.provider,
-        model=args.strategist_model or args.model,
-        api_key=args.api_key,
-        base_url=args.base_url,
-        max_tokens=max(1024, int(args.max_tokens)),
-        reasoning_effort=args.reasoning_effort,
-        routing=args.routing,
-    )
-    aud_cfg = LLMConfig(
-        provider=args.provider,
-        model=args.auditor_model or args.model,
-        api_key=args.api_key,
-        base_url=args.base_url,
-        max_tokens=max(1024, int(args.auditor_max_tokens)),
-        reasoning_effort="low" if args.reasoning_effort != "none" else "none",
-        routing=args.routing,
-    )
+    coder_cfg, strat_cfg, aud_cfg = build_role_llm_configs(args)
+    _probe_local_endpoints((coder_cfg, strat_cfg, aud_cfg))
 
     cfg = OrchestratorConfig(
         max_inner_iters=int(args.max_inner_iters),

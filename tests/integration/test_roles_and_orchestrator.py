@@ -2585,3 +2585,234 @@ def test_aborted_generation_persists_usage_and_does_not_advance_auto_resume(
     assert int(usage.get("prompt_tokens", 0)) >= 120
     assert int(usage.get("completion_tokens", 0)) >= 30
     assert _resolve_start_gen(db_path, None, False) == 1
+
+
+def test_polystrata_url_normalization_and_localhost_auth_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from lox.author.llm_client import (
+        call_llm_api,
+        probe_openai_compat_models,
+        resolve_api_key,
+        resolve_chat_completions_url,
+    )
+
+    monkeypatch.delenv("POLYSTRATA_BASE_URL", raising=False)
+    monkeypatch.delenv("STRATA_BASE_URL", raising=False)
+    monkeypatch.delenv("POLYSTRATA_API_KEY", raising=False)
+    monkeypatch.delenv("STRATA_API_KEY", raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-secret")
+
+    # Polystrata must not inherit unrelated OPENROUTER_API_KEY
+    assert resolve_api_key("polystrata") == ""
+    assert (
+        resolve_chat_completions_url("polystrata")
+        == "http://127.0.0.1:8080/v1/chat/completions"
+    )
+    assert (
+        resolve_chat_completions_url("polystrata", "http://127.0.0.1:9000/v1")
+        == "http://127.0.0.1:9000/v1/chat/completions"
+    )
+    assert (
+        resolve_chat_completions_url("polystrata", "http://localhost:8082")
+        == "http://localhost:8082/v1/chat/completions"
+    )
+    assert (
+        resolve_chat_completions_url(
+            "polystrata", "http://127.0.0.1:8080/v1/chat/completions"
+        )
+        == "http://127.0.0.1:8080/v1/chat/completions"
+    )
+
+    captured: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        status_code: int = 200
+        text: str = ""
+
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_FakeClient":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def post(
+            self, url: str, headers: dict[str, str], json: dict[str, Any]
+        ) -> _FakeResp:
+            captured.append({"url": url, "headers": headers, "json": json})
+            return _FakeResp(
+                {
+                    "choices": [{"message": {"content": "hello local"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                }
+            )
+
+        def get(self, url: str, headers: dict[str, str]) -> _FakeResp:
+            captured.append({"get_url": url, "headers": headers})
+            return _FakeResp({"data": [{"id": "Qwen4-35B-A3B"}]})
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+
+    out = call_llm_api(
+        provider="polystrata",
+        model="Qwen4-35B-A3B",
+        api_key="",
+        base_url="http://127.0.0.1:8080/v1",
+        max_tokens=2048,
+        reasoning_effort="none",
+        routing="",
+        agent_role="coder",
+        messages=[{"role": "user", "content": "hi"}],
+        allow_tools=False,
+    )
+    assert out["content"] == "hello local"
+    assert captured[0]["url"] == "http://127.0.0.1:8080/v1/chat/completions"
+    assert captured[0]["headers"]["Authorization"] == "Bearer polystrata-local"
+    assert captured[0]["json"]["reasoning_effort"] == "off"
+
+    models = probe_openai_compat_models("polystrata", "http://127.0.0.1:8080/v1")
+    assert models == ["Qwen4-35B-A3B"]
+    assert captured[1]["get_url"] == "http://127.0.0.1:8080/v1/models"
+
+
+def test_polystrata_think_tag_stripping_and_reasoning_effort_stepdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from lox.author.llm_client import call_llm_api
+
+    sent_payloads: list[dict[str, Any]] = []
+    responses: list[tuple[int, dict[str, Any]]] = [
+        # Attempt 1: truncated inside unclosed <think> -> ReasoningExhaustedError, retry at low!
+        (
+            200,
+            {
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"content": "<think>deep thought without end..."},
+                    }
+                ],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 100},
+            },
+        ),
+        # Attempt 2: retried at low, emits <think>...</think> + clean answer
+        (
+            200,
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": '<think>concise check</think>\n\n{"ok": true}'
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 55, "completion_tokens": 30},
+            },
+        ),
+    ]
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict[str, Any]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError(
+                    "err",
+                    request=httpx.Request(
+                        "POST", "http://127.0.0.1:8080/v1/chat/completions"
+                    ),
+                    response=httpx.Response(self.status_code),
+                )
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_FakeClient":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def post(
+            self, _url: str, headers: dict[str, str], json: dict[str, Any]
+        ) -> _FakeResp:
+            _ = headers
+            sent_payloads.append(dict(json))
+            code, body = responses.pop(0)
+            return _FakeResp(code, body)
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+
+    out = call_llm_api(
+        provider="polystrata",
+        model="Qwen4-35B-A3B",
+        api_key="",
+        base_url=None,
+        max_tokens=2048,
+        reasoning_effort="high",
+        routing="",
+        agent_role="coder",
+        messages=[{"role": "user", "content": "check"}],
+        allow_tools=False,
+    )
+    assert [p.get("reasoning_effort") for p in sent_payloads] == ["high", "low"]
+    assert out["content"] == '{"ok": true}'
+    assert out["_reasoning"] == "concise check"
+    assert len(out["_retry_usages"]) == 1
+
+
+def test_run_lox_parse_args_hybrid_provider_overrides() -> None:
+    from scripts.run_lox import build_role_llm_configs, parse_args
+
+    args = parse_args(
+        [
+            "--provider",
+            "polystrata",
+            "--model",
+            "Qwen4-35B-A3B",
+            "--base-url",
+            "http://127.0.0.1:8080/v1",
+            "--strategist-provider",
+            "openrouter",
+            "--strategist-model",
+            "z-ai/glm-5.3-flash",
+            "--routing",
+            "nitro",
+        ]
+    )
+    coder_cfg, strat_cfg, aud_cfg = build_role_llm_configs(args)
+    assert coder_cfg.provider == "polystrata"
+    assert coder_cfg.model == "Qwen4-35B-A3B"
+    assert coder_cfg.base_url == "http://127.0.0.1:8080/v1"
+    assert strat_cfg.provider == "openrouter"
+    assert strat_cfg.model == "z-ai/glm-5.3-flash"
+    # Hybrid override must not leak local PolyStrata base_url onto OpenRouter strategist.
+    assert strat_cfg.base_url is None
+    assert strat_cfg.routing == "nitro"
+    assert aud_cfg.provider == "polystrata"
+    assert aud_cfg.base_url == "http://127.0.0.1:8080/v1"
