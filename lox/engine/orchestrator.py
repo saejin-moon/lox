@@ -167,9 +167,9 @@ def select_top_checkpoints(
 class OrchestratorConfig:
     """Runtime hyperparameters for `Orchestrator`."""
 
-    max_inner_iters: int = 16
+    max_inner_iters: int = 6
     base_seeds_n: int = 64
-    dev_seeds_n: int = 32
+    dev_seeds_n: int = 64
     max_steps: int = 10_000
     evalue_alpha: float = 0.05
     evalue_beta: float = 0.05
@@ -186,7 +186,8 @@ class OrchestratorConfig:
     smoke_steps: int = 200
     role: str = "val-hum-law-fem"
     wiki_db_path: str = DEFAULT_WIKI_DB
-    coder_max_turns_per_step: int = 16
+    coder_max_turns_per_step: int = 8
+    plateau_patience: int = 3
 
 
 @dataclass(frozen=True)
@@ -303,6 +304,36 @@ class Orchestrator:
                 coder_llm_fn=coder_llm_wrapped,
                 ledger=ledger,
             )
+        except BaseException as exc:
+            u_dict = ledger.to_dict()
+            ui.warn(
+                f"[lox gen={gen_idx}] aborted ({type(exc).__name__}); "
+                f"recorded calls={u_dict['calls']} cost=${u_dict['cost_usd']:.4f}"
+            )
+            if ledger.calls > 0:
+                try:
+                    self.run_store.save_generation_event(
+                        gen_idx=gen_idx,
+                        mode=mode,
+                        track=track,
+                        parent_hash=parent_policy.policy_hash,
+                        baseline_mean_primary=float(parent_policy.primary_metric),
+                        target_cliff_id="",
+                        strategic_brief="",
+                        contract_code="",
+                        inner_iterations=0,
+                        inner_exit_reason=f"ABORTED:{type(exc).__name__}",
+                        checkpoints_evaluated=0,
+                        promoted=False,
+                        hot_updated=False,
+                        verdicts=[],
+                        usage_summary=u_dict,
+                    )
+                except Exception as save_exc:
+                    _LOG.warning(
+                        "Failed persisting aborted generation telemetry: %s", save_exc
+                    )
+            raise
         finally:
             self.strategist.llm_fn = orig_strat_llm
             self.auditor.llm_fn = orig_aud_llm
@@ -473,6 +504,7 @@ class Orchestrator:
         inner_iters = 0
         exit_reason = "max_iters"
         consecutive_turn_exhaustions = 0
+        no_improve_streak = 0
         next_skip_diagnosis = False
 
         def _revert_workspace(target: str) -> str:
@@ -539,6 +571,20 @@ class Orchestrator:
                     auditor_verified_findings=[],
                     auditor_raw_text="",
                 )
+                coder_session.record_attempt_outcome(
+                    iteration=it,
+                    policy_hash=edit_summary.policy_hash_before,
+                    changed_files=edit_summary.changed_files,
+                    dev_mean=None,
+                    contract_passed=None,
+                    contract_score=None,
+                    outcome=(
+                        "no_change_turn_limit"
+                        if edit_summary.hit_turn_limit
+                        else "no_change"
+                    ),
+                    notes=edit_summary.notes,
+                )
                 if edit_summary.hit_turn_limit and consecutive_turn_exhaustions < 2:
                     consecutive_turn_exhaustions += 1
                     had_diag = bool(
@@ -595,6 +641,16 @@ class Orchestrator:
                     auditor_verified_findings=[],
                     auditor_raw_text="",
                 )
+                coder_session.record_attempt_outcome(
+                    iteration=it,
+                    policy_hash=edit_summary.policy_hash_after,
+                    changed_files=edit_summary.changed_files,
+                    dev_mean=None,
+                    contract_passed=None,
+                    contract_score=None,
+                    outcome="validation_error",
+                    notes=val.format_summary()[:100],
+                )
                 audit_feedback = [AuditFinding.from_validation_error(val)]
                 continue
 
@@ -646,7 +702,7 @@ class Orchestrator:
                 mean_primary=dev_mean,
             )
             checkpoints.append(new_ckpt)
-            if best_ckpt is None or (
+            improved_best = best_ckpt is None or (
                 1 if new_ckpt.contract_score.passed else 0,
                 new_ckpt.contract_score.score,
                 new_ckpt.mean_primary,
@@ -654,23 +710,54 @@ class Orchestrator:
                 1 if best_ckpt.contract_score.passed else 0,
                 best_ckpt.contract_score.score,
                 best_ckpt.mean_primary,
-            ):
-                best_ckpt = new_ckpt
-
-            # Role 3 (0.5): Evidence-Gated Execution Auditor (paired against base_dev_runs)
-            raw_findings = self.auditor.audit(
-                contract=contract,
-                contract_score=c_score,
-                dev_runs=dev_runs,
-                base_runs=base_dev_runs,
-                tools=tools,
             )
-            verified_findings = filter_by_execution_witness(
-                raw_findings, dev_runs, min_frac=cfg.auditor_min_frac
+            if improved_best:
+                best_ckpt = new_ckpt
+                no_improve_streak = 0
+            else:
+                no_improve_streak += 1
+
+            dev_exc = sum(
+                1
+                for r in dev_runs
+                if (
+                    "exception" in str(r.terminal_reason or "").lower()
+                    or int(r.aux_metrics.get("policy_exceptions", 0) or 0) > 0
+                )
             )
             dev_collapses = sum(
                 1 for r in dev_runs if r.entropy_collapse_step is not None
             )
+            base_collapses = sum(
+                1 for r in base_dev_runs if r.entropy_collapse_step is not None
+            )
+            base_col_rate = (
+                (base_collapses / len(base_dev_runs)) if base_dev_runs else 0.0
+            )
+            dev_col_rate = (dev_collapses / len(dev_runs)) if dev_runs else 0.0
+            collapse_spike = dev_collapses >= 2 and (
+                dev_col_rate > base_col_rate + 0.10
+            )
+
+            # Gate ExecutionAuditor LLM calls strictly to contract passes, runtime exceptions,
+            # or entropy-collapse spikes (clean contract misses already receive deterministic
+            # `AuditFinding.from_contract_miss(c_score)` feedback at $0 extra LLM spend).
+            if c_score.passed or dev_exc > 0 or collapse_spike:
+                raw_findings = self.auditor.audit(
+                    contract=contract,
+                    contract_score=c_score,
+                    dev_runs=dev_runs,
+                    base_runs=base_dev_runs,
+                    tools=tools,
+                )
+                verified_findings = filter_by_execution_witness(
+                    raw_findings, dev_runs, min_frac=cfg.auditor_min_frac
+                )
+                aud_raw_text = self.auditor.last_raw_text
+            else:
+                raw_findings = []
+                verified_findings = []
+                aud_raw_text = "(skipped: clean contract miss)"
             self.run_store.save_iteration_event(
                 gen_idx=gen_idx,
                 iteration=it,
@@ -710,7 +797,7 @@ class Orchestrator:
                     }
                     for f in verified_findings
                 ],
-                auditor_raw_text=self.auditor.last_raw_text,
+                auditor_raw_text=aud_raw_text,
             )
 
             # Mechanical exit override: contract passed, zero verified execution witnesses,
@@ -727,8 +814,34 @@ class Orchestrator:
                         min_reduction=float(cfg.purify_min_loc_reduction),
                     )
 
-            if c_score.passed and not verified_findings and purify_loc_miss is None:
+            satisfied = (
+                c_score.passed and not verified_findings and purify_loc_miss is None
+            )
+            coder_session.record_attempt_outcome(
+                iteration=it,
+                policy_hash=cand_hash,
+                changed_files=edit_summary.changed_files,
+                dev_mean=dev_mean,
+                contract_passed=c_score.passed,
+                contract_score=c_score.score,
+                outcome=(
+                    "SATISFIED"
+                    if satisfied
+                    else ("best_so_far" if improved_best else "no_improvement")
+                ),
+                notes=edit_summary.notes,
+            )
+
+            if satisfied:
                 exit_reason = "SATISFIED"
+                break
+
+            if (
+                int(cfg.plateau_patience) > 0
+                and no_improve_streak >= int(cfg.plateau_patience)
+                and best_ckpt is not None
+            ):
+                exit_reason = "PLATEAU"
                 break
 
             next_feedback: list[AuditFinding] = list(verified_findings)

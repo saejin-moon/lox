@@ -2023,3 +2023,565 @@ def test_strategist_rejects_trivial_capability_contract_and_coder_recovers_turn_
     assert summary.inner_iterations == 2
     assert summary.inner_exit_reason == "SATISFIED"
     assert summary.promoted is True
+
+
+def test_call_llm_api_reasoning_exhausted_caps_retries_and_bills_ledger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from lox.author.llm_client import ReasoningExhaustedError, call_llm_api
+    from lox.author.roles import UsageLedger, wrap_llm_with_usage
+
+    sent_efforts: list[str] = []
+    responses: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        status_code: int = 200
+
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_FakeClient":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def post(
+            self, url: str, headers: dict[str, str], json: dict[str, Any]
+        ) -> _FakeResp:
+            reasoning = json.get("reasoning")
+            effort = (
+                str(reasoning.get("effort"))
+                if isinstance(reasoning, dict) and reasoning.get("effort") is not None
+                else "none"
+            )
+            sent_efforts.append(effort)
+            return _FakeResp(responses.pop(0))
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+
+    # Case 1: One reasoning exhaustion on medium retries once at low and succeeds,
+    # billing both attempts into UsageLedger via _retry_usages.
+    responses.extend(
+        [
+            {
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"content": None, "reasoning": "thinking..."},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 200,
+                    "completion_tokens_details": {"reasoning_tokens": 180},
+                },
+            },
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": "ok"},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 110,
+                    "completion_tokens": 50,
+                    "completion_tokens_details": {"reasoning_tokens": 20},
+                },
+            },
+        ]
+    )
+    ledger = UsageLedger()
+    wrapped = wrap_llm_with_usage(
+        lambda msgs, tools, allow_tools, role: call_llm_api(
+            provider="openrouter",
+            model="test-model",
+            api_key="test-key",
+            base_url=None,
+            max_tokens=1024,
+            reasoning_effort="medium",
+            routing="nitro",
+            agent_role=role,
+            messages=msgs,
+            allow_tools=allow_tools,
+            tool_specs=tools,
+        ),
+        ledger,
+    )
+    out = wrapped([{"role": "user", "content": "hi"}], [], True, "coder")
+    assert out["content"] == "ok"
+    assert sent_efforts == ["medium", "low"]
+    assert ledger.prompt_tokens == 210
+    assert ledger.completion_tokens == 250
+    assert ledger.reasoning_tokens == 200
+
+    # Case 2: Double exhaustion raises after max 2 attempts (never 5x) and still bills failed usage.
+    sent_efforts.clear()
+    responses.extend(
+        [
+            {
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"content": "", "reasoning": "cap 1"},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 300,
+                    "completion_tokens": 400,
+                    "completion_tokens_details": {"reasoning_tokens": 390},
+                },
+            },
+            {
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"content": "", "reasoning": "cap 2"},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 310,
+                    "completion_tokens": 120,
+                    "completion_tokens_details": {"reasoning_tokens": 115},
+                },
+            },
+        ]
+    )
+    ledger2 = UsageLedger()
+    wrapped2 = wrap_llm_with_usage(
+        lambda msgs, tools, allow_tools, role: call_llm_api(
+            provider="openrouter",
+            model="test-model",
+            api_key="test-key",
+            base_url=None,
+            max_tokens=1024,
+            reasoning_effort="high",
+            routing="nitro",
+            agent_role=role,
+            messages=msgs,
+            allow_tools=allow_tools,
+            tool_specs=tools,
+        ),
+        ledger2,
+    )
+    with pytest.raises(ReasoningExhaustedError):
+        wrapped2([{"role": "user", "content": "plan"}], [], True, "strategist")
+    assert sent_efforts == ["high", "low"]
+    assert ledger2.prompt_tokens == 610
+    assert ledger2.completion_tokens == 520
+    assert ledger2.reasoning_tokens == 505
+
+
+def test_coder_session_resets_messages_per_iteration_with_attempt_ledger(
+    tmp_path: Path,
+) -> None:
+    db_path = str(tmp_path / "reset.duckdb")
+    ws_dir = tmp_path / "ws"
+    materialize_policy(PolicySnapshot(policy_code=POLICY_BASE), ws_dir)
+    store = RunStore(db_path=db_path)
+    base_runs = [_make_run(run_id="b1", seed=1, primary_metric=1.0, steps=60)]
+    tools = WorkspaceTools(
+        workspace_dir=ws_dir,
+        run_store=store,
+        cohort_runs=base_runs,
+        smoke_steps=0,
+        auto_validate=False,
+    )
+    contract = GenerationContract(
+        strategic_brief="Replace WAIT with movement.",
+        target_cliff_id="c1",
+        contract_code=DEFAULT_CAPABILITY_CONTRACT_CODE,
+    )
+
+    observed_start_lengths: list[int] = []
+    observed_user_prompts: list[str] = []
+    iter_turn: dict[str, int] = {"it": 0, "turn": 0}
+
+    def coder_llm(
+        messages: list[dict[str, Any]],
+        _tool_specs: list[dict[str, Any]],
+        _allow_tools: bool,
+        _agent_role: str,
+    ) -> dict[str, Any]:
+        # First turn of each step() has only [system, user].
+        if len(messages) == 2:
+            iter_turn["it"] += 1
+            iter_turn["turn"] = 0
+            observed_start_lengths.append(len(messages))
+            assert any(
+                "<!-- LOX_CACHE_BREAKPOINT -->" in str(m.get("content", ""))
+                for m in messages[:2]
+            )
+            observed_user_prompts.append(str(messages[1].get("content", "")))
+        iter_turn["turn"] += 1
+        it = iter_turn["it"]
+        t = iter_turn["turn"]
+
+        if it == 1 and t == 1:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "h1",
+                        "function": {
+                            "name": "record_hypotheses",
+                            "arguments": json.dumps(
+                                {"hypotheses": ["H1: stuck", "H2: idle"]}
+                            ),
+                        },
+                    },
+                    {
+                        "id": "e1",
+                        "function": {
+                            "name": "python_slice_logs",
+                            "arguments": json.dumps({"code": "print(len(runs))"}),
+                        },
+                    },
+                ],
+            }
+        if it == 1 and t == 2:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "w1",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps(
+                                {"path": "policy.py", "content": POLICY_BETTER}
+                            ),
+                        },
+                    }
+                ],
+            }
+        if it == 2 and t == 1:
+            # Direct refinement edit on iteration 2 without repeating record_hypotheses.
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "w2",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps(
+                                {
+                                    "path": "policy.py",
+                                    "content": POLICY_BETTER + "\n# iter 2\n",
+                                }
+                            ),
+                        },
+                    }
+                ],
+            }
+        if it == 3 and t == 1:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "w3",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps(
+                                {
+                                    "path": "policy.py",
+                                    "content": POLICY_BETTER + "\n# iter 3\n",
+                                }
+                            ),
+                        },
+                    }
+                ],
+            }
+        return {"content": "done"}
+
+    session = DiagnosticianCoderSession(
+        contract=contract,
+        base_runs=base_runs,
+        llm_fn=coder_llm,
+        max_turns_per_step=4,
+    )
+
+    out1 = session.step(audit_findings=[], tools=tools)
+    assert out1.workspace_changed is True
+    session.record_attempt_outcome(
+        iteration=1,
+        policy_hash="hash_1",
+        changed_files=out1.changed_files,
+        dev_mean=1.0,
+        contract_passed=False,
+        contract_score=-1.0,
+        outcome="contract_miss",
+        notes="mean=1.00 < 2.00",
+    )
+
+    out2 = session.step(audit_findings=[], tools=tools, latest_runs=base_runs)
+    assert out2.workspace_changed is True
+    session.record_attempt_outcome(
+        iteration=2,
+        policy_hash="hash_2",
+        changed_files=out2.changed_files,
+        dev_mean=1.2,
+        contract_passed=False,
+        contract_score=-0.8,
+        outcome="contract_miss",
+        notes="mean=1.20 < 2.00",
+    )
+
+    out3 = session.step(audit_findings=[], tools=tools, latest_runs=base_runs)
+    assert out3.workspace_changed is True
+
+    assert observed_start_lengths == [2, 2, 2]
+    assert "### Attempt Ledger" in observed_user_prompts[1]
+    assert "contract_miss" in observed_user_prompts[1]
+    assert "mean=1.20 < 2.00" in observed_user_prompts[2]
+
+
+def test_orchestrator_skips_auditor_on_clean_contract_miss_and_stops_on_plateau(
+    tmp_path: Path,
+) -> None:
+    db_path = str(tmp_path / "plateau.duckdb")
+    ws_dir = tmp_path / "ws_plateau"
+    base_snap = PolicySnapshot(policy_code=POLICY_BASE)
+    materialize_policy(base_snap, ws_dir)
+    store = RunStore(db_path=db_path)
+    arch = TemperingArchive(base_snap, db_path=db_path)
+
+    unreachable_contract = """
+def evaluate_contract(cohort_runs, base_runs):
+    mean_r = sum(float(r['primary_metric']) for r in cohort_runs) / max(1, len(cohort_runs))
+    return {'score': mean_r - 99.0, 'passed': mean_r >= 99.0, 'details': f'mean={mean_r:.2f}'}
+""".strip()
+
+    def strat_llm(
+        _messages: list[dict[str, Any]],
+        _tool_specs: list[dict[str, Any]],
+        _allow_tools: bool,
+        _agent_role: str,
+    ) -> dict[str, Any]:
+        return {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "sc1",
+                    "function": {
+                        "name": "submit_contract",
+                        "arguments": json.dumps(
+                            {
+                                "strategic_brief": "plateau check",
+                                "target_cliff_id": "",
+                                "contract_code": unreachable_contract,
+                            }
+                        ),
+                    },
+                }
+            ],
+        }
+
+    aud_calls = {"n": 0}
+
+    def aud_llm(
+        _messages: list[dict[str, Any]],
+        _tool_specs: list[dict[str, Any]],
+        _allow_tools: bool,
+        _agent_role: str,
+    ) -> dict[str, Any]:
+        aud_calls["n"] += 1
+        return {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "au1",
+                    "function": {
+                        "name": "submit_audit",
+                        "arguments": json.dumps({"findings": [], "summary": "ok"}),
+                    },
+                }
+            ],
+        }
+
+    coder_iters = {"n": 0}
+
+    def coder_llm(
+        messages: list[dict[str, Any]],
+        _tool_specs: list[dict[str, Any]],
+        _allow_tools: bool,
+        _agent_role: str,
+    ) -> dict[str, Any]:
+        if len(messages) == 2:
+            coder_iters["n"] += 1
+            it = coder_iters["n"]
+            if it == 1:
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": f"h_{it}",
+                            "function": {
+                                "name": "record_hypotheses",
+                                "arguments": json.dumps(
+                                    {"hypotheses": ["H1: nav", "H2: idle"]}
+                                ),
+                            },
+                        },
+                        {
+                            "id": f"ev_{it}",
+                            "function": {
+                                "name": "python_slice_logs",
+                                "arguments": json.dumps({"code": "print(len(runs))"}),
+                            },
+                        },
+                    ],
+                }
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"wf_{it}",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps(
+                                {
+                                    "path": "policy.py",
+                                    "content": POLICY_BETTER + f"\n# attempt {it}\n",
+                                }
+                            ),
+                        },
+                    }
+                ],
+            }
+        # Follow-up turn within iteration 1 writes policy.py; subsequent turns finish.
+        if coder_iters["n"] == 1 and len(messages) >= 3:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "wf_1",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps(
+                                {"path": "policy.py", "content": POLICY_BETTER}
+                            ),
+                        },
+                    }
+                ],
+            }
+        return {"content": "done"}
+
+    pool = _SyntheticEvalPool(lambda _code, _seed: 1.0)
+    orch = Orchestrator(
+        archive=arch,
+        run_store=store,
+        eval_pool=pool,  # type: ignore[arg-type]
+        strategist=ProactiveStrategist(strat_llm),
+        auditor=ExecutionAuditor(aud_llm),
+        coder_llm_fn=coder_llm,
+        workspace_dir=ws_dir,
+        config=OrchestratorConfig(
+            max_inner_iters=6,
+            plateau_patience=2,
+            coder_max_turns_per_step=3,
+            base_seeds_n=4,
+            dev_seeds_n=4,
+            evalue_batch_size=8,
+            evalue_max_n=32,
+            smoke_steps=10,
+        ),
+    )
+    summary = orch.run_generation(1)
+    assert aud_calls["n"] == 0
+    assert summary.inner_exit_reason == "PLATEAU"
+    assert summary.inner_iterations < 6
+    assert summary.promoted is False
+
+
+def test_aborted_generation_persists_usage_and_does_not_advance_auto_resume(
+    tmp_path: Path,
+) -> None:
+    from scripts.run_lox import _resolve_start_gen
+
+    db_path = str(tmp_path / "aborted.duckdb")
+    ws_dir = tmp_path / "ws_abort"
+    base_snap = PolicySnapshot(policy_code=POLICY_BASE)
+    materialize_policy(base_snap, ws_dir)
+    store = RunStore(db_path=db_path)
+    arch = TemperingArchive(base_snap, db_path=db_path)
+
+    def strat_llm(
+        _messages: list[dict[str, Any]],
+        _tool_specs: list[dict[str, Any]],
+        _allow_tools: bool,
+        _agent_role: str,
+    ) -> dict[str, Any]:
+        return {
+            "content": "",
+            "_usage": {"prompt_tokens": 120, "completion_tokens": 30},
+            "tool_calls": [
+                {
+                    "id": "sc1",
+                    "function": {
+                        "name": "submit_contract",
+                        "arguments": json.dumps(
+                            {
+                                "strategic_brief": "abort test",
+                                "target_cliff_id": "",
+                                "contract_code": DEFAULT_CAPABILITY_CONTRACT_CODE,
+                            }
+                        ),
+                    },
+                }
+            ],
+        }
+
+    def exploding_coder(
+        _messages: list[dict[str, Any]],
+        _tool_specs: list[dict[str, Any]],
+        _allow_tools: bool,
+        _agent_role: str,
+    ) -> dict[str, Any]:
+        raise RuntimeError("synthetic LLM crash")
+
+    pool = _SyntheticEvalPool(lambda _code, _seed: 1.0)
+    orch = Orchestrator(
+        archive=arch,
+        run_store=store,
+        eval_pool=pool,  # type: ignore[arg-type]
+        strategist=ProactiveStrategist(strat_llm),
+        auditor=ExecutionAuditor(lambda *a: {"content": '{"findings": []}'}),
+        coder_llm_fn=exploding_coder,
+        workspace_dir=ws_dir,
+        config=OrchestratorConfig(
+            max_inner_iters=2,
+            coder_max_turns_per_step=2,
+            base_seeds_n=4,
+            dev_seeds_n=4,
+            evalue_batch_size=8,
+            evalue_max_n=32,
+            smoke_steps=10,
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="synthetic LLM crash"):
+        orch.run_generation(1)
+
+    with connect_db(db_path, read_only=True) as con:
+        row = con.execute(
+            "SELECT inner_exit_reason, usage_json FROM generations WHERE gen_idx = 1"
+        ).fetchone()
+    assert row is not None
+    assert str(row[0]) == "ABORTED:RuntimeError"
+    usage = json.loads(str(row[1]))
+    assert int(usage.get("prompt_tokens", 0)) >= 120
+    assert int(usage.get("completion_tokens", 0)) >= 30
+    assert _resolve_start_gen(db_path, None, False) == 1

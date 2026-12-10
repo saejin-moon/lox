@@ -110,6 +110,15 @@ def extract_cached_tokens(usage: Any) -> int:
         return 0
 
 
+class ReasoningExhaustedError(ValueError):
+    """Raised when an LLM exhausts completion tokens inside reasoning without emitting content or tool calls."""
+
+
+def _attach_failed_usages(exc: BaseException, usages: list[dict[str, Any]]) -> None:
+    if usages:
+        setattr(exc, "failed_usages", list(usages))
+
+
 def _compact_before_cutoff(
     messages: list[dict[str, Any]],
     *,
@@ -123,10 +132,12 @@ def _compact_before_cutoff(
     `cutoff_idx` 100% verbatim. Also masks superseded `read_file` outputs and strips
     old assistant `reasoning_content` / `reasoning_details` to prevent context rot.
     """
-    # Identify paths that were read or edited later in the conversation so superseded
-    # earlier `read_file` tool outputs can be collapsed to a 1-line marker.
-    latest_file_op_idx: dict[str, int] = {}
-    tool_call_meta: dict[str, tuple[str, str]] = {}
+    # Track latest read per (path, start_line, end_line) AND latest write per path so
+    # reading slice 201..400 never masks slice 1..200 of the same unchanged file, while
+    # any edit/write/delete properly supersedes earlier reads of that path.
+    latest_read_slice_idx: dict[tuple[str, int, int], int] = {}
+    latest_write_idx: dict[str, int] = {}
+    tool_call_meta: dict[str, tuple[str, str, int, int]] = {}
     for idx, m in enumerate(messages):
         if m.get("role") == "assistant" and m.get("tool_calls"):
             for tc in m.get("tool_calls") or []:
@@ -140,19 +151,39 @@ def _compact_before_cutoff(
                 if fn_nm in ("read_file", "edit_file", "write_file", "delete_file"):
                     raw_a = fn_obj.get("arguments")
                     path_val = ""
+                    s_line = 1
+                    e_line = 0
+                    parsed_a: dict[str, Any] | None = None
                     if isinstance(raw_a, dict):
-                        path_val = str(raw_a.get("path") or "")
+                        parsed_a = raw_a
                     elif isinstance(raw_a, str):
                         try:
-                            parsed_a = json.loads(raw_a)
-                            if isinstance(parsed_a, dict):
-                                path_val = str(parsed_a.get("path") or "")
+                            tmp_a = json.loads(raw_a)
+                            if isinstance(tmp_a, dict):
+                                parsed_a = tmp_a
                         except Exception:
-                            path_val = ""
+                            parsed_a = None
+                    if parsed_a is not None:
+                        path_val = str(parsed_a.get("path") or "")
+                        raw_s = parsed_a.get("start_line")
+                        raw_e = parsed_a.get("end_line")
+                        if raw_s is not None and not isinstance(raw_s, bool):
+                            try:
+                                s_line = int(raw_s)
+                            except (TypeError, ValueError):
+                                s_line = 1
+                        if raw_e is not None and not isinstance(raw_e, bool):
+                            try:
+                                e_line = int(raw_e)
+                            except (TypeError, ValueError):
+                                e_line = 0
                     if path_val:
-                        latest_file_op_idx[path_val] = idx
+                        if fn_nm == "read_file":
+                            latest_read_slice_idx[(path_val, s_line, e_line)] = idx
+                        else:
+                            latest_write_idx[path_val] = idx
                         if tc_id:
-                            tool_call_meta[tc_id] = (fn_nm, path_val)
+                            tool_call_meta[tc_id] = (fn_nm, path_val, s_line, e_line)
 
     compacted: list[dict[str, Any]] = []
     for idx, m in enumerate(messages):
@@ -162,18 +193,20 @@ def _compact_before_cutoff(
             tc_id = str(m.get("tool_call_id") or "")
             meta = tool_call_meta.get(tc_id)
             if meta is not None and meta[0] == "read_file":
-                latest_idx = latest_file_op_idx.get(meta[1], -1)
-                if latest_idx > idx:
+                _, r_path, s_line, e_line = meta
+                latest_w = latest_write_idx.get(r_path, -1)
+                latest_r = latest_read_slice_idx.get((r_path, s_line, e_line), -1)
+                if max(latest_w, latest_r) > idx:
                     compacted.append(
                         {
                             **m,
-                            "content": f"[superseded read_file `{meta[1]}` ({len(raw_c)} chars)]",
+                            "content": f"[superseded read_file `{r_path}` ({len(raw_c)} chars)]",
                         }
                     )
                     continue
-                # Keep the latest active read_file of each file legible (up to 4000 chars)
+                # Keep the latest active read_file slice of each file legible (up to 12000 chars)
                 # so the Coder doesn't lose active source files and burn turns re-reading them.
-                if len(raw_c) <= 4000:
+                if len(raw_c) <= 12_000:
                     compacted.append(m)
                     continue
             if len(raw_c) > max_old_chars:
@@ -457,6 +490,8 @@ def call_llm_api(
         )
 
     should_strip_routing = False
+    attempt_usages: list[dict[str, Any]] = []
+    reasoning_retried = False
     for attempt in range(5):
         if attempt >= 2 and should_strip_routing:
             for suffix in (":nitro", ":floor", ":exacto"):
@@ -509,7 +544,11 @@ def call_llm_api(
                     )
                 msg_obj = choices[0].get("message") or {}
                 usage = data.get("usage") or {}
+                if isinstance(usage, dict) and usage:
+                    attempt_usages.append(usage)
                 msg_obj["_usage"] = usage
+                if len(attempt_usages) > 1:
+                    msg_obj["_retry_usages"] = list(attempt_usages[:-1])
                 reasoning = (
                     msg_obj.get("reasoning") or msg_obj.get("reasoning_content") or ""
                 )
@@ -524,14 +563,33 @@ def call_llm_api(
 
                 if not content and not msg_obj.get("tool_calls"):
                     if reasoning:
-                        raise ValueError(
+                        raise ReasoningExhaustedError(
                             "LLM exhausted max_tokens inside reasoning without emitting content or tool_calls"
                         )
                     raise ValueError(
                         "LLM returned empty message content and empty tool_calls"
                     )
                 return msg_obj
-        except PermissionError:
+        except PermissionError as exc:
+            _attach_failed_usages(exc, attempt_usages)
+            raise
+        except ReasoningExhaustedError as exc:
+            # Never retry reasoning spinouts 5x identically: at most ONE retry stepping
+            # reasoning effort down to "low" so the model emits its action/tool call cleanly.
+            cur_eff = (
+                str(payload.get("reasoning", {}).get("effort", "")).lower()
+                if isinstance(payload.get("reasoning"), dict)
+                else ""
+            )
+            if (not reasoning_retried) and cur_eff in ("max", "high", "medium"):
+                reasoning_retried = True
+                payload["reasoning"] = {"effort": "low"}
+                ui.warn(
+                    f"[{agent_role}] Reasoning exhausted max_tokens at effort={cur_eff}; "
+                    "retrying once with effort=low..."
+                )
+                continue
+            _attach_failed_usages(exc, attempt_usages)
             raise
         except (
             httpx.RequestError,
@@ -542,7 +600,12 @@ def call_llm_api(
         ) as exc:
             if isinstance(exc, (httpx.RequestError, httpx.HTTPStatusError)):
                 should_strip_routing = True
-            if attempt == 4:
+            # Non-network empty/schema ValueErrors stop after at most 2 attempts (no 5x bill burn)
+            is_network_err = isinstance(
+                exc, (httpx.RequestError, httpx.HTTPStatusError)
+            )
+            if attempt == 4 or (not is_network_err and attempt >= 1):
+                _attach_failed_usages(exc, attempt_usages)
                 raise
             ui.warn(
                 f"[{agent_role}] LLM API attempt {attempt + 1}/5 failed "

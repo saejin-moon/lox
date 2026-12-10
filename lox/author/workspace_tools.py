@@ -548,7 +548,70 @@ class WorkspaceTools:
             files.append(rel)
         return files
 
-    def read_file(self, path: str, start_line: int = 1, end_line: int = 200) -> str:
+    def describe_workspace(
+        self,
+        *,
+        include_symbols: bool = True,
+        inline_max_total_loc: int = 180,
+    ) -> str:
+        """Compact workspace file inventory (path, LOC, AST symbols, plus inline code if tiny)."""
+        files = self.list_files()
+        if not files:
+            return "(empty workspace)"
+        entries: list[tuple[str, str, int, list[str]]] = []
+        total_loc = 0
+        for rel in files:
+            p = self.workspace_dir / rel
+            src = p.read_text(encoding="utf-8")
+            lines = src.splitlines()
+            loc = len(lines)
+            total_loc += loc
+            syms: list[str] = []
+            if include_symbols:
+                try:
+                    tree = ast.parse(src)
+                    for node in tree.body:
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            syms.append(f"{node.name}@L{node.lineno}")
+                        elif isinstance(node, ast.ClassDef):
+                            methods = [
+                                f"{m.name}@L{m.lineno}"
+                                for m in node.body
+                                if isinstance(
+                                    m, (ast.FunctionDef, ast.AsyncFunctionDef)
+                                )
+                            ]
+                            if methods:
+                                syms.append(
+                                    f"class {node.name}({', '.join(methods[:12])}"
+                                    + (
+                                        f", +{len(methods) - 12} more"
+                                        if len(methods) > 12
+                                        else ""
+                                    )
+                                    + ")"
+                                )
+                            else:
+                                syms.append(f"class {node.name}@L{node.lineno}")
+                except SyntaxError:
+                    pass
+            entries.append((rel, src, loc, syms))
+
+        lines_out = [f"Total workspace LOC: {total_loc} across {len(entries)} file(s)"]
+        for rel, _src, loc, syms in entries:
+            sym_str = f" | defs: {', '.join(syms[:16])}" if syms else ""
+            monolith_note = (
+                " [>400 LOC: consider extracting skills/]" if loc > 400 else ""
+            )
+            lines_out.append(f"- `{rel}` ({loc} LOC){monolith_note}{sym_str}")
+
+        if total_loc <= inline_max_total_loc:
+            lines_out.append("")
+            for rel, src, _loc, _syms in entries:
+                lines_out.append(f"```python:{rel}\n{src.rstrip()}\n```")
+        return "\n".join(lines_out)
+
+    def read_file(self, path: str, start_line: int = 1, end_line: int = 600) -> str:
         try:
             target = self._resolve_safe_path(path)
         except ValueError as exc:
@@ -558,11 +621,15 @@ class WorkspaceTools:
         lines = target.read_text(encoding="utf-8").splitlines()
         total = len(lines)
         s_i = max(1, int(start_line))
-        e_i = min(total, max(s_i, int(end_line)))
+        req_end = int(end_line)
+        if req_end < s_i:
+            req_end = s_i + 599
+        # Cap a single read_file slice at 800 lines to keep tool outputs bounded cleanly
+        e_i = min(total, min(s_i + 799, req_end))
         body = "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(s_i, e_i + 1))
         rel = str(target.relative_to(self.workspace_dir)).replace("\\", "/")
         tail = (
-            f"\n... ({total - e_i} more lines; pass start_line={e_i + 1}, end_line={min(total, e_i + 200)})"
+            f"\n... ({total - e_i} more lines; pass start_line={e_i + 1}, end_line={min(total, e_i + 600)})"
             if e_i < total
             else ""
         )

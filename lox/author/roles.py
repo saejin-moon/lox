@@ -248,8 +248,7 @@ class UsageLedger:
         self.cost_usd: float = 0.0
         self.by_role: dict[str, dict[str, Any]] = {}
 
-    def record(self, role: str, resp: dict[str, Any]) -> None:
-        usage = resp.get("_usage")
+    def _record_usage_dict(self, role: str, usage: Any) -> None:
         if not isinstance(usage, dict):
             return
         p_t, c_t, r_t = extract_usage_tokens(usage)
@@ -282,6 +281,17 @@ class UsageLedger:
         bucket["cached_tokens"] += cached_t
         bucket["cost_usd"] += cost_f
 
+    def record(self, role: str, resp: dict[str, Any]) -> None:
+        retry_usages = resp.get("_retry_usages")
+        if isinstance(retry_usages, list):
+            for ru in retry_usages:
+                self._record_usage_dict(role, ru)
+        self._record_usage_dict(role, resp.get("_usage"))
+
+    def record_failed_usages(self, role: str, usages: list[dict[str, Any]]) -> None:
+        for u in usages:
+            self._record_usage_dict(role, u)
+
     def to_dict(self) -> dict[str, Any]:
         cache_rate = (
             round(self.cached_tokens / self.prompt_tokens, 4)
@@ -301,7 +311,7 @@ class UsageLedger:
 
 
 def wrap_llm_with_usage(llm_fn: LLMCallable, ledger: UsageLedger) -> LLMCallable:
-    """Wraps an `LLMCallable` to record `_usage` metrics into `ledger` cleanly."""
+    """Wraps an `LLMCallable` to record `_usage` metrics (including retried/failed attempts) cleanly."""
 
     def _wrapped(
         messages: list[dict[str, Any]],
@@ -309,7 +319,13 @@ def wrap_llm_with_usage(llm_fn: LLMCallable, ledger: UsageLedger) -> LLMCallable
         allow_tools: bool,
         agent_role: str,
     ) -> dict[str, Any]:
-        resp = llm_fn(messages, tool_specs, allow_tools, agent_role)
+        try:
+            resp = llm_fn(messages, tool_specs, allow_tools, agent_role)
+        except Exception as exc:
+            failed = getattr(exc, "failed_usages", None)
+            if isinstance(failed, list):
+                ledger.record_failed_usages(agent_role, failed)
+            raise
         ledger.record(agent_role, resp)
         return resp
 
@@ -336,7 +352,7 @@ class LLMConfig:
     model: str = "z-ai/glm-5.3-flash:nitro"
     api_key: str | None = None
     base_url: str | None = None
-    max_tokens: int = 65536
+    max_tokens: int = 32768
     reasoning_effort: str = "medium"
     routing: str = ""
 
@@ -865,7 +881,7 @@ def _dispatch_read_tool(
         return tools.read_file(
             path=str(args.get("path", "")),
             start_line=safe_as_int(args.get("start_line"), 1),
-            end_line=safe_as_int(args.get("end_line"), 200),
+            end_line=safe_as_int(args.get("end_line"), 600),
         )
     if name == "grep_code":
         hits = tools.grep_code(str(args.get("pattern", "")))
@@ -1004,6 +1020,9 @@ class ProactiveStrategist:
             float(np.mean([r.primary_metric for r in base_runs])) if base_runs else 0.0
         )
         files_s = ", ".join(tools.list_files()) or "policy.py"
+        ws_outline = tools.describe_workspace(
+            include_symbols=True, inline_max_total_loc=180
+        )
         frontier_sec = (
             f"\n### Frontier Summary\n{frontier_summary}\n"
             if frontier_summary.strip()
@@ -1028,6 +1047,7 @@ class ProactiveStrategist:
             f"files=[{files_s}]\n"
             f"{archive_sec}"
             f"{history_sec}\n"
+            f"### Workspace Outline\n{ws_outline}\n\n"
             f"### Unsupervised Hazard Cliffs\n{cliff_block}\n\n"
             f"{transition_dag.format_summary()}\n"
             f"{frontier_sec}\n"
@@ -1036,7 +1056,7 @@ class ProactiveStrategist:
             f"### Baseline Cohort\n"
             f"{_format_cohort_table(base_runs, worst_k=8, best_k=2)}\n"
             f"{schema_sec}\n"
-            "Inspect the active policy code and representative traces/history as needed, "
+            "Batch any needed `read_file`/`trace_window` inspection calls in Turn 1, "
             "then call `submit_contract` (or emit JSON `{strategic_brief, target_cliff_id, contract_code}`)."
         )
 
@@ -1199,9 +1219,10 @@ class ProactiveStrategist:
 
 class DiagnosticianCoderSession:
     """
-    Continuous multi-turn workspace agent owning root-cause diagnosis and unrestricted
-    cross-module refactoring. Mechanically enforces the differential diagnosis gate
-    (`record_hypotheses` with >= 2 hypotheses + >= 1 evidence tool) before any edit.
+    Bounded per-attempt workspace agent owning root-cause diagnosis and cross-module
+    refactoring. Mechanically enforces the differential diagnosis gate on initial
+    diagnosis / new execution witnesses, and **fully resets conversation messages**
+    at each iteration boundary with a compact rolling Attempt Ledger (O(1) prompt size).
     """
 
     def __init__(
@@ -1209,7 +1230,7 @@ class DiagnosticianCoderSession:
         contract: GenerationContract,
         base_runs: list[RunRecord],
         llm_fn: LLMCallable,
-        max_turns_per_step: int = 12,
+        max_turns_per_step: int = 8,
         *,
         recent_history: str = "",
         archive_summary: str = "",
@@ -1221,6 +1242,8 @@ class DiagnosticianCoderSession:
         self.max_turns_per_step = max(2, int(max_turns_per_step))
         self._prev_compact = 0
         self.iteration = 0
+        self._diagnosis_completed = False
+        self.attempt_ledger: list[str] = []
         hist_sec = (
             f"### Recent Campaign History\n{recent_history}\n\n"
             if recent_history.strip()
@@ -1231,27 +1254,117 @@ class DiagnosticianCoderSession:
             if archive_summary.strip()
             else ""
         )
-        sch_sec = f"\n{schema_md}\n\n" if schema_md.strip() else "\n"
+        sch_sec = f"\n{schema_md}\n" if schema_md.strip() else ""
+        # Static generation prefix kept identical across resets so provider KV-cache hits!
+        self._static_prefix = (
+            f"### Generation Mode: {contract.mode}\n"
+            f"### Strategic Brief\n{contract.strategic_brief}\n\n"
+            f"### Target Cliff\n`{contract.target_cliff_id}`\n\n"
+            f"{arch_sec}"
+            f"{hist_sec}"
+            f"### Acceptance Contract\n```python\n{contract.contract_code}\n```"
+            f"{sch_sec}"
+        )
         self.messages: list[dict[str, Any]] = [
             {"role": "system", "content": CODER_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": (
-                    f"### Generation Mode: {contract.mode}\n"
-                    f"### Strategic Brief\n{contract.strategic_brief}\n\n"
-                    f"### Target Cliff\n`{contract.target_cliff_id}`\n\n"
-                    f"{arch_sec}"
-                    f"{hist_sec}"
-                    f"### Acceptance Contract\n```python\n{contract.contract_code}\n```\n\n"
-                    f"### Baseline Telemetry Summary\n"
-                    f"{_format_cohort_telemetry_summary(base_runs)}\n\n"
-                    f"### Baseline Cohort\n"
-                    f"{_format_cohort_table(base_runs, worst_k=8, best_k=2)}\n"
-                    f"{sch_sec}"
-                    "Iteration 1: Batch `record_hypotheses` (>=2 hypotheses) with discriminating "
-                    "evidence/read calls, implement your changes, then call `validate_workspace`."
-                ),
-            },
+            {"role": "user", "content": self._static_prefix},
+        ]
+
+    def record_attempt_outcome(
+        self,
+        *,
+        iteration: int,
+        policy_hash: str,
+        changed_files: list[str],
+        dev_mean: float | None,
+        contract_passed: bool | None,
+        contract_score: float | None,
+        outcome: str,
+        notes: str = "",
+    ) -> None:
+        """Appends a compact 1-line outcome entry to the rolling Attempt Ledger."""
+        files_s = ",".join(changed_files[:4]) or "-"
+        dm_s = f"{dev_mean:.3f}" if dev_mean is not None else "-"
+        cs_s = f"{contract_score:.3f}" if contract_score is not None else "-"
+        cp_s = (
+            "PASS"
+            if contract_passed is True
+            else ("FAIL" if contract_passed is False else "-")
+        )
+        note_s = (notes or "").replace("\n", " ").replace("|", "/").strip()[:100]
+        self.attempt_ledger.append(
+            f"it={int(iteration)}|h={policy_hash[:8]}|files={files_s}|"
+            f"dev={dm_s}|contract={cp_s}({cs_s})|{outcome}|{note_s}"
+        )
+
+    def _build_attempt_messages(
+        self,
+        *,
+        tools: WorkspaceTools,
+        active_runs: list[RunRecord],
+        audit_findings: list[AuditFinding],
+        base_dev_runs: list[RunRecord] | None,
+        best_ckpt_banner: str,
+        is_pure_mechanical_repair: bool,
+        require_diagnosis: bool,
+    ) -> list[dict[str, Any]]:
+        ledger_sec = (
+            "### Attempt Ledger (prior iterations this generation)\n"
+            + "\n".join(self.attempt_ledger[-10:])
+            + "\n\n"
+            if self.attempt_ledger
+            else ""
+        )
+        ws_outline = tools.describe_workspace(
+            include_symbols=True, inline_max_total_loc=180
+        )
+        fb_sec = ""
+        if not (self.iteration == 1 and not audit_findings):
+            fb_text = (
+                "\n".join(f.format_for_prompt() for f in audit_findings)
+                if audit_findings
+                else "(no findings)"
+            )
+            ckpt_block = f"{best_ckpt_banner}\n\n" if best_ckpt_banner.strip() else ""
+            paired_sec = _format_paired_delta_summary(
+                active_runs,
+                base_dev_runs if base_dev_runs is not None else self.base_runs,
+            )
+            paired_block = f"{paired_sec}\n\n" if paired_sec else ""
+            fb_sec = f"### Iteration {self.iteration} Feedback\n{fb_text}\n\n{ckpt_block}{paired_block}"
+
+        if is_pure_mechanical_repair:
+            instr = (
+                "Apply the mechanical fix above directly and call `validate_workspace`."
+            )
+        elif not require_diagnosis:
+            instr = (
+                "Follow-up attempt: inspect only what changed, batch your targeted edits, "
+                "and call `validate_workspace`."
+            )
+        else:
+            instr = (
+                f"Iteration {self.iteration}: Batch `record_hypotheses` (>=2 hypotheses) with "
+                "discriminating evidence/read calls, apply clean edits, then call `validate_workspace`."
+            )
+
+        cohort_label = "Baseline" if self.iteration == 1 else "Latest"
+        dynamic_suffix = (
+            f"{ledger_sec}"
+            f"### Workspace Outline\n{ws_outline}\n\n"
+            f"{fb_sec}"
+            f"### {cohort_label} Telemetry Summary\n"
+            f"{_format_cohort_telemetry_summary(active_runs)}\n\n"
+            f"### {cohort_label} Cohort\n"
+            f"{_format_cohort_table(active_runs, worst_k=8, best_k=2)}\n\n"
+            f"{instr}"
+        )
+        user_content = (
+            f"{self._static_prefix}\n<!-- LOX_CACHE_BREAKPOINT -->\n{dynamic_suffix}"
+        )
+        return [
+            {"role": "system", "content": CODER_SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
         ]
 
     def step(
@@ -1272,48 +1385,32 @@ class DiagnosticianCoderSession:
         pol_before, sk_before = tools.snapshot_workspace()
         hash_before = compute_policy_hash(pol_before, sk_before)
 
-        # Mechanical differential diagnosis gate is mandatory on every diagnosis/audit
-        # turn; only pure mechanical repairs (`validation_error` / `purify_loc_miss`)
-        # or an explicit turn-limit recovery turn skip re-hypothesizing.
+        # Mechanical differential diagnosis gate applies on initial diagnosis or when
+        # Auditor surfaces a new verified execution witness; mechanical repairs and
+        # follow-up refinement iterations on the same contract miss may edit directly.
         is_pure_mechanical_repair = bool(audit_findings) and all(
-            f.kind in ("validation_error", "purify_loc_miss") for f in audit_findings
+            f.kind in ("validation_error", "purify_loc_miss", "turn_limit_recovery")
+            for f in audit_findings
         )
-        require_diagnosis = (not is_pure_mechanical_repair) and (
-            not bool(skip_diagnosis_gate)
+        has_new_witness = any(f.kind == "execution_witness" for f in audit_findings)
+        require_diagnosis = (
+            (not is_pure_mechanical_repair)
+            and (not bool(skip_diagnosis_gate))
+            and ((not self._diagnosis_completed) or has_new_witness)
         )
 
-        # Avoid consecutive `role="user"` messages on Iteration 1 (breaks strict chat templates).
-        if not (self.iteration == 1 and not audit_findings):
-            fb_text = (
-                "\n".join(f.format_for_prompt() for f in audit_findings)
-                if audit_findings
-                else "(no findings)"
-            )
-            paired_sec = _format_paired_delta_summary(
-                active_runs,
-                base_dev_runs if base_dev_runs is not None else self.base_runs,
-            )
-            paired_block = f"{paired_sec}\n\n" if paired_sec else ""
-            ckpt_block = f"{best_ckpt_banner}\n\n" if best_ckpt_banner.strip() else ""
-            step_prompt = (
-                f"Iteration {self.iteration} Feedback:\n{fb_text}\n\n"
-                f"{ckpt_block}"
-                f"{paired_block}"
-                f"Latest Telemetry Summary:\n"
-                f"{_format_cohort_telemetry_summary(active_runs)}\n\n"
-                f"Latest Cohort:\n"
-                f"{_format_cohort_table(active_runs, worst_k=8, best_k=2)}\n\n"
-                + (
-                    "Apply the mechanical fix above directly and call `validate_workspace`."
-                    if is_pure_mechanical_repair
-                    else (
-                        "Apply your planned edits now and call `validate_workspace`."
-                        if skip_diagnosis_gate
-                        else "Batch `record_hypotheses` + discriminating evidence calls before editing, then call `validate_workspace`."
-                    )
-                )
-            )
-            self.messages.append({"role": "user", "content": step_prompt})
+        # Full conversation reset per iteration: keeps prompt size O(1) (~6-12k tok)
+        # while preserving static KV-cache prefix + rolling Attempt Ledger.
+        self._prev_compact = 0
+        self.messages = self._build_attempt_messages(
+            tools=tools,
+            active_runs=active_runs,
+            audit_findings=audit_findings,
+            base_dev_runs=base_dev_runs,
+            best_ckpt_banner=best_ckpt_banner,
+            is_pure_mechanical_repair=is_pure_mechanical_repair,
+            require_diagnosis=require_diagnosis,
+        )
 
         tool_specs = list(CODER_TOOL_SPECS)
         if extra_tool_specs:
@@ -1433,6 +1530,8 @@ class DiagnosticianCoderSession:
         pol_after, sk_after = tools.snapshot_workspace()
         hash_after = compute_policy_hash(pol_after, sk_after)
         changed = hash_after != hash_before
+        if len(hypotheses) >= 2 and evidence_used:
+            self._diagnosis_completed = True
         if not changed:
             ui.warn(
                 f"[coder it={self.iteration}] exited with no workspace change "

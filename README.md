@@ -46,11 +46,11 @@ Every campaign runs via [`scripts/run_lox.py`](scripts/run_lox.py) and [`Orchest
 flowchart TB
     ARCH["TemperingArchive\ncold_trunk / hot_replica / frontier_archive"] --> BASE["Baseline Cohort (base_seeds=64)\n+ HazardCliffs & TransitionDAG"]
     BASE --> STRAT["1. ProactiveStrategist (1x per gen)\nsubmit_contract(brief, target_cliff_id, evaluate_contract)"]
-    STRAT --> CODER["2. DiagnosticianCoderSession (inner loop)\nDifferential Diagnosis Gate -> edit/write/delete -> validate_workspace"]
-    CODER --> DEV["Dev Rollouts (dev_seeds=32)\n+ frontier_checkpoints (source='self')"]
-    DEV --> AUD["3. ExecutionAuditor (0.5 role)\nDefault-to-PASS + filter_by_execution_witness"]
+    STRAT --> CODER["2. DiagnosticianCoderSession (inner loop, reset per attempt)\nDifferential Diagnosis Gate -> edit/write/delete -> validate_workspace"]
+    CODER --> DEV["Dev Rollouts (dev_seeds=64)\n+ frontier_checkpoints (source='self')"]
+    DEV --> AUD["3. ExecutionAuditor (0.5 role, gated on pass/exc/collapse)\nDefault-to-PASS + filter_by_execution_witness"]
     AUD -->|contract miss / witness / PURIFY LOC miss| CODER
-    AUD -->|SATISFIED / max_iters| TOP["Select Top Checkpoints (k=2)"]
+    AUD -->|SATISFIED / PLATEAU / max_iters| TOP["Select Top Checkpoints (k=2)"]
     TOP --> EGATE["Anytime-Valid ONS Betting E-Value Gate\nStrictly unseen paired seeds from step=0 (no checkpoints)"]
     EGATE -->|W >= 1/alpha & 0 exceptions| PROM["PROMOTE -> update cold_trunk & hot_replica"]
     EGATE -->|REJECT on HOT track within valley| HOT["Update hot_replica"]

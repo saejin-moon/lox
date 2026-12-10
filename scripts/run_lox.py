@@ -70,7 +70,9 @@ def _resolve_start_gen(
         tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
         for g_tbl in ("generations", "v2_generations"):
             if g_tbl in tables:
-                row = con.execute(f"SELECT MAX(gen_idx) FROM {g_tbl}").fetchone()
+                row = con.execute(
+                    f"SELECT MAX(gen_idx) FROM {g_tbl} WHERE COALESCE(inner_exit_reason, '') NOT LIKE 'ABORTED:%'"
+                ).fetchone()
                 if row is not None and row[0] is not None:
                     return int(row[0]) + 1
         for a_tbl in ("archive", "v2_archive"):
@@ -127,8 +129,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--max-tokens",
         type=int,
-        default=65536,
+        default=32768,
         help="Max completion tokens (including reasoning) per Strategist/Coder turn.",
+    )
+    p.add_argument(
+        "--auditor-max-tokens",
+        type=int,
+        default=16384,
+        help="Max completion tokens for ExecutionAuditor.",
     )
     p.add_argument("--routing", default="", help="OpenRouter routing suffix.")
     p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) // 2))
@@ -140,9 +148,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Starting generation index (default: auto-resume from last completed generation + 1).",
     )
     p.add_argument("--generations", type=int, default=20, help="Number of generations.")
-    p.add_argument("--max-inner-iters", type=int, default=16)
+    p.add_argument("--max-inner-iters", type=int, default=6)
+    p.add_argument("--coder-turns", type=int, default=8)
+    p.add_argument("--plateau-patience", type=int, default=3)
     p.add_argument("--base-seeds", type=int, default=64)
-    p.add_argument("--dev-seeds", type=int, default=32)
+    p.add_argument("--dev-seeds", type=int, default=64)
     p.add_argument("--max-steps", type=int, default=10_000)
     p.add_argument("--evalue-batch-size", type=int, default=16)
     p.add_argument("--evalue-max-n", type=int, default=256)
@@ -215,13 +225,15 @@ def main(argv: list[str] | None = None) -> int:
         model=args.auditor_model or args.model,
         api_key=args.api_key,
         base_url=args.base_url,
-        max_tokens=8192,
+        max_tokens=max(1024, int(args.auditor_max_tokens)),
         reasoning_effort="low" if args.reasoning_effort != "none" else "none",
         routing=args.routing,
     )
 
     cfg = OrchestratorConfig(
         max_inner_iters=int(args.max_inner_iters),
+        coder_max_turns_per_step=int(args.coder_turns),
+        plateau_patience=int(args.plateau_patience),
         base_seeds_n=int(args.base_seeds),
         dev_seeds_n=int(args.dev_seeds),
         max_steps=int(args.max_steps),
