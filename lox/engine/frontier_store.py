@@ -270,76 +270,110 @@ class FrontierCheckpointStore:
                     cliff_by_run[rid] = (c.cluster_id, int(onset))
 
         inserted = 0
-        for run in runs:
-            if not run.action_bytes or not run.step_byte_offsets:
-                continue
-            offsets = unpack_step_offsets(run.step_byte_offsets)
-            total_steps = len(offsets) - 1
-            if total_steps < 10:
-                continue
-
-            slice_specs: list[tuple[int, str | None]] = []
-            seen_steps: set[int] = set()
-
-            def _add_slice(step_i: int, cid: str | None) -> None:
-                clamped = max(1, min(total_steps - 1, int(step_i)))
-                if clamped not in seen_steps and len(slice_specs) < max(
-                    1, int(max_per_run)
-                ):
-                    seen_steps.add(clamped)
-                    slice_specs.append((clamped, cid))
-
-            # 1. Pre-cliff slice
-            if run.run_id in cliff_by_run:
-                cid, onset = cliff_by_run[run.run_id]
-                _add_slice(max(1, onset - 40), cid)
-            elif run.entropy_collapse_step is not None:
-                _add_slice(max(1, int(run.entropy_collapse_step) - 40), None)
-
-            # 2. Pre-terminal lookback (avoid terminal death step itself)
-            if total_steps >= 25:
-                _add_slice(total_steps - 20, cliff_by_run.get(run.run_id, (None, 0))[0])
-
-            # 3. Midpoint progression slice
-            if total_steps >= 80:
-                _add_slice(total_steps // 2, None)
-
-            for step_i, cid in slice_specs:
-                try:
-                    payload = adapter.extract_payload_from_record(run, step_i, fp)
-                except Exception as exc:
-                    _LOG.warning(
-                        "Failed extracting self checkpoint from run `%s` step %d: %s",
-                        run.run_id,
-                        step_i,
-                        exc,
-                    )
+        probe_harness: Any = None
+        make_h = getattr(adapter, "make_harness", None)
+        try:
+            for run in runs:
+                if not run.action_bytes or not run.step_byte_offsets:
                     continue
-                if verify_slices:
-                    ok, reason = adapter.verify_replayable(payload)
-                    if not ok:
+                offsets = unpack_step_offsets(run.step_byte_offsets)
+                total_steps = len(offsets) - 1
+                if total_steps < 10:
+                    continue
+
+                slice_specs: list[tuple[int, str | None]] = []
+                seen_steps: set[int] = set()
+
+                def _add_slice(step_i: int, cid: str | None) -> None:
+                    clamped = max(1, min(total_steps - 1, int(step_i)))
+                    if clamped not in seen_steps and len(slice_specs) < max(
+                        1, int(max_per_run)
+                    ):
+                        seen_steps.add(clamped)
+                        slice_specs.append((clamped, cid))
+
+                # 1. Pre-cliff slice
+                if run.run_id in cliff_by_run:
+                    cid, onset = cliff_by_run[run.run_id]
+                    _add_slice(max(1, onset - 40), cid)
+                elif run.entropy_collapse_step is not None:
+                    _add_slice(max(1, int(run.entropy_collapse_step) - 40), None)
+
+                # 2. Pre-terminal lookback (avoid terminal death step itself)
+                if total_steps >= 25:
+                    _add_slice(
+                        total_steps - 20, cliff_by_run.get(run.run_id, (None, 0))[0]
+                    )
+
+                # 3. Midpoint progression slice
+                if total_steps >= 80:
+                    _add_slice(total_steps // 2, None)
+
+                for step_i, cid in slice_specs:
+                    try:
+                        payload = adapter.extract_payload_from_record(run, step_i, fp)
+                    except Exception as exc:
                         _LOG.warning(
-                            "Self checkpoint `%s`@%d failed verify_replayable: %s",
+                            "Failed extracting self checkpoint from run `%s` step %d: %s",
                             run.run_id,
                             step_i,
-                            reason,
+                            exc,
                         )
                         continue
-                ckpt = FrontierCheckpoint(
-                    ckpt_id=_stable_ckpt_id("self", run.run_id, step_i),
-                    source="self",
-                    source_label=run.policy_hash,
-                    source_run_id=run.run_id,
-                    payload=payload,
-                    primary_metric_at_ckpt=float(run.primary_metric),
-                    step_idx=step_i,
-                    novelty_key=_novelty_key(run, step_i),
-                    hazard_cluster_id=cid,
-                    created_gen=int(gen_idx),
-                    replay_verified=True,
-                )
-                if self.upsert_checkpoint(ckpt):
-                    inserted += 1
+                    if verify_slices:
+                        ok, reason = adapter.verify_replayable(payload)
+                        if not ok:
+                            _LOG.warning(
+                                "Self checkpoint `%s`@%d failed verify_replayable: %s",
+                                run.run_id,
+                                step_i,
+                                reason,
+                            )
+                            continue
+                    # For multi-depth runs, probe actual primary_metric at step_i (~14ms C replay)
+                    # so early depth-1 slices are never mislabeled with the run's final depth.
+                    ckpt_primary = float(run.primary_metric)
+                    if (
+                        ckpt_primary > 1.0
+                        and callable(make_h)
+                        and payload.kind == "byte_prefix"
+                    ):
+                        try:
+                            if probe_harness is None:
+                                probe_harness = make_h()
+                            st_at = adapter.restore_checkpoint(probe_harness, payload)
+                            if not bool(getattr(probe_harness, "done", False)):
+                                ckpt_primary = float(
+                                    adapter.primary_metric_from_state(st_at)
+                                )
+                        except Exception as exc:
+                            _LOG.warning(
+                                "Checkpoint depth probe fallback for `%s`@%d: %s",
+                                run.run_id,
+                                step_i,
+                                exc,
+                            )
+                    ckpt = FrontierCheckpoint(
+                        ckpt_id=_stable_ckpt_id("self", run.run_id, step_i),
+                        source="self",
+                        source_label=run.policy_hash,
+                        source_run_id=run.run_id,
+                        payload=payload,
+                        primary_metric_at_ckpt=ckpt_primary,
+                        step_idx=step_i,
+                        novelty_key=_novelty_key(run, step_i),
+                        hazard_cluster_id=cid,
+                        created_gen=int(gen_idx),
+                        replay_verified=True,
+                    )
+                    if self.upsert_checkpoint(ckpt):
+                        inserted += 1
+        finally:
+            if probe_harness is not None and hasattr(probe_harness, "close"):
+                try:
+                    probe_harness.close()
+                except Exception:
+                    pass
 
         if inserted > 0:
             self._prune_self_bucket_cap(adapter.env_id, fp, bucket_cap=bucket_cap)

@@ -120,28 +120,42 @@ def evaluate_eprocess_deltas(
     *,
     alpha: float = 0.05,
     beta: float = 0.05,
-    scale_r: float = 3.0,
+    scale_r: float | None = None,
+    adaptive_scale_floor: float = 1.5,
+    adaptive_warmup_pairs: int = 16,
     margin: float = 0.0,
     max_bet: float = 0.75,
 ) -> tuple[GateStatus, float, float, int]:
     """
     Pure statistical sequential e-process evaluator over paired deltas `d_i = m_cand - m_inc`.
+    When `scale_r is None` (default), uses an F_{i-1}-predictable adaptive scale
+    `R_i = max(adaptive_scale_floor, max_{j < i} |d_j + margin|)` calibrated over the
+    first `adaptive_warmup_pairs` pairs (strictly preserving Ville's-inequality validity).
     Stops immediately on the first pair crossing `W_t >= 1/alpha` (`PROMOTE`) or
     `W_t^rev >= 1/beta` (`REJECT_FUTILITY`). Returns `(status, wealth, reverse_wealth, n_used)`.
     """
-    eff_r = max(1e-6, float(scale_r))
     promote_thresh = 1.0 / max(1e-9, float(alpha))
     futility_thresh = 1.0 / max(1e-9, float(beta))
+    fixed_r = max(1e-6, float(scale_r)) if scale_r is not None else None
+    running_r = max(1e-6, float(adaptive_scale_floor))
+    warmup_n = max(0, int(adaptive_warmup_pairs)) if fixed_r is None else 0
 
     fwd = BettingEProcess(max_bet=max_bet)
     rev = BettingEProcess(max_bet=max_bet)
     n_used = 0
 
     for d_raw in deltas:
-        g_i = max(-1.0, min(1.0, (float(d_raw) + float(margin)) / eff_r))
+        shifted = float(d_raw) + float(margin)
+        n_used += 1
+        if n_used <= warmup_n:
+            running_r = max(running_r, abs(shifted))
+            continue
+        eff_r = fixed_r if fixed_r is not None else running_r
+        g_i = max(-1.0, min(1.0, shifted / eff_r))
         w_fwd = fwd.update(g_i)
         w_rev = rev.update(-g_i)
-        n_used += 1
+        if fixed_r is None:
+            running_r = max(running_r, abs(shifted))
         if w_fwd >= promote_thresh:
             return ("PROMOTE", w_fwd, w_rev, n_used)
         if w_rev >= futility_thresh:
@@ -190,7 +204,9 @@ def run_sequential_evalue_gate(
     batch_size: int = 16,
     max_n: int = 256,
     max_steps: int = 10_000,
-    scale_r: float = 3.0,
+    scale_r: float | None = None,
+    adaptive_scale_floor: float = 1.5,
+    adaptive_warmup_pairs: int = 16,
     max_bet: float = 0.75,
     non_inferiority_margin: float = 0.15,
     min_purify_loc_reduction: float = 0.20,
@@ -230,7 +246,9 @@ def run_sequential_evalue_gate(
             )
         margin = max(0.0, float(non_inferiority_margin))
 
-    eff_r = max(1e-6, float(scale_r))
+    fixed_r = max(1e-6, float(scale_r)) if scale_r is not None else None
+    running_r = max(1e-6, float(adaptive_scale_floor))
+    warmup_n = max(0, int(adaptive_warmup_pairs)) if fixed_r is None else 0
     promote_thresh = 1.0 / max(1e-9, float(alpha))
     futility_thresh = 1.0 / max(1e-9, float(beta))
     step_bs = max(1, int(batch_size))
@@ -307,15 +325,24 @@ def run_sequential_evalue_gate(
             else:
                 ties += 1
 
-            g_i = max(-1.0, min(1.0, (d_i + margin) / eff_r))
-            w_fwd = fwd.update(g_i)
-            w_rev = rev.update(-g_i)
-
             if cand_exc > 0:
                 status = "REJECT_SAFETY"
                 reason = f"Candidate raised {cand_exc} policy exception(s) on outer unseen seeds."
                 stopped = True
                 break
+
+            shifted = d_i + margin
+            if len(deltas) <= warmup_n:
+                running_r = max(running_r, abs(shifted))
+                continue
+
+            eff_r = fixed_r if fixed_r is not None else running_r
+            g_i = max(-1.0, min(1.0, shifted / eff_r))
+            w_fwd = fwd.update(g_i)
+            w_rev = rev.update(-g_i)
+            if fixed_r is None:
+                running_r = max(running_r, abs(shifted))
+
             if w_fwd >= promote_thresh:
                 status = "PROMOTE"
                 reason = (

@@ -121,19 +121,24 @@ class ExecutionTracer:
         self._leaf_action_fn = ""
         self._turn_fn_locked = False
 
+    def _is_root_fn(self, fn_name: str) -> bool:
+        return fn_name in self._ROOT_FNS or fn_name.rsplit(".", 1)[-1] in self._ROOT_FNS
+
     def enter_fn(
         self, fn_name: str, has_value_return: bool = False, is_gen: bool = False
     ) -> int:
         self._next_frame_id += 1
         fid = self._next_frame_id
         self.call_stack.append([fid, fn_name, False, bool(is_gen)])
+        # Always count every invocation (even when the function returns None) so
+        # telemetry/auditors never mistake a non-triggering skill for dead code.
+        self.fn_calls[fn_name] = self.fn_calls.get(fn_name, 0) + 1
         if not has_value_return:
-            self.fn_calls[fn_name] = self.fn_calls.get(fn_name, 0) + 1
             if is_gen:
                 self.active_fn = fn_name
-                if fn_name not in self._ROOT_FNS:
+                if not self._is_root_fn(fn_name):
                     self._turn_fn_locked = True
-            elif fn_name in self._ROOT_FNS and not self._turn_fn_locked:
+            elif self._is_root_fn(fn_name) and not self._turn_fn_locked:
                 self.active_fn = fn_name
         return fid
 
@@ -143,11 +148,9 @@ class ExecutionTracer:
         val_type = type(val)
         if not is_gen:
             if val_type is bool or val_type is int or val_type is float:
-                self.fn_calls[fn_name] = self.fn_calls.get(fn_name, 0) + 1
                 return val
             if val_type is tuple and len(val) == 2 and val == (0, 0):
                 return val
-            self.fn_calls[fn_name] = self.fn_calls.get(fn_name, 0) + 1
 
         is_action_like = False
         is_direct_action = False
@@ -165,7 +168,7 @@ class ExecutionTracer:
             if (
                 is_direct_action
                 and not self._leaf_action_fn
-                and fn_name not in self._ROOT_FNS
+                and not self._is_root_fn(fn_name)
             ):
                 self._leaf_action_fn = fn_name
             if not self._turn_fn_locked:
@@ -173,9 +176,9 @@ class ExecutionTracer:
         return val
 
     def on_yield(self, fn_name: str, val: Any) -> Any:
-        if not (self._turn_fn_locked and fn_name in self._ROOT_FNS):
+        if not (self._turn_fn_locked and self._is_root_fn(fn_name)):
             self.active_fn = fn_name
-        if fn_name not in self._ROOT_FNS:
+        if not self._is_root_fn(fn_name):
             self._turn_fn_locked = True
         return val
 
@@ -226,10 +229,10 @@ class ExecutionTracer:
 
         caller_fn = self.call_stack[-1][1]
         if returned_non_noop:
-            if caller_fn in self._ROOT_FNS and resolved_name not in self._ROOT_FNS:
+            if self._is_root_fn(caller_fn) and not self._is_root_fn(resolved_name):
                 self.active_fn = resolved_name
                 self._turn_fn_locked = True
-            elif not self._turn_fn_locked and caller_fn not in self._ROOT_FNS:
+            elif not self._turn_fn_locked and not self._is_root_fn(caller_fn):
                 self.active_fn = caller_fn
         else:
             if not self._turn_fn_locked:
@@ -258,7 +261,7 @@ class ExecutionTracer:
                     self.fn_calls[fn] = self.fn_calls.get(fn, 0) + 1
                 else:
                     fn = pref
-        elif leaf and fn in self._ROOT_FNS:
+        elif leaf and self._is_root_fn(fn):
             fn = leaf
         self.fn_turns[fn] = self.fn_turns.get(fn, 0) + 1
         self._turn_fn_locked = False
@@ -364,9 +367,10 @@ class PolicyInstrumentTransformer(ast.NodeTransformer):
       on `while`, `for`, `async for`, and comprehension/generator-expression loops.
     """
 
-    def __init__(self, is_macro_module: bool = False):
+    def __init__(self, is_macro_module: bool = False, module_prefix: str = ""):
         super().__init__()
         self.is_macro_module = is_macro_module
+        self.module_prefix = str(module_prefix or "").strip(".")
         self._current_fn_stack: list[tuple[str, bool]] = []
         self._range_shadowed: bool = False
 
@@ -522,7 +526,12 @@ class PolicyInstrumentTransformer(ast.NodeTransformer):
         return is_gen, (not is_gen) and has_val_ret, shadows_range
 
     def _visit_fn_like(self, node: Any) -> Any:
-        fn_name = node.name
+        raw_name = node.name
+        fn_name = (
+            f"{self.module_prefix}.{raw_name}"
+            if self.module_prefix and raw_name != "__init__"
+            else raw_name
+        )
         is_gen, has_val_ret, shadows_range = self._scan_fn_flags(node)
         self._current_fn_stack.append((fn_name, is_gen))
         prev_shadow = self._range_shadowed
@@ -531,7 +540,7 @@ class PolicyInstrumentTransformer(ast.NodeTransformer):
         self._range_shadowed = prev_shadow
         self._current_fn_stack.pop()
 
-        if fn_name != "__init__":
+        if raw_name != "__init__":
             fid_var = f"_lox_fid_{len(self._current_fn_stack)}"
             enter_stmt = self._make_enter_stmt(fid_var, fn_name, has_val_ret, is_gen)
             exit_stmt = self._make_exit_stmt(fid_var, fn_name)

@@ -731,6 +731,7 @@ def test_orchestrator_v2_capability_hot_valley_and_purify(tmp_path: Path) -> Non
             max_steps=200,
             evalue_batch_size=32,
             evalue_max_n=256,
+            purify_interval=1,
             smoke_steps=20,
         ),
     )
@@ -764,6 +765,7 @@ def test_orchestrator_v2_capability_hot_valley_and_purify(tmp_path: Path) -> Non
             max_steps=200,
             evalue_batch_size=32,
             evalue_max_n=256,
+            purify_interval=1,
             smoke_steps=20,
         ),
     )
@@ -831,6 +833,7 @@ def test_orchestrator_v2_capability_hot_valley_and_purify(tmp_path: Path) -> Non
             max_steps=200,
             evalue_batch_size=32,
             evalue_max_n=256,
+            purify_interval=1,
             smoke_steps=20,
         ),
     )
@@ -994,19 +997,120 @@ def test_prompts_v2_gamestate_and_runrecord_contracts() -> None:
     h = NetHackHarness(max_steps=40)
     try:
         st = h.reset(seed=1)
-        state_line = [
-            ln for ln in LOX_V2_POLICY_API_BRIEF.splitlines() if "`state`" in ln
-        ][0]
-        documented_attrs = re.findall(
-            r"`\.([a-zA-Z_][a-zA-Z0-9_]*)(?:\(\.\.\.\)|\(\))?`", state_line
+        brief_lines = LOX_V2_POLICY_API_BRIEF.splitlines()
+        state_idx = next(
+            i for i, ln in enumerate(brief_lines) if "`state` (`GameState`)" in ln
         )
-        assert len(documented_attrs) >= 20
+        mem_idx = next(i for i, ln in enumerate(brief_lines) if "`state.mem`" in ln)
+        state_block = "\n".join(
+            ln
+            for ln in brief_lines[state_idx:mem_idx]
+            if not ln.strip().startswith("- `.visible_monsters")
+            and not ln.strip().startswith("- `.visible_objects")
+            and not ln.strip().startswith("- `.inventory")
+            and not ln.strip().startswith("- Static C lookups")
+        )
+        documented_attrs = re.findall(
+            r"`\.([a-zA-Z_][a-zA-Z0-9_]*)(?:\([^)]*\))?`", state_block
+        )
+        assert len(documented_attrs) >= 30
         missing = [a for a in documented_attrs if not hasattr(st, a)]
         assert not missing, f"Documented GameState attributes missing: {missing}"
 
-        mem_line = [
-            ln for ln in LOX_V2_POLICY_API_BRIEF.splitlines() if "`state.mem`" in ln
-        ][0]
+        # Also verify documented entity/C-table fields exist on their dataclass types
+        from lox.env.types import (
+            InventoryItem,
+            MonsterInfo,
+            ObjectInfo,
+            VisibleMonster,
+            VisibleObject,
+        )
+
+        for cls, expected_fields in (
+            (
+                VisibleMonster,
+                (
+                    "y",
+                    "x",
+                    "name",
+                    "char",
+                    "is_pet",
+                    "is_statue",
+                    "is_invisible",
+                    "info",
+                ),
+            ),
+            (
+                MonsterInfo,
+                (
+                    "level",
+                    "difficulty",
+                    "speed",
+                    "ac",
+                    "mr",
+                    "nutrition",
+                    "is_poisonous",
+                    "is_acidic",
+                    "is_undead",
+                    "is_domestic",
+                    "conveys_fire_res",
+                    "conveys_poison_res",
+                ),
+            ),
+            (
+                VisibleObject,
+                ("y", "x", "name", "char", "is_corpse", "corpse_monster", "info"),
+            ),
+            (
+                ObjectInfo,
+                (
+                    "name",
+                    "oclass",
+                    "oclass_name",
+                    "char",
+                    "weight",
+                    "cost",
+                    "delay",
+                    "oprop",
+                ),
+            ),
+            (
+                InventoryItem,
+                (
+                    "letter",
+                    "name",
+                    "char",
+                    "oclass",
+                    "oclass_name",
+                    "quantity",
+                    "is_food",
+                    "is_corpse",
+                    "is_weapon",
+                    "is_armor",
+                    "is_potion",
+                    "is_scroll",
+                    "is_wand",
+                    "is_ring",
+                    "is_tool",
+                    "is_worn",
+                    "is_wielded",
+                    "is_quivered",
+                    "is_blessed",
+                    "is_uncursed",
+                    "is_cursed",
+                    "is_for_sale",
+                    "enchantment",
+                    "info",
+                    "corpse_monster",
+                ),
+            ),
+        ):
+            for fld in expected_fields:
+                assert hasattr(cls, fld), (
+                    f"{cls.__name__} missing documented field `{fld}`"
+                )
+
+        mem_line = brief_lines[mem_idx]
         mem_attrs = re.findall(r"`\.([a-zA-Z_][a-zA-Z0-9_]*)`", mem_line)
         assert len(mem_attrs) >= 10
         missing_mem = [a for a in mem_attrs if not hasattr(st.mem, a)]
@@ -1014,9 +1118,7 @@ def test_prompts_v2_gamestate_and_runrecord_contracts() -> None:
             f"Documented WorldMemory attributes missing: {missing_mem}"
         )
 
-        act_line = [
-            ln for ln in LOX_V2_POLICY_API_BRIEF.splitlines() if "Common `Action`" in ln
-        ][0]
+        act_line = [ln for ln in brief_lines if "Common `Action`" in ln][0]
         act_names = re.findall(r"`([A-Z_]+)`", act_line)
         assert len(act_names) >= 20
         missing_act = [a for a in act_names if not hasattr(Action, a)]
@@ -1554,6 +1656,7 @@ def test_purify_inner_loop_enforces_loc_target_and_clears_stale_iterations(
             dev_seeds_n=4,
             evalue_batch_size=8,
             evalue_max_n=128,
+            purify_interval=1,
             smoke_steps=10,
         ),
     )
@@ -1576,3 +1679,347 @@ def test_purify_inner_loop_enforces_loc_target_and_clears_stale_iterations(
         assert it_rows == [1, 2]
     finally:
         con.close()
+
+
+def test_fail_fast_validation_broad_except_getattr_and_fast_edit_check(
+    tmp_path: Path,
+) -> None:
+    from lox.lang.validate_v2 import validate_file_fast, validate_workspace
+
+    ws = tmp_path / "strict_ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    # 1. Broad `except Exception:` swallowing & speculative `getattr(mem, ...)` must fail
+    (ws / "policy.py").write_text(
+        """\
+from lox.env.actions import Action
+
+
+class Policy:
+    def step(self, state):
+        try:
+            _ = getattr(state.mem, "stairs_down_mask", None)
+            _ = getattr(state, "nonexistent_attr", None)
+        except Exception:
+            return Action.WAIT
+        return Action.WAIT
+""",
+        encoding="utf-8",
+    )
+    res_fast = validate_file_fast(ws, "policy.py")
+    assert not res_fast.ok
+    joined = "\n".join(res_fast.sandbox_errors)
+    assert "stairs_down_mask" in joined
+    assert "nonexistent_attr" in joined
+    assert "Broad `except` swallowing" in joined
+
+    # 2. Narrow exception catch (KeyError) + valid GameState attribute must pass
+    (ws / "policy.py").write_text(
+        """\
+from lox.env.actions import Action
+
+
+class Policy:
+    def step(self, state):
+        _ = state.stairs_down_pos
+        d = {}
+        try:
+            _ = d["x"]
+        except KeyError:
+            return Action.WAIT
+        return Action.WAIT
+""",
+        encoding="utf-8",
+    )
+    res_ok = validate_workspace(ws, smoke_steps=10)
+    assert res_ok.ok, res_ok.format_summary()
+
+    # 3. WorkspaceTools blocks `__init__.py` writes and supports fast_edit_check + validate_now
+    store = RunStore(db_path=str(tmp_path / "wt.duckdb"))
+    tools = WorkspaceTools(
+        workspace_dir=ws, run_store=store, auto_validate=True, fast_edit_check=True
+    )
+    bad_init = tools.write_file("skills/goals/__init__.py", "x = 1\n")
+    assert not bad_init.ok
+    assert "__init__.py" in bad_init.format_summary()
+    assert all("__init__.py" not in f for f in tools.list_files())
+    assert tools.validate_now().ok
+
+
+def test_trace_window_map_inventory_warmup_and_runrecord_enrichment(
+    tmp_path: Path,
+) -> None:
+    from lox.author.tools_v2 import render_trace_window
+    from lox.runner.pool import run_single_episode_v2
+
+    pol = """\
+from lox.env.actions import Action
+
+
+class Policy:
+    def __init__(self):
+        self.seen = 0
+
+    def observe_only(self, state):
+        _ = state
+        self.seen += 1
+
+    def active_after_warmup(self):
+        return Action.SEARCH
+
+    def step(self, state):
+        self.observe_only(state)
+        if self.seen >= 5:
+            return self.active_after_warmup()
+        return Action.WAIT
+"""
+    rec = run_single_episode_v2(
+        {
+            "seed": 42,
+            "run_id": "enrich_42",
+            "max_steps": 15,
+            "policy_code": pol,
+            "store_replay_bytes": True,
+        }
+    )
+    assert isinstance(rec.penultimate_state.get("inventory"), list)
+    assert len(rec.penultimate_state["inventory"]) >= 1
+    assert "last_messages" in rec.penultimate_state
+    assert "terminal_message" in rec.penultimate_state
+
+    # Replay window starting at step 8: shadow_runner MUST warm up so `self.seen >= 5`
+    # and attributes `active_after_warmup` (not cold-start `step`) + renders map & inventory!
+    trace = render_trace_window(
+        rec, start_step=8, end_step=12, include_policy_fn=True, policy_code=pol
+    )
+    assert "Local Map rows=" in trace
+    assert "Inventory@8:" in trace
+    assert "| flags |" in trace
+    assert "active_after_warmup" in trace
+
+
+def test_archive_generation_preservation_promotion_cadence_purify_and_frontier_hot(
+    tmp_path: Path,
+) -> None:
+    db_path = str(tmp_path / "arch_cadence.duckdb")
+    base = PolicySnapshot(policy_code=POLICY_BASE)
+    arch = TemperingArchive(base, db_path=db_path, initial_primary=1.0)
+    assert arch.cold_trunk.generation == 0
+    assert arch.promotions_since_purify == 0
+
+    # 1. update_cold_baseline MUST NOT overwrite cold_trunk.generation
+    arch.update_cold_baseline(
+        [_make_run(run_id="b1", seed=1, primary_metric=1.1)], generation=4
+    )
+    assert arch.cold_trunk.generation == 0
+    assert arch.promotions_since_purify == 0
+
+    # 2. With 0 promotions, gen 5 stays CAPABILITY (never premature PURIFY)
+    store = RunStore(db_path=db_path)
+    pool = _SyntheticEvalPool(lambda _c, _s: 1.0)
+    orch = OrchestratorV2(
+        archive=arch,
+        run_store=store,
+        eval_pool=pool,  # type: ignore[arg-type]
+        strategist=ProactiveStrategist(lambda *a: {"content": "{}"}),
+        auditor=ExecutionAuditor(lambda *a: {"content": '{"findings": []}'}),
+        coder_llm_fn=lambda *a: {"content": "done"},
+        workspace_dir=tmp_path / "ws_cad",
+        config=OrchestratorV2Config(purify_interval=2),
+    )
+    mode_g5, _ = orch._select_mode_and_track(5)
+    assert mode_g5 == "CAPABILITY"
+
+    # 3. After 2 capability promotions, mode switches to PURIFY regardless of gen_idx
+    v_prom = EValueVerdict(
+        status="PROMOTE",
+        wealth=25.0,
+        reverse_wealth=1.0,
+        n_pairs=16,
+        wins=16,
+        losses=0,
+        ties=0,
+        mean_delta=1.0,
+        cand_mean_primary=2.0,
+        inc_mean_primary=1.0,
+        cand_exceptions=0,
+        inc_exceptions=0,
+        reason="ok",
+    )
+    arch.promote_to_cold_trunk(PolicySnapshot(POLICY_BETTER), v_prom, generation=1)
+    assert arch.promotions_since_purify == 1
+    assert orch._select_mode_and_track(2)[0] == "CAPABILITY"
+
+    arch.promote_to_cold_trunk(PolicySnapshot(POLICY_BLOATED), v_prom, generation=2)
+    assert arch.promotions_since_purify == 2
+    assert orch._select_mode_and_track(3)[0] == "PURIFY"
+
+    # Persisted reload preserves promotions_since_purify
+    reloaded = TemperingArchive(base, db_path=db_path, load_existing=True)
+    assert reloaded.promotions_since_purify == 2
+
+    # 4. Active frontier_archive seeds stalled HOT exploration (stall >= 4, even)
+    reloaded.record_purify_completed()
+    assert reloaded.promotions_since_purify == 0
+    v_front = EValueVerdict(
+        status="REJECT_MAX_N",
+        wealth=2.0,
+        reverse_wealth=1.0,
+        n_pairs=16,
+        wins=8,
+        losses=8,
+        ties=0,
+        mean_delta=0.0,
+        cand_mean_primary=2.5,
+        inc_mean_primary=2.0,
+        cand_exceptions=0,
+        inc_exceptions=0,
+        reason="diverse",
+        cand_runs=[_make_run(run_id="f1", seed=9, primary_metric=6.0)],
+    )
+    reloaded.maybe_insert_diverse_frontier(
+        PolicySnapshot(POLICY_PURIFIED), v_front, generation=3
+    )
+    reloaded.gens_since_promotion = 4
+    hot_parent = reloaded.get_parent("HOT")
+    assert hot_parent.policy_hash == compute_policy_hash(POLICY_PURIFIED)
+
+
+def test_strategist_rejects_trivial_capability_contract_and_coder_recovers_turn_limit(
+    tmp_path: Path,
+) -> None:
+    db_path = str(tmp_path / "recov.duckdb")
+    ws_dir = tmp_path / "ws_recov"
+    store = RunStore(db_path=db_path)
+    base_snap = PolicySnapshot(policy_code=POLICY_BASE)
+    arch = TemperingArchive(base_snap, db_path=db_path)
+
+    # Strategist first submits a trivial CAPABILITY contract that passes on baseline,
+    # gets rejected with CONTRACT_VALIDATION_ERROR, then submits a valid contract.
+    strat_calls = {"n": 0, "saw_rejection": False}
+
+    def strat_llm(
+        messages: list[dict[str, Any]],
+        tool_specs: list[dict[str, Any]],
+        allow_tools: bool,
+        agent_role: str,
+    ) -> dict[str, Any]:
+        _ = (tool_specs, allow_tools, agent_role)
+        strat_calls["n"] += 1
+        if any(
+            "already returns `passed=True`" in str(m.get("content", ""))
+            for m in messages
+        ):
+            strat_calls["saw_rejection"] = True
+        code = (
+            "def evaluate_contract(c, b): return {'passed': True, 'score': 1.0, 'details': 'trivial'}"
+            if strat_calls["n"] == 1
+            else DEFAULT_CAPABILITY_CONTRACT_CODE
+        )
+        return {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": f"sc_{strat_calls['n']}",
+                    "function": {
+                        "name": "submit_contract",
+                        "arguments": json.dumps(
+                            {
+                                "strategic_brief": "Improve primary metric",
+                                "target_cliff_id": "",
+                                "contract_code": code,
+                            }
+                        ),
+                    },
+                }
+            ],
+        }
+
+    # Coder exhausts max_turns_per_step=2 on Iteration 1 without editing, then edits on Iteration 2!
+    coder_calls = {"n": 0}
+
+    def coder_llm(
+        messages: list[dict[str, Any]],
+        tool_specs: list[dict[str, Any]],
+        allow_tools: bool,
+        agent_role: str,
+    ) -> dict[str, Any]:
+        _ = (messages, tool_specs, allow_tools, agent_role)
+        coder_calls["n"] += 1
+        if coder_calls["n"] == 1:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "rh1",
+                        "function": {
+                            "name": "record_hypotheses",
+                            "arguments": json.dumps(
+                                {"hypotheses": ["H1: idle", "H2: nav"]}
+                            ),
+                        },
+                    },
+                    {
+                        "id": "ps1",
+                        "function": {
+                            "name": "python_slice_logs",
+                            "arguments": json.dumps({"code": "print(len(runs))"}),
+                        },
+                    },
+                ],
+            }
+        if coder_calls["n"] == 2:
+            # Exhausts turn 2/2 with a read_file instead of editing -> hit_turn_limit=True!
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "rf1",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": json.dumps({"path": "policy.py"}),
+                        },
+                    }
+                ],
+            }
+        if coder_calls["n"] == 3:
+            # Recovery iteration: skips re-hypothesizing and writes directly!
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "wf1",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps(
+                                {"path": "policy.py", "content": POLICY_BETTER}
+                            ),
+                        },
+                    }
+                ],
+            }
+        return {"content": "Applied fix on recovery iteration."}
+
+    pool = _SyntheticEvalPool(lambda code, _seed: 3.0 if "Action.EAST" in code else 1.0)
+    orch = OrchestratorV2(
+        archive=arch,
+        run_store=store,
+        eval_pool=pool,  # type: ignore[arg-type]
+        strategist=ProactiveStrategist(strat_llm),
+        auditor=ExecutionAuditor(lambda *a: {"content": '{"findings": []}'}),
+        coder_llm_fn=coder_llm,
+        workspace_dir=ws_dir,
+        config=OrchestratorV2Config(
+            max_inner_iters=3,
+            coder_max_turns_per_step=2,
+            base_seeds_n=4,
+            dev_seeds_n=4,
+            evalue_batch_size=8,
+            evalue_max_n=64,
+            smoke_steps=10,
+        ),
+    )
+    summary = orch.run_generation(1)
+    assert strat_calls["saw_rejection"] is True
+    assert summary.inner_iterations == 2
+    assert summary.inner_exit_reason == "SATISFIED"
+    assert summary.promoted is True

@@ -114,9 +114,9 @@ def _compact_before_cutoff(
     messages: list[dict[str, Any]],
     *,
     cutoff_idx: int,
-    max_old_chars: int = 600,
-    head_chars: int = 350,
-    max_old_tool_arg_chars: int = 1000,
+    max_old_chars: int = 2400,
+    head_chars: int = 1200,
+    max_old_tool_arg_chars: int = 2400,
 ) -> list[dict[str, Any]]:
     """
     Compacts messages strictly before `cutoff_idx` while keeping messages at or after
@@ -161,21 +161,24 @@ def _compact_before_cutoff(
             t_nm = str(m.get("name", "tool") or "tool")
             tc_id = str(m.get("tool_call_id") or "")
             meta = tool_call_meta.get(tc_id)
-            if (
-                meta is not None
-                and meta[0] == "read_file"
-                and latest_file_op_idx.get(meta[1], -1) > idx
-            ):
-                compacted.append(
-                    {
-                        **m,
-                        "content": f"[superseded read_file `{meta[1]}` ({len(raw_c)} chars)]",
-                    }
-                )
-                continue
+            if meta is not None and meta[0] == "read_file":
+                latest_idx = latest_file_op_idx.get(meta[1], -1)
+                if latest_idx > idx:
+                    compacted.append(
+                        {
+                            **m,
+                            "content": f"[superseded read_file `{meta[1]}` ({len(raw_c)} chars)]",
+                        }
+                    )
+                    continue
+                # Keep the latest active read_file of each file legible (up to 4000 chars)
+                # so the Coder doesn't lose active source files and burn turns re-reading them.
+                if len(raw_c) <= 4000:
+                    compacted.append(m)
+                    continue
             if len(raw_c) > max_old_chars:
                 keep_chars = (
-                    min(head_chars, 160)
+                    min(head_chars, 400)
                     if t_nm in ("trace_window", "grep_code")
                     else head_chars
                 )
@@ -229,9 +232,9 @@ def _compact_before_cutoff(
 def compact_tool_messages(
     messages: list[dict[str, Any]],
     keep_recent_turns: int = 4,
-    max_old_chars: int = 600,
-    head_chars: int = 350,
-    max_old_tool_arg_chars: int = 1000,
+    max_old_chars: int = 2400,
+    head_chars: int = 1200,
+    max_old_tool_arg_chars: int = 2400,
 ) -> list[dict[str, Any]]:
     """
     Returns a shallow-copied message list where the last `keep_recent_turns` assistant/tool
@@ -255,11 +258,11 @@ def compact_tool_messages(
 def compact_messages_blockwise(
     messages: list[dict[str, Any]],
     *,
-    block_turns: int = 6,
-    keep_recent_turns: int = 2,
-    max_old_chars: int = 600,
-    head_chars: int = 350,
-    max_old_tool_arg_chars: int = 1000,
+    block_turns: int = 10,
+    keep_recent_turns: int = 4,
+    max_old_chars: int = 2400,
+    head_chars: int = 1200,
+    max_old_tool_arg_chars: int = 2400,
     prev_compact_asst_idx: int = 0,
 ) -> tuple[list[dict[str, Any]], int]:
     """
@@ -430,9 +433,7 @@ def call_llm_api(
                         break
 
     eff = str(reasoning_effort or "").lower() if prov == "openrouter" else ""
-    effective_max_tokens = (
-        min(max_tokens, 32768) if eff in ("low", "medium") else max_tokens
-    )
+    effective_max_tokens = max(1, int(max_tokens))
     payload: dict[str, Any] = {
         "model": model_id,
         "messages": api_messages,
@@ -463,9 +464,18 @@ def call_llm_api(
                     payload["model"] = str(payload["model"])[: -len(suffix)]
                     break
         try:
-            with httpx.Client(timeout=90.0) as client:
+            with httpx.Client(timeout=180.0) as client:
                 resp = client.post(url, headers=headers, json=payload)
                 _raise_if_auth_error(resp)
+                # Step down oversized max_tokens if an individual OpenRouter provider caps at 32768
+                if (
+                    resp.status_code in (400, 422)
+                    and int(payload.get("max_tokens") or 0) > 32768
+                    and "max_tokens" in resp.text.lower()
+                ):
+                    payload["max_tokens"] = 32768
+                    resp = client.post(url, headers=headers, json=payload)
+                    _raise_if_auth_error(resp)
                 # Only downgrade/strip `reasoning` on parameter-rejection 400/422 responses
                 if resp.status_code in (400, 422) and "reasoning" in payload:
                     cur_eff = str(payload["reasoning"].get("effort", "")).lower()

@@ -1,7 +1,7 @@
 """
-Fast Mechanical Validation Layer for LOX v2 (`ruff` + Minimal Sandbox + 200-Step Smoke Test).
-Replaces policy-time `pyright` stub checks and AST splicing with whole-file/exact-diff
-workspace validation.
+Fast Mechanical Validation Layer for LOX v2 (`ruff` + Minimal Sandbox + API/Except Checks + 200-Step Smoke Test).
+Supports both fast single-file edit checks (`validate_file_fast`) and full workspace validation
+(`validate_workspace`) so multi-file refactors don't fail mid-edit on transient cross-file lint.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from typing import Any
 from lox.env import get_adapter
 from lox.env.actions import Action
 from lox.env.memory import WorldMemory
+from lox.env.state import GameState
 from lox.lang.bundle import load_skills_dir
 from lox.lang.compiler import compile_policy_package
 from lox.lang.sandbox import PolicyValidationError, validate_python_code
@@ -27,11 +28,18 @@ _WORLD_MEMORY_PUBLIC_ATTRS: frozenset[str] = frozenset(
     a for a in dir(WorldMemory()) if not a.startswith("_")
 )
 
+_GAME_STATE_PUBLIC_ATTRS: frozenset[str] = frozenset(
+    a for a in dir(GameState) if not a.startswith("_")
+) | frozenset(
+    str(s) for s in getattr(GameState, "__slots__", ()) if not str(s).startswith("_")
+)
+
 
 def _check_api_attributes(source: str, filename: str) -> list[str]:
     """
-    Fast AST check catching hallucinated `Action.<attr>` (e.g. `Action.key`) and
-    non-existent `state.mem.<attr>` (e.g. `state.mem.stairs_down_mask`) before smoke execution.
+    Fast AST check catching hallucinated `Action.<attr>`, invalid `state.<attr>`,
+    invalid `state.mem.<attr>`, and speculative `getattr(state|mem, "<bad>", ...)`
+    before smoke execution.
     """
     try:
         tree = ast.parse(source, filename=filename)
@@ -53,36 +61,130 @@ def _check_api_attributes(source: str, filename: str) -> list[str]:
 
     errors: list[str] = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Attribute) or node.attr.startswith("_"):
-            continue
-        # 1. Catch invalid `Action.<attr>` (e.g. `Action.key`)
-        if (
-            isinstance(node.value, ast.Name)
-            and node.value.id in action_aliases
-            and not hasattr(Action, node.attr)
-        ):
-            hint = (
-                " Use top-level `from lox.env.actions import key` instead of `Action.key`."
-                if node.attr == "key"
-                else " Check valid `Action` enum members (e.g. `Action.DOWN`, `Action.OPEN`, `Action.EAT`, `Action.WAIT`)."
-            )
-            errors.append(
-                f"{filename}:{node.lineno}: Invalid Action attribute `{node.value.id}.{node.attr}`.{hint}"
-            )
-        # 2. Catch invalid `state.mem.<attr>` / `st.mem.<attr>`
+        if isinstance(node, ast.Attribute) and not node.attr.startswith("_"):
+            # 1. Catch invalid `Action.<attr>` (e.g. `Action.key`)
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id in action_aliases
+                and not hasattr(Action, node.attr)
+            ):
+                hint = (
+                    " Use top-level `from lox.env.actions import key` instead of `Action.key`."
+                    if node.attr == "key"
+                    else " Check valid `Action` enum members (e.g. `Action.DOWN`, `Action.OPEN`, `Action.EAT`, `Action.WAIT`)."
+                )
+                errors.append(
+                    f"{filename}:{node.lineno}: Invalid Action attribute `{node.value.id}.{node.attr}`.{hint}"
+                )
+            # 2. Catch invalid `state.mem.<attr>` / `st.mem.<attr>`
+            elif (
+                isinstance(node.value, ast.Attribute)
+                and node.value.attr == "mem"
+                and isinstance(node.value.value, ast.Name)
+                and node.value.value.id in ("state", "st")
+                and node.attr not in _WORLD_MEMORY_PUBLIC_ATTRS
+            ):
+                errors.append(
+                    f"{filename}:{node.lineno}: Invalid WorldMemory attribute "
+                    f"`{node.value.value.id}.mem.{node.attr}`. Available attributes include: "
+                    "level_exits, remembered_chars, remembered_glyphs, passable_mask, "
+                    "safe_passable_mask, door_mask, locked_doors, visited, visit_count, "
+                    "searched_counts, stair_graph, consecutive_stalls, is_oscillating."
+                )
+            # 3. Catch invalid `state.<attr>` / `st.<attr>`
+            elif (
+                isinstance(node.value, ast.Name)
+                and node.value.id in ("state", "st")
+                and node.attr not in _GAME_STATE_PUBLIC_ATTRS
+            ):
+                errors.append(
+                    f"{filename}:{node.lineno}: Invalid GameState attribute "
+                    f"`{node.value.id}.{node.attr}`. Check documented GameState attributes "
+                    "(e.g. `stairs_down_pos`, `unexplored_frontier_mask`, `adjacent_closed_doors`, "
+                    "`hunger_state`, `visible_monsters`, `visible_objects`, `inventory`)."
+                )
         elif (
-            isinstance(node.value, ast.Attribute)
-            and node.value.attr == "mem"
-            and isinstance(node.value.value, ast.Name)
-            and node.value.value.id in ("state", "st")
-            and node.attr not in _WORLD_MEMORY_PUBLIC_ATTRS
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and not node.args[1].value.startswith("_")
+        ):
+            target_obj = node.args[0]
+            attr_name = node.args[1].value
+            if (
+                isinstance(target_obj, ast.Name)
+                and target_obj.id in ("state", "st")
+                and attr_name not in _GAME_STATE_PUBLIC_ATTRS
+            ):
+                errors.append(
+                    f"{filename}:{node.lineno}: Invalid GameState attribute in "
+                    f"`getattr({target_obj.id}, {attr_name!r}, ...)`. Use an actual GameState attribute."
+                )
+            elif (
+                (isinstance(target_obj, ast.Name) and target_obj.id == "mem")
+                or (
+                    isinstance(target_obj, ast.Attribute)
+                    and target_obj.attr == "mem"
+                    and isinstance(target_obj.value, ast.Name)
+                    and target_obj.value.id in ("state", "st")
+                )
+            ) and attr_name not in _WORLD_MEMORY_PUBLIC_ATTRS:
+                errors.append(
+                    f"{filename}:{node.lineno}: Invalid WorldMemory attribute in "
+                    f"`getattr(..., {attr_name!r}, ...)`. For stairs/frontiers use "
+                    "`state.stairs_down_pos` / `state.stairs_down_positions` / `state.unexplored_frontier_mask()`."
+                )
+    return errors
+
+
+def _is_broad_except_handler(handler: ast.ExceptHandler) -> bool:
+    if handler.type is None:
+        return True
+    if isinstance(handler.type, ast.Name) and handler.type.id in (
+        "Exception",
+        "BaseException",
+    ):
+        return True
+    if isinstance(handler.type, ast.Tuple):
+        return any(
+            isinstance(el, ast.Name) and el.id in ("Exception", "BaseException")
+            for el in handler.type.elts
+        )
+    return False
+
+
+def _handler_reraises(handler: ast.ExceptHandler) -> bool:
+    for stmt in handler.body:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Raise):
+                return True
+    return False
+
+
+def _check_broad_except_swallowing(source: str, filename: str) -> list[str]:
+    """
+    Fail-fast guard rejecting bare `except:` and broad `except Exception:` /
+    `except BaseException:` handlers that swallow errors without re-raising.
+    Narrow exception catches (e.g. `KeyError`, `IndexError`, `ValueError`) remain allowed.
+    """
+    try:
+        tree = ast.parse(source, filename=filename)
+    except SyntaxError:
+        return []
+    errors: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.ExceptHandler)
+            and _is_broad_except_handler(node)
+            and not _handler_reraises(node)
         ):
             errors.append(
-                f"{filename}:{node.lineno}: Invalid WorldMemory attribute "
-                f"`{node.value.value.id}.mem.{node.attr}`. Available attributes include: "
-                "level_exits, remembered_chars, remembered_glyphs, passable_mask, "
-                "safe_passable_mask, door_mask, locked_doors, visited, visit_count, "
-                "searched_counts, stair_graph, consecutive_stalls, is_oscillating."
+                f"{filename}:{node.lineno}: Broad `except` swallowing errors is forbidden in policy code "
+                "(masks AttributeError/TypeError bugs). Fix the root cause or catch specific exception "
+                "types like `(KeyError, IndexError, ValueError)`."
             )
     return errors
 
@@ -213,6 +315,29 @@ def _run_ruff_check(
     return cleaned
 
 
+def validate_file_fast(workspace_dir: Path | str, rel_path: str) -> ValidationResult:
+    """
+    Fast single-file AST check (~2 ms): syntax + sandbox + API attributes + broad-except guard.
+    Used during multi-file edits so cross-module `ruff` and 200-step smoke run once ready.
+    """
+    ws = Path(workspace_dir).resolve()
+    target = (ws / rel_path).resolve()
+    if not target.is_file():
+        return ValidationResult(
+            ok=False, sandbox_errors=[f"File `{rel_path}` does not exist."]
+        )
+    src = target.read_text(encoding="utf-8")
+    errors: list[str] = []
+    try:
+        validate_python_code(src, filename=rel_path)
+    except (PolicyValidationError, SyntaxError) as exc:
+        errors.append(f"{rel_path}: {exc}")
+    else:
+        errors.extend(_check_api_attributes(src, rel_path))
+        errors.extend(_check_broad_except_swallowing(src, rel_path))
+    return ValidationResult(ok=not errors, sandbox_errors=errors)
+
+
 def validate_workspace(
     workspace_dir: Path | str,
     smoke_seed: int = 1,
@@ -223,7 +348,7 @@ def validate_workspace(
     """
     Validates a policy workspace directory (`policy.py` + `skills/`):
     1. `ruff check --isolated --select E,F,B --ignore E501 --output-format json`
-    2. Stripped AST sandbox import/builtin guard across `policy.py` and all `skills/**/*.py`
+    2. Stripped AST sandbox import/builtin + API attribute + broad-except guard across all files
     3. Compiles package and runs a live `smoke_steps`-step smoke test on `smoke_seed`.
     """
     ws = Path(workspace_dir)
@@ -237,7 +362,7 @@ def validate_workspace(
     # 1. Fast mechanical lint/syntax/undefined-name check via `ruff`
     ruff_errors = _run_ruff_check(ws)
 
-    # 2. Stripped AST sandbox guard (restricted imports / banned builtins / dunder escapes)
+    # 2. Stripped AST sandbox guard (restricted imports / banned builtins / API / broad except)
     sandbox_errors: list[str] = []
     policy_code = policy_path.read_text(encoding="utf-8")
     skills_dir = ws / "skills"
@@ -249,6 +374,7 @@ def validate_workspace(
         sandbox_errors.append(f"policy.py: {exc}")
     else:
         sandbox_errors.extend(_check_api_attributes(policy_code, "policy.py"))
+        sandbox_errors.extend(_check_broad_except_swallowing(policy_code, "policy.py"))
 
     for sk_key, sk_src in sorted(skills.items()):
         rel_fn = f"skills/{sk_key}.py"
@@ -258,6 +384,7 @@ def validate_workspace(
             sandbox_errors.append(f"{rel_fn}: {exc}")
         else:
             sandbox_errors.extend(_check_api_attributes(sk_src, rel_fn))
+            sandbox_errors.extend(_check_broad_except_swallowing(sk_src, rel_fn))
 
     if ruff_errors or sandbox_errors:
         return ValidationResult(
@@ -311,4 +438,4 @@ def validate_workspace(
     return ValidationResult(ok=True)
 
 
-__all__ = ["ValidationResult", "validate_workspace"]
+__all__ = ["ValidationResult", "validate_file_fast", "validate_workspace"]

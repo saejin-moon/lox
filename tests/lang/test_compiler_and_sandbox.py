@@ -182,34 +182,43 @@ class Policy:
 
 
 def test_v3_tracer_primitive_fastpath_and_leaf_subfunction_attribution():
-    """Verifies Component 1 & 5: ExecutionTracer unmasks `explore._open_adjacent_door` while ignoring non-action helpers and preserving Action IntEnum fast-path."""
+    """Verifies qualified skill tracing, None-returning invocation counts, and leaf subfunction attribution."""
     from lox.lang.compiler import compile_policy_package
-    from lox.lang.starter import build_clean_option_a_starter
 
-    pol, skills = build_clean_option_a_starter()
-    skills["goals/explore"] = '''"""Explore goal calling a leaf action helper."""
+    skills = {
+        "goals/explore": '''"""Explore skill calling leaf helpers."""
 from lox.env.actions import Action
-import skills.goals.core as goals
 
 
 def _is_blocked(y, x):
     return (y + x) < 0
 
 
+def _noop_check(state):
+    _ = state
+    return None
+
+
 def _open_adjacent_door(state):
     if _is_blocked(state.y, state.x):
         return None
+    _noop_check(state)
     return Action.SEARCH
 
 
-def _explore_step(state, ws):
-    _ = ws.floor(state)
+def explore_step(state):
     return _open_adjacent_door(state)
-
-
-goals.register_goal("explore", priority=10, trigger=lambda s, w: True, step=_explore_step)
 '''
-    pol2 = "import skills.goals.explore  # noqa: F401\n" + pol
+    }
+    pol2 = (
+        "import skills.goals.explore as explore\n\n"
+        "class Policy:\n"
+        "    def __init__(self):\n"
+        "        self.last_active_goal = ''\n\n"
+        "    def step(self, state):\n"
+        "        self.last_active_goal = 'explore'\n"
+        "        return explore.explore_step(state)\n"
+    )
     compiled = compile_policy_package(pol2, "", skills=skills)
     runner = compiled.create_runner()
     h = NetHackHarness(max_steps=10)
@@ -217,11 +226,18 @@ goals.register_goal("explore", priority=10, trigger=lambda s, w: True, step=_exp
         st = h.reset(seed=42)
         act, fn = runner.next_action(st)
         assert act == Action.SEARCH
-        # Unmasks sub-function under goal wrapper instead of opaque `explore` or `ws.floor`!
-        assert fn == "explore._open_adjacent_door", fn
-        assert runner.tracer.fn_calls.get("_is_blocked", 0) >= 1
-        assert runner.tracer.fn_calls.get("explore._open_adjacent_door", 0) >= 1
-        assert runner.tracer.fn_turns.get("explore._open_adjacent_door", 0) >= 1
+        # Unmasks qualified leaf sub-function under goal wrapper and counts None-returning calls too
+        assert fn == "explore.goals.explore._open_adjacent_door", fn
+        assert runner.tracer.fn_calls.get("goals.explore._is_blocked", 0) >= 1
+        assert runner.tracer.fn_calls.get("goals.explore._noop_check", 0) >= 1
+        assert (
+            runner.tracer.fn_calls.get("explore.goals.explore._open_adjacent_door", 0)
+            >= 1
+        )
+        assert (
+            runner.tracer.fn_turns.get("explore.goals.explore._open_adjacent_door", 0)
+            >= 1
+        )
     finally:
         h.close()
 

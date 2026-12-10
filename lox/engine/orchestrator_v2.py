@@ -42,11 +42,15 @@ from lox.author.roles_v2 import (
     validate_contract_callable,
     wrap_llm_with_usage,
 )
-from lox.author.tools.frontier_tools import FrontierToolSurface
+from lox.author.tools.frontier_tools import (
+    FRONTIER_READ_TOOL_SPECS,
+    FrontierToolSurface,
+)
 from lox.author.tools_v2 import WorkspaceTools
 from lox.core.records import RunRecord, compute_policy_hash
 from lox.datasets.wiki import DEFAULT_WIKI_DB
 from lox.db.run_store import RunStore
+from lox.db.schema import get_schema_markdown
 from lox.engine.archive import TemperingArchive, TrackKind
 from lox.engine.evalue_gate import (
     EValueVerdict,
@@ -171,6 +175,7 @@ class OrchestratorV2Config:
     evalue_beta: float = 0.05
     evalue_batch_size: int = 16
     evalue_max_n: int = 256
+    evalue_scale_r: float | None = None
     purify_interval: int = 5
     purify_min_loc_reduction: float = 0.20
     hot_stall_threshold: int = 2
@@ -256,13 +261,13 @@ class OrchestratorV2:
         self.extra_coder_tools_fn = extra_coder_tools_fn
 
     def _select_mode_and_track(self, gen_idx: int) -> tuple[GateMode, TrackKind]:
+        _ = gen_idx
         interval = max(1, int(self.config.purify_interval))
-        # Never enter PURIFY until cold_trunk has at least one capability promotion
-        # (prevents compressing an unpromoted Gen-0 starter into an idle stub).
-        has_promoted_trunk = int(self.archive.cold_trunk.generation) > 0
+        # Principled promotion-cadence PURIFY: only trigger after `purify_interval`
+        # real capability promotions since the last PURIFY pass (zero arbitrary LOC gates).
         mode: GateMode = (
             "PURIFY"
-            if (gen_idx > 0 and gen_idx % interval == 0 and has_promoted_trunk)
+            if int(self.archive.promotions_since_purify) >= interval
             else "CAPABILITY"
         )
         track: TrackKind = (
@@ -373,8 +378,52 @@ class OrchestratorV2:
             smoke_steps=cfg.smoke_steps,
             role=cfg.role,
             auto_validate=True,
+            fast_edit_check=True,
         )
         tools.register_policy_source(parent_policy.policy_code, parent_policy.skills)
+
+        dev_seed_list = dev_seeds(gen_idx, n=cfg.dev_seeds_n)
+        dev_seed_set = set(dev_seed_list)
+        base_dev_runs = [r for r in base_runs if int(r.seed) in dev_seed_set]
+        if not base_dev_runs:
+            base_dev_runs = list(base_runs[: len(dev_seed_list)])
+
+        recent_history = self.run_store.format_recent_history(limit=5)
+        archive_summary = self.archive.format_summary()
+        schema_md = get_schema_markdown(self.run_store.db_path)
+
+        # Build frontier tool surface once (read-only subset for Strategist, full set for Coder)
+        f_surface: FrontierToolSurface | None = None
+        extra_specs: list[dict[str, Any]] = []
+        extra_handlers: dict[str, ExtraToolHandler] = {}
+        strat_extra_specs: list[dict[str, Any]] = []
+        strat_extra_handlers: dict[str, ExtraToolHandler] = {}
+        if self.frontier_store is not None and self.checkpoint_adapter is not None:
+            h_factory = self.harness_factory
+            if h_factory is None and isinstance(
+                self.checkpoint_adapter, NetHackCheckpointAdapter
+            ):
+                nh_adapter = self.checkpoint_adapter
+                h_factory = lambda: nh_adapter.make_harness(max_steps=cfg.max_steps)  # noqa: E731
+            if h_factory is not None:
+                f_surface = FrontierToolSurface(
+                    store=self.frontier_store,
+                    adapter=self.checkpoint_adapter,
+                    harness_factory=h_factory,
+                    workspace_tools=tools,
+                    baseline_policy=parent_policy.to_snapshot(),
+                )
+                f_specs, f_handlers = f_surface.as_extra_coder_tools()
+                extra_specs.extend(f_specs)
+                extra_handlers.update(f_handlers)
+                strat_extra_specs.extend(FRONTIER_READ_TOOL_SPECS)
+                for k_nm in ("list_checkpoints", "inspect_checkpoint"):
+                    if k_nm in f_handlers:
+                        strat_extra_handlers[k_nm] = f_handlers[k_nm]
+        if self.extra_coder_tools_fn is not None:
+            c_specs, c_handlers = self.extra_coder_tools_fn(tools)
+            extra_specs.extend(c_specs)
+            extra_handlers.update(c_handlers)
 
         # 3. Role 1: ProactiveStrategist (called ONCE per generation)
         if self.frontier_summary_fn is not None:
@@ -394,9 +443,17 @@ class OrchestratorV2:
             tools=tools,
             base_runs=base_runs,
             frontier_summary=frontier_summary,
+            recent_history=recent_history,
+            archive_summary=archive_summary,
+            track=track,
+            gens_since_promotion=self.archive.gens_since_promotion,
+            schema_md=schema_md,
+            extra_tool_specs=strat_extra_specs or None,
+            extra_tool_handlers=strat_extra_handlers or None,
+            base_dev_runs=base_dev_runs,
         )
         # Fail-fast sanity verification of the strategist's contract
-        validate_contract_callable(contract.contract_code, base_runs)
+        validate_contract_callable(contract.contract_code, base_dev_runs)
 
         # 4. Unconstrained Inner Loop (DiagnosticianCoder <-> ExecutionAuditor)
         coder_session = DiagnosticianCoderSession(
@@ -404,51 +461,61 @@ class OrchestratorV2:
             base_runs=base_runs,
             llm_fn=coder_llm_fn,
             max_turns_per_step=cfg.coder_max_turns_per_step,
+            recent_history=recent_history,
+            archive_summary=archive_summary,
+            schema_md=schema_md,
         )
-        extra_specs: list[dict[str, Any]] = []
-        extra_handlers: dict[str, ExtraToolHandler] = {}
-        if self.frontier_store is not None and self.checkpoint_adapter is not None:
-            h_factory = self.harness_factory
-            if h_factory is None and isinstance(
-                self.checkpoint_adapter, NetHackCheckpointAdapter
-            ):
-                nh_adapter = self.checkpoint_adapter
-                h_factory = lambda: nh_adapter.make_harness(max_steps=cfg.max_steps)  # noqa: E731
-            if h_factory is not None:
-                f_surface = FrontierToolSurface(
-                    store=self.frontier_store,
-                    adapter=self.checkpoint_adapter,
-                    harness_factory=h_factory,
-                    workspace_tools=tools,
-                    baseline_policy=parent_policy.to_snapshot(),
-                )
-                f_specs, f_handlers = f_surface.as_extra_coder_tools()
-                extra_specs.extend(f_specs)
-                extra_handlers.update(f_handlers)
-        if self.extra_coder_tools_fn is not None:
-            c_specs, c_handlers = self.extra_coder_tools_fn(tools)
-            extra_specs.extend(c_specs)
-            extra_handlers.update(c_handlers)
 
         checkpoints: list[InnerCheckpoint] = []
+        best_ckpt: InnerCheckpoint | None = None
         audit_feedback: list[AuditFinding] = []
         latest_runs: list[RunRecord] = list(base_runs)
         inner_iters = 0
         exit_reason = "max_iters"
+        consecutive_turn_exhaustions = 0
+        next_skip_diagnosis = False
 
-        dev_seed_list = dev_seeds(gen_idx, n=cfg.dev_seeds_n)
+        def _revert_workspace(target: str) -> str:
+            if target == "best" and best_ckpt is not None:
+                materialize_policy(best_ckpt.policy, self.workspace_dir)
+                tools.register_current_workspace_policy()
+                return (
+                    f"Reverted workspace to best inner checkpoint "
+                    f"(it={best_ckpt.iteration}, hash={best_ckpt.policy_hash[:10]}, "
+                    f"mean_primary={best_ckpt.mean_primary:.3f}, "
+                    f"contract_score={best_ckpt.contract_score.score:.4f})."
+                )
+            materialize_policy(parent_policy.to_snapshot(), self.workspace_dir)
+            tools.register_current_workspace_policy()
+            return (
+                f"Reverted workspace to generation parent "
+                f"(hash={parent_policy.policy_hash[:10]}, baseline={base_mean:.3f})."
+            )
 
         for it in range(1, max(1, int(cfg.max_inner_iters)) + 1):
             inner_iters = it
+            best_banner = (
+                f"Best inner checkpoint so far: it={best_ckpt.iteration} "
+                f"(mean_primary={best_ckpt.mean_primary:.3f}, "
+                f"contract_passed={best_ckpt.contract_score.passed}, "
+                f"contract_score={best_ckpt.contract_score.score:.4f}) — "
+                "call `revert_workspace(target='best')` if your latest edit regressed."
+                if best_ckpt is not None
+                else ""
+            )
             edit_summary = coder_session.step(
                 audit_findings=audit_feedback,
                 tools=tools,
                 latest_runs=latest_runs,
+                base_dev_runs=base_dev_runs,
+                best_ckpt_banner=best_banner,
+                revert_fn=_revert_workspace,
+                skip_diagnosis_gate=next_skip_diagnosis,
                 extra_tool_specs=extra_specs,
                 extra_tool_handlers=extra_handlers,
             )
+            next_skip_diagnosis = False
             if not edit_summary.workspace_changed:
-                exit_reason = "no_change"
                 self.run_store.save_iteration_event(
                     gen_idx=gen_idx,
                     iteration=it,
@@ -472,7 +539,31 @@ class OrchestratorV2:
                     auditor_verified_findings=[],
                     auditor_raw_text="",
                 )
+                if edit_summary.hit_turn_limit and consecutive_turn_exhaustions < 2:
+                    consecutive_turn_exhaustions += 1
+                    had_diag = bool(
+                        len(edit_summary.hypotheses_recorded) >= 2
+                        and edit_summary.evidence_tools_used
+                    )
+                    next_skip_diagnosis = had_diag
+                    audit_feedback = [
+                        AuditFinding(
+                            seed=None,
+                            start_step=0,
+                            end_step=0,
+                            observed_behavior=(
+                                "Previous iteration exhausted its turn budget before modifying any file. "
+                                "Apply your planned edit directly now without re-reading unchanged files, "
+                                "then call `validate_workspace`."
+                            ),
+                            affected_run_fraction=1.0,
+                            kind="turn_limit_recovery",
+                        )
+                    ]
+                    continue
+                exit_reason = "no_change"
                 break
+            consecutive_turn_exhaustions = 0
 
             val = validate_workspace(
                 self.workspace_dir,
@@ -540,29 +631,38 @@ class OrchestratorV2:
             latest_runs = list(dev_runs)
             tools.cohort_runs = latest_runs
 
-            c_score = execute_contract(contract.contract_code, dev_runs, base_runs)
+            c_score = execute_contract(contract.contract_code, dev_runs, base_dev_runs)
             dev_mean = (
                 float(np.mean([r.primary_metric for r in dev_runs]))
                 if dev_runs
                 else 0.0
             )
-            checkpoints.append(
-                InnerCheckpoint(
-                    iteration=it,
-                    policy=cand_snap,
-                    policy_hash=cand_hash,
-                    dev_runs=dev_runs,
-                    contract_score=c_score,
-                    mean_primary=dev_mean,
-                )
+            new_ckpt = InnerCheckpoint(
+                iteration=it,
+                policy=cand_snap,
+                policy_hash=cand_hash,
+                dev_runs=dev_runs,
+                contract_score=c_score,
+                mean_primary=dev_mean,
             )
+            checkpoints.append(new_ckpt)
+            if best_ckpt is None or (
+                1 if new_ckpt.contract_score.passed else 0,
+                new_ckpt.contract_score.score,
+                new_ckpt.mean_primary,
+            ) > (
+                1 if best_ckpt.contract_score.passed else 0,
+                best_ckpt.contract_score.score,
+                best_ckpt.mean_primary,
+            ):
+                best_ckpt = new_ckpt
 
-            # Role 3 (0.5): Evidence-Gated Execution Auditor
+            # Role 3 (0.5): Evidence-Gated Execution Auditor (paired against base_dev_runs)
             raw_findings = self.auditor.audit(
                 contract=contract,
                 contract_score=c_score,
                 dev_runs=dev_runs,
-                base_runs=base_runs,
+                base_runs=base_dev_runs,
                 tools=tools,
             )
             verified_findings = filter_by_execution_witness(
@@ -640,6 +740,8 @@ class OrchestratorV2:
 
         if not checkpoints:
             self.archive.record_no_change(gen_idx)
+            if mode == "PURIFY":
+                self.archive.record_purify_completed()
             materialize_policy(
                 self.archive.cold_trunk.to_snapshot(), self.workspace_dir
             )
@@ -705,6 +807,7 @@ class OrchestratorV2:
                 batch_size=cfg.evalue_batch_size,
                 max_n=cfg.evalue_max_n,
                 max_steps=cfg.max_steps,
+                scale_r=cfg.evalue_scale_r,
                 min_purify_loc_reduction=float(cfg.purify_min_loc_reduction),
             )
             verdict_tags.append(
@@ -737,7 +840,7 @@ class OrchestratorV2:
 
             if verdict.status == "PROMOTE":
                 self.archive.promote_to_cold_trunk(
-                    cand.policy, verdict, generation=gen_idx
+                    cand.policy, verdict, generation=gen_idx, mode=mode
                 )
                 promoted = True
                 break
@@ -761,6 +864,8 @@ class OrchestratorV2:
 
         if not promoted:
             self.archive.record_no_change(gen_idx)
+            if mode == "PURIFY":
+                self.archive.record_purify_completed()
 
         # Keep workspace_dir clean and synchronized with the authoritative cold_trunk
         materialize_policy(self.archive.cold_trunk.to_snapshot(), self.workspace_dir)

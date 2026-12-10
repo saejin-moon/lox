@@ -16,6 +16,7 @@ import io
 import json
 import re
 import statistics
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +41,11 @@ from lox.lang.compiler import (
 )
 from lox.lang.instrument import ExecutionTracer, PolicyInstrumentTransformer
 from lox.lang.sandbox import validate_python_code
-from lox.lang.validate_v2 import ValidationResult, validate_workspace
+from lox.lang.validate_v2 import (
+    ValidationResult,
+    validate_file_fast,
+    validate_workspace,
+)
 from lox.runner.pool import PersistentEvalPool
 
 MAX_TRACE_WINDOW = 80
@@ -100,6 +105,70 @@ def _format_nearby_entities(state: GameState, radius: int = 3) -> str:
     return ", ".join(parts[:6]) if parts else "-"
 
 
+def _render_local_map(state: GameState, radius_y: int = 5, radius_x: int = 14) -> str:
+    """Renders a compact cropped ASCII map around `(state.y, state.x)` showing walls, doors, stairs, boulders, and corridors."""
+    hy, hx = int(state.y), int(state.x)
+    chars = getattr(state, "chars", None)
+    if chars is None or getattr(chars, "ndim", 0) != 2:
+        return "(map unavailable)"
+    h, w = int(chars.shape[0]), int(chars.shape[1])
+    y0 = max(0, hy - int(radius_y))
+    y1 = min(h - 1, hy + int(radius_y))
+    x0 = max(0, hx - int(radius_x))
+    x1 = min(w - 1, hx + int(radius_x))
+    lines = [f"Local Map rows={y0}..{y1}, cols={x0}..{x1} (hero @=({hy},{hx})):"]
+    for r in range(y0, y1 + 1):
+        row_chars: list[str] = []
+        for c in range(x0, x1 + 1):
+            ch_val = int(chars[r, c])
+            if 32 <= ch_val <= 126:
+                row_chars.append(chr(ch_val))
+            else:
+                row_chars.append(" ")
+        lines.append(f"{r:2d}|" + "".join(row_chars) + "|")
+    return "\n".join(lines)
+
+
+def _format_compact_inventory(state: GameState, limit: int = 12) -> str:
+    """Renders a compact 1-line inventory summary."""
+    try:
+        items = list(state.inventory or ())
+    except Exception:
+        return "(unavailable)"
+    if not items:
+        return "(empty)"
+    parts = [f"{it.letter}:{it.name}" for it in items[: max(1, int(limit))]]
+    if len(items) > limit:
+        parts.append(f"...(+{len(items) - limit})")
+    return ", ".join(parts)
+
+
+def _format_status_tags(state: GameState) -> str:
+    """Renders compact hunger, condition, and active prompt flags."""
+    tags: list[str] = [f"H{int(getattr(state, 'hunger_state', 1))}"]
+    if getattr(state, "is_blind", False):
+        tags.append("BLIND")
+    if getattr(state, "is_confused", False):
+        tags.append("CONF")
+    if getattr(state, "is_stunned", False):
+        tags.append("STUN")
+    if getattr(state, "is_food_poisoned", False):
+        tags.append("POIS")
+    if getattr(state, "in_menu", False):
+        tags.append("MENU")
+    if getattr(state, "in_getobj_prompt", False):
+        tags.append("OBJ?")
+    if getattr(state, "in_getdir_prompt", False):
+        tags.append("DIR?")
+    if getattr(state, "in_yn_prompt", False):
+        tags.append("YN?")
+    if getattr(state, "in_text_prompt", False):
+        tags.append("TXT?")
+    if getattr(state, "waiting_for_space", False):
+        tags.append("MORE")
+    return ",".join(tags)
+
+
 def render_trace_window(
     record: RunRecord,
     start_step: int,
@@ -110,8 +179,10 @@ def render_trace_window(
     role: str = "val-hum-law-fem",
 ) -> str:
     """
-    Replays `record.action_bytes` on demand in C up to `start_step`, then renders
-    an untruncated compact tabular trace for `[start_step, end_step]` (max 80 steps).
+    Replays `record.action_bytes` on demand in C up to `start_step` (warming up the
+    shadow policy runner over the trailing prefix so `active_fn` attribution is accurate),
+    then renders a compact tabular trace for `[start_step, end_step]` (max 80 steps)
+    along with local ASCII map crops, inventory, hunger, and prompt flags.
     """
     if not record.action_bytes:
         return f"Error: run `{record.run_id}` has no stored `action_bytes` for replay."
@@ -143,25 +214,83 @@ def render_trace_window(
         allow_menu_linger=True,
     )
     try:
-        start_byte = offsets[s0] if s0 < len(offsets) else len(record.action_bytes)
+        buf = record.action_bytes
+        # Warm up shadow_runner over trailing steps before s0 so stateful policies
+        # have synchronized internal caches when attributing active_fn.
+        warm_steps = 32 if (shadow_runner is not None and s0 > 0) else 0
+        warm_start = max(0, s0 - warm_steps)
+        warm_byte = offsets[warm_start] if warm_start < len(offsets) else len(buf)
         state = harness.replay_bytes(
             seed=record.seed,
-            recorded_bytes=record.action_bytes,
-            stop_at_byte_idx=start_byte,
+            recorded_bytes=buf,
+            stop_at_byte_idx=warm_byte,
             exact_mem=True,
             settle_prompts=False,
-            step_count_override=s0,
+            step_count_override=warm_start,
         )
+        if shadow_runner is not None and warm_start < s0:
+            try:
+                shadow_runner.observe_only(state)
+            except Exception:
+                pass
+            for w_idx in range(warm_start, s0):
+                wb0 = offsets[w_idx] if w_idx < len(offsets) else len(buf)
+                wb1 = offsets[w_idx + 1] if (w_idx + 1) < len(offsets) else len(buf)
+                w_slice = buf[wb0:wb1]
+                w_msgs: list[str] = []
+                obs_t = harness._last_raw_tuple
+                for raw_b in w_slice:
+                    if harness.done:
+                        break
+                    b_val = int(raw_b)
+                    harness.action_bytes.append(b_val)
+                    try:
+                        obs_t, harness.done = harness.nh.step(b_val)
+                    except RuntimeError as err:
+                        if "Called step on finished NetHack" in str(err):
+                            harness.done = True
+                            break
+                        raise
+                    rm = harness._extract_raw_message(obs_t)
+                    if rm and (not w_msgs or w_msgs[-1] != rm):
+                        w_msgs.append(rm)
+                harness.step_count = w_idx + 1
+                harness._last_raw_tuple = obs_t
+                state = GameState(
+                    obs_t,
+                    step_count=harness.step_count,
+                    mem=harness.mem,
+                    obs_keys=harness._obs_keys,
+                    obs_idx_map=harness._idx_map,
+                )
+                if w_msgs:
+                    state._message_cache = " | ".join(w_msgs)
+                harness.mem.update(
+                    state, action_name=_format_action_bytes(w_slice), messages=w_msgs
+                )
+                if not harness.done:
+                    try:
+                        shadow_runner.observe_only(state)
+                    except Exception:
+                        pass
+                if harness.done:
+                    break
+
+        start_map = _render_local_map(state)
+        start_inv = _format_compact_inventory(state)
 
         rows_out: list[str] = [
             f"### Trace Window `{record.run_id}` (seed={record.seed}, steps={s0}..{s1}/{total_steps}{clamped_note})",
             f"primary_metric={record.primary_metric:.3f} | terminal={record.terminal_reason} | entropy_collapse_step={record.entropy_collapse_step}",
+            f"Inventory@{s0}: {start_inv}",
+            "```text",
+            start_map,
+            "```",
             "",
-            "| step | turn | dlvl | pos | hp | ac | active_fn | action | msg | nearby |",
-            "| ---: | ---: | ---: | --- | --- | ---: | --- | --- | --- | --- |",
+            "| step | turn | dlvl | pos | hp | ac | flags | active_fn | action | msg | nearby |",
+            "| ---: | ---: | ---: | --- | --- | ---: | --- | --- | --- | --- | --- |",
         ]
 
-        buf = record.action_bytes
         raw_rows: list[tuple[tuple[Any, ...], int, str]] = []
         for step_idx in range(s0, s1 + 1):
             b_start = offsets[step_idx] if step_idx < len(offsets) else len(buf)
@@ -215,6 +344,7 @@ def render_trace_window(
                 .strip()[:140]
             )
             nearby = _format_nearby_entities(state).replace("|", "/")
+            flags = _format_status_tags(state)
             sig = (
                 state.depth,
                 state.y,
@@ -222,6 +352,7 @@ def render_trace_window(
                 state.hp,
                 state.max_hp,
                 state.ac,
+                flags,
                 active_fn,
                 act_label,
                 msg_clean,
@@ -229,7 +360,7 @@ def render_trace_window(
             )
             row_str = (
                 f"| {step_idx} | {state.turn} | {state.depth} | ({state.y},{state.x}) "
-                f"| {state.hp}/{state.max_hp} | {state.ac} | {active_fn} "
+                f"| {state.hp}/{state.max_hp} | {state.ac} | {flags} | {active_fn} "
                 f"| {act_label} | {msg_clean or '-'} | {nearby} |"
             )
             raw_rows.append((sig, step_idx, row_str))
@@ -247,7 +378,7 @@ def render_trace_window(
             if run_len >= 4:
                 rows_out.append(raw_rows[i][2])
                 rows_out.append(
-                    f"| ... | ... | ... | ... | ... | ... | ... "
+                    f"| ... | ... | ... | ... | ... | ... | ... | ... "
                     f"| (x{run_len - 2} identical steps: {raw_rows[i + 1][1]}..{raw_rows[j - 2][1]}) | - | - |"
                 )
                 rows_out.append(raw_rows[j - 1][2])
@@ -255,6 +386,13 @@ def render_trace_window(
                 for k in range(i, j):
                     rows_out.append(raw_rows[k][2])
             i = j
+
+        end_inv = _format_compact_inventory(state)
+        end_map = _render_local_map(state)
+        if end_inv != start_inv:
+            rows_out.append(f"\nInventory@{s1}: {end_inv}")
+        if end_map != start_map:
+            rows_out.extend(["```text", end_map, "```"])
 
         return "\n".join(rows_out)
     finally:
@@ -299,6 +437,8 @@ def run_sandboxed_slice_code(
         "runs": [r.to_summary_dict() for r in runs],
         "math": _SAFE_STDLIB_MODULES["math"],
         "collections": _SAFE_STDLIB_MODULES["collections"],
+        "Counter": Counter,
+        "defaultdict": defaultdict,
         "itertools": _SAFE_STDLIB_MODULES["itertools"],
         "functools": _SAFE_STDLIB_MODULES["functools"],
         "re": _SAFE_STDLIB_MODULES["re"],
@@ -344,6 +484,7 @@ class WorkspaceTools:
         smoke_steps: int = 200,
         role: str = "val-hum-law-fem",
         auto_validate: bool = True,
+        fast_edit_check: bool = False,
     ) -> None:
         self.workspace_dir = Path(workspace_dir).resolve()
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
@@ -356,6 +497,7 @@ class WorkspaceTools:
         self.smoke_steps = int(smoke_steps)
         self.role = role
         self.auto_validate = bool(auto_validate)
+        self.fast_edit_check = bool(fast_edit_check)
         self._policy_registry: dict[str, tuple[str, dict[str, str]]] = {}
         self.register_current_workspace_policy()
 
@@ -400,7 +542,7 @@ class WorkspaceTools:
     def list_files(self) -> list[str]:
         files: list[str] = []
         for p in sorted(self.workspace_dir.rglob("*.py")):
-            if "__pycache__" in p.parts:
+            if "__pycache__" in p.parts or p.name == "__init__.py":
                 continue
             rel = str(p.relative_to(self.workspace_dir)).replace("\\", "/")
             files.append(rel)
@@ -426,8 +568,22 @@ class WorkspaceTools:
         )
         return f"### {rel} (lines {s_i}-{e_i} of {total})\n{body}{tail}"
 
-    def _maybe_validate(self) -> ValidationResult:
+    def validate_now(self) -> ValidationResult:
+        """Runs full workspace validation (`ruff` + AST sandbox + API/except checks + live smoke test)."""
         self.register_current_workspace_policy()
+        return validate_workspace(
+            self.workspace_dir,
+            smoke_seed=self.smoke_seed,
+            smoke_steps=self.smoke_steps,
+            role=self.role,
+        )
+
+    def _maybe_validate(self, rel_path: str | None = None) -> ValidationResult:
+        self.register_current_workspace_policy()
+        if self.fast_edit_check:
+            if rel_path and (self.workspace_dir / rel_path).is_file():
+                return validate_file_fast(self.workspace_dir, rel_path)
+            return ValidationResult(ok=True)
         if not self.auto_validate:
             return ValidationResult(ok=True)
         return validate_workspace(
@@ -442,6 +598,14 @@ class WorkspaceTools:
             target = self._resolve_safe_path(path)
         except ValueError as exc:
             return ValidationResult(ok=False, sandbox_errors=[str(exc)])
+        if target.name == "__init__.py":
+            return ValidationResult(
+                ok=False,
+                sandbox_errors=[
+                    "`__init__.py` files are managed automatically and ignored by `CompiledPolicy`. "
+                    "Place code and imports directly in `policy.py` or `skills/<domain>/<mod>.py`."
+                ],
+            )
         if not target.is_file():
             return ValidationResult(
                 ok=False, sandbox_errors=[f"File `{path}` does not exist."]
@@ -466,16 +630,26 @@ class WorkspaceTools:
             )
         updated = text.replace(old_str, new_str, 1)
         target.write_text(updated, encoding="utf-8")
-        return self._maybe_validate()
+        rel = str(target.relative_to(self.workspace_dir)).replace("\\", "/")
+        return self._maybe_validate(rel)
 
     def write_file(self, path: str, content: str) -> ValidationResult:
         try:
             target = self._resolve_safe_path(path)
         except ValueError as exc:
             return ValidationResult(ok=False, sandbox_errors=[str(exc)])
+        if target.name == "__init__.py":
+            return ValidationResult(
+                ok=False,
+                sandbox_errors=[
+                    "`__init__.py` files are managed automatically and ignored by `CompiledPolicy`. "
+                    "Place code and imports directly in `policy.py` or `skills/<domain>/<mod>.py`."
+                ],
+            )
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(str(content), encoding="utf-8")
-        return self._maybe_validate()
+        rel = str(target.relative_to(self.workspace_dir)).replace("\\", "/")
+        return self._maybe_validate(rel)
 
     def delete_file(self, path: str) -> ValidationResult:
         try:
@@ -487,12 +661,17 @@ class WorkspaceTools:
             return ValidationResult(
                 ok=False, sandbox_errors=["Cannot delete entrypoint `policy.py`."]
             )
+        if target.name == "__init__.py":
+            return ValidationResult(
+                ok=False,
+                sandbox_errors=["Cannot delete managed `__init__.py` files."],
+            )
         if not target.is_file():
             return ValidationResult(
                 ok=False, sandbox_errors=[f"File `{path}` does not exist."]
             )
         target.unlink()
-        return self._maybe_validate()
+        return self._maybe_validate(None)
 
     def grep_code(self, pattern: str, max_hits: int = 50) -> list[str]:
         pat_str = str(pattern or "")

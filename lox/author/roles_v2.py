@@ -46,7 +46,11 @@ from lox.engine.archive import ArchivedPolicy
 from lox.engine.evalue_gate import GateMode, PolicySnapshot
 from lox.env.harness import NetHackHarness
 from lox.lang.bundle import extract_json_payload, strip_think_tags
-from lox.lang.compiler import _SAFE_STDLIB_MODULES, SAFE_BUILTINS
+from lox.lang.compiler import (
+    _SAFE_STDLIB_MODULES,
+    SAFE_BUILTINS,
+    compile_policy_package,
+)
 from lox.lang.instrument import ExecutionTracer, PolicyInstrumentTransformer
 from lox.lang.sandbox import validate_python_code
 from lox.lang.validate_v2 import ValidationResult
@@ -227,6 +231,7 @@ class EditSummary:
     tool_trace: list[dict[str, str]] = field(default_factory=list)
     notes: str = ""
     turns_used: int = 0
+    hit_turn_limit: bool = False
     policy_hash_before: str = ""
     policy_hash_after: str = ""
 
@@ -331,7 +336,7 @@ class LLMConfig:
     model: str = "z-ai/glm-5.3-flash:nitro"
     api_key: str | None = None
     base_url: str | None = None
-    max_tokens: int = 16384
+    max_tokens: int = 65536
     reasoning_effort: str = "medium"
     routing: str = ""
 
@@ -630,7 +635,74 @@ def _format_cohort_telemetry_summary(runs: list[RunRecord]) -> str:
             )
         lines.append("Aux quantiles: " + " | ".join(q_parts))
 
+    # 4. Top terminal/death messages across runs (domain-agnostic observable text)
+    msg_counts: dict[str, int] = {}
+    for r in runs:
+        ps = r.penultimate_state or {}
+        t_msg = str(ps.get("terminal_message") or ps.get("message") or "").strip()
+        if t_msg:
+            short = t_msg.replace("\n", " ").replace("|", "/")[:75]
+            msg_counts[short] = msg_counts.get(short, 0) + 1
+    if msg_counts:
+        top_msgs = sorted(msg_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+        lines.append(
+            "Top terminal msgs: " + " | ".join(f"{cnt}x {m!r}" for m, cnt in top_msgs)
+        )
+
     return "\n".join(lines)
+
+
+def _format_paired_delta_summary(
+    dev_runs: list[RunRecord], base_runs: list[RunRecord] | None
+) -> str:
+    """Renders exact seed-paired primary & step deltas between candidate `dev_runs` and `base_runs`."""
+    if not dev_runs or not base_runs:
+        return ""
+    base_by_seed = {int(r.seed): r for r in base_runs}
+    paired: list[tuple[int, float, float, int, int]] = []
+    for r in dev_runs:
+        b = base_by_seed.get(int(r.seed))
+        if b is None:
+            continue
+        paired.append(
+            (
+                int(r.seed),
+                float(r.primary_metric),
+                float(b.primary_metric),
+                int(r.steps),
+                int(b.steps),
+            )
+        )
+    if not paired:
+        return ""
+    wins = sum(1 for _, cp, bp, _, _ in paired if cp > bp + 1e-9)
+    losses = sum(1 for _, cp, bp, _, _ in paired if cp < bp - 1e-9)
+    ties = len(paired) - wins - losses
+    mean_dp = float(np.mean([cp - bp for _, cp, bp, _, _ in paired]))
+    mean_ds = float(np.mean([cs - bs for _, _, _, cs, bs in paired]))
+    improved = sorted(
+        [(s, cp - bp, bp, cp) for s, cp, bp, _, _ in paired if cp > bp + 1e-9],
+        key=lambda x: (-x[1], x[0]),
+    )[:4]
+    regressed = sorted(
+        [(s, cp - bp, bp, cp) for s, cp, bp, _, _ in paired if cp < bp - 1e-9],
+        key=lambda x: (x[1], x[0]),
+    )[:4]
+    parts = [
+        f"Paired vs baseline (n={len(paired)}): {wins}W/{losses}L/{ties}T | "
+        f"mean_delta_primary={mean_dp:+.3f} | mean_delta_steps={mean_ds:+.1f}"
+    ]
+    if improved:
+        parts.append(
+            "  Improved seeds: "
+            + ", ".join(f"s{s}({bp:.0f}->{cp:.0f})" for s, _, bp, cp in improved)
+        )
+    if regressed:
+        parts.append(
+            "  Regressed seeds: "
+            + ", ".join(f"s{s}({bp:.0f}->{cp:.0f})" for s, _, bp, cp in regressed)
+        )
+    return "\n".join(parts)
 
 
 def _format_cohort_table(
@@ -826,10 +898,31 @@ def _dispatch_read_tool(
         rec = _find_run_in_lists(rid, tools, active_runs)
         if rec is None:
             return f"Error: run `{rid}` not found."
+        pol_code, skills = tools._policy_registry.get(rec.policy_hash, ("", {}))
+        if not pol_code:
+            pol_code, skills = tools.snapshot_workspace()
+        policy_callable: Any = lambda _st: None  # noqa: E731
+        if pol_code.strip():
+            try:
+                compiled = compile_policy_package(pol_code, "", skills=skills)
+                runner = compiled.create_runner()
+
+                class _RunnerPolicyAdapter:
+                    def __call__(self, st: Any) -> Any:
+                        act, _ = runner.next_action(st)
+                        return act
+
+                adapter_obj: Any = _RunnerPolicyAdapter()
+                probe_attr = getattr(runner.instance, "belief_probe", None)
+                if callable(probe_attr):
+                    setattr(adapter_obj, "belief_probe", probe_attr)
+                policy_callable = adapter_obj
+            except Exception as exc:
+                _LOG.warning("audit_belief_consistency compile fallback: %s", exc)
         harness = NetHackHarness(role=tools.role, max_steps=max(rec.steps + 64, 1000))
         try:
             metrics = audit_belief_consistency(
-                policy_fn=lambda _st: None,
+                policy_fn=policy_callable,
                 run=rec,
                 harness=harness,
                 lookahead_k=5,
@@ -893,6 +986,14 @@ class ProactiveStrategist:
         tools: WorkspaceTools,
         base_runs: list[RunRecord],
         frontier_summary: str = "",
+        recent_history: str = "",
+        archive_summary: str = "",
+        track: str = "COLD",
+        gens_since_promotion: int = 0,
+        schema_md: str = "",
+        extra_tool_specs: list[dict[str, Any]] | None = None,
+        extra_tool_handlers: dict[str, ExtraToolHandler] | None = None,
+        base_dev_runs: list[RunRecord] | None = None,
     ) -> GenerationContract:
         cliff_block = (
             "\n".join(f"- {c.format_summary()}" for c in hazard_cliffs)
@@ -908,27 +1009,54 @@ class ProactiveStrategist:
             if frontier_summary.strip()
             else ""
         )
+        history_sec = (
+            f"\n### Recent Campaign History\n{recent_history}\n"
+            if recent_history.strip()
+            else ""
+        )
+        archive_sec = (
+            f"\n### Archive State\n{archive_summary}\n"
+            if archive_summary.strip()
+            else ""
+        )
+        schema_sec = f"\n{schema_md}\n" if schema_md.strip() else ""
 
         user_prompt = (
-            f"Generation Mode: **{mode}**\n"
+            f"Generation Mode: **{mode}** | Track: **{track}** (gens_since_promotion={int(gens_since_promotion)})\n"
             f"Parent Policy: hash=`{parent_policy.policy_hash[:12]}` | "
             f"total_loc={parent_policy.total_loc} | baseline_mean_primary={mean_p:.3f} | "
-            f"files=[{files_s}]\n\n"
+            f"files=[{files_s}]\n"
+            f"{archive_sec}"
+            f"{history_sec}\n"
             f"### Unsupervised Hazard Cliffs\n{cliff_block}\n\n"
             f"{transition_dag.format_summary()}\n"
             f"{frontier_sec}\n"
             f"### Cohort Telemetry Summary\n"
             f"{_format_cohort_telemetry_summary(base_runs)}\n\n"
             f"### Baseline Cohort\n"
-            f"{_format_cohort_table(base_runs, worst_k=8, best_k=2)}\n\n"
-            "Batch any needed inspection calls, then call `submit_contract` "
-            "(or emit JSON `{strategic_brief, target_cliff_id, contract_code}`)."
+            f"{_format_cohort_table(base_runs, worst_k=8, best_k=2)}\n"
+            f"{schema_sec}\n"
+            "Inspect the active policy code and representative traces/history as needed, "
+            "then call `submit_contract` (or emit JSON `{strategic_brief, target_cliff_id, contract_code}`)."
         )
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": STRATEGIST_SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
         ]
+
+        tool_specs = list(STRATEGIST_TOOL_SPECS)
+        if extra_tool_specs:
+            existing_names = {
+                str((t.get("function") or {}).get("name") or "") for t in tool_specs
+            }
+            for spec in extra_tool_specs:
+                nm = str((spec.get("function") or {}).get("name") or "")
+                if nm and nm not in existing_names:
+                    tool_specs.append(spec)
+                    existing_names.add(nm)
+        extra_map = dict(extra_tool_handlers or {})
+        val_sample = list(base_dev_runs) if base_dev_runs is not None else base_runs
 
         fallback_code = (
             DEFAULT_PURIFY_CONTRACT_CODE
@@ -938,13 +1066,21 @@ class ProactiveStrategist:
         default_cliff = hazard_cliffs[0].cluster_id if hazard_cliffs else ""
         prev_compact = 0
 
+        def _validate_submitted_contract(code_str: str) -> None:
+            res = validate_contract_callable(code_str, val_sample)
+            if mode == "CAPABILITY" and val_sample and res.passed:
+                raise ContractValidationError(
+                    "CAPABILITY contract already returns `passed=True` on unchanged baseline "
+                    f"({res.details}). Tighten `passed` so unchanged baseline evaluates to `False`."
+                )
+
         for turn in range(self.max_turns + 1):
             allow_tools = True
             msg_view, prev_compact = compact_messages_blockwise(
                 messages, prev_compact_asst_idx=prev_compact
             )
             resp = self.llm_fn(
-                msg_view, STRATEGIST_TOOL_SPECS, allow_tools, "proactive_strategist"
+                msg_view, tool_specs, allow_tools, "proactive_strategist"
             )
             messages.append(_build_assistant_message(resp))
             tool_calls = resp.get("tool_calls") or []
@@ -962,7 +1098,7 @@ class ProactiveStrategist:
                         ).strip()
                         code = str(t_args.get("contract_code") or "").strip()
                         try:
-                            validate_contract_callable(code, base_runs)
+                            _validate_submitted_contract(code)
                             return GenerationContract(
                                 strategic_brief=brief
                                 or f"Improve cohort performance in {mode} mode targeting cliff `{cliff_id}`.",
@@ -980,6 +1116,8 @@ class ProactiveStrategist:
                                 f"CONTRACT_VALIDATION_ERROR: {exc}\n"
                                 "Fix `contract_code` and call `submit_contract` again."
                             )
+                    elif t_name in extra_map:
+                        out = extra_map[t_name](t_args)
                     else:
                         out = _dispatch_read_tool(t_name, t_args, tools, base_runs)
                     messages.append(
@@ -1019,7 +1157,7 @@ class ProactiveStrategist:
             cliff_id = str(parsed.get("target_cliff_id") or default_cliff).strip()
             code = str(parsed.get("contract_code") or "").strip()
             try:
-                validate_contract_callable(code, base_runs)
+                _validate_submitted_contract(code)
             except ContractValidationError as exc:
                 _LOG.warning("Strategist contract invalid on turn %d: %s", turn, exc)
                 if turn < self.max_turns:
@@ -1072,6 +1210,10 @@ class DiagnosticianCoderSession:
         base_runs: list[RunRecord],
         llm_fn: LLMCallable,
         max_turns_per_step: int = 12,
+        *,
+        recent_history: str = "",
+        archive_summary: str = "",
+        schema_md: str = "",
     ) -> None:
         self.contract = contract
         self.base_runs = list(base_runs)
@@ -1079,6 +1221,17 @@ class DiagnosticianCoderSession:
         self.max_turns_per_step = max(2, int(max_turns_per_step))
         self._prev_compact = 0
         self.iteration = 0
+        hist_sec = (
+            f"### Recent Campaign History\n{recent_history}\n\n"
+            if recent_history.strip()
+            else ""
+        )
+        arch_sec = (
+            f"### Archive State\n{archive_summary}\n\n"
+            if archive_summary.strip()
+            else ""
+        )
+        sch_sec = f"\n{schema_md}\n\n" if schema_md.strip() else "\n"
         self.messages: list[dict[str, Any]] = [
             {"role": "system", "content": CODER_SYSTEM_PROMPT},
             {
@@ -1087,11 +1240,16 @@ class DiagnosticianCoderSession:
                     f"### Generation Mode: {contract.mode}\n"
                     f"### Strategic Brief\n{contract.strategic_brief}\n\n"
                     f"### Target Cliff\n`{contract.target_cliff_id}`\n\n"
+                    f"{arch_sec}"
+                    f"{hist_sec}"
                     f"### Acceptance Contract\n```python\n{contract.contract_code}\n```\n\n"
+                    f"### Baseline Telemetry Summary\n"
+                    f"{_format_cohort_telemetry_summary(base_runs)}\n\n"
                     f"### Baseline Cohort\n"
-                    f"{_format_cohort_table(base_runs, worst_k=8, best_k=2)}\n\n"
+                    f"{_format_cohort_table(base_runs, worst_k=8, best_k=2)}\n"
+                    f"{sch_sec}"
                     "Iteration 1: Batch `record_hypotheses` (>=2 hypotheses) with discriminating "
-                    "evidence/read calls, then implement your structural change."
+                    "evidence/read calls, implement your changes, then call `validate_workspace`."
                 ),
             },
         ]
@@ -1102,6 +1260,10 @@ class DiagnosticianCoderSession:
         audit_findings: list[AuditFinding],
         tools: WorkspaceTools,
         latest_runs: list[RunRecord] | None = None,
+        base_dev_runs: list[RunRecord] | None = None,
+        best_ckpt_banner: str = "",
+        revert_fn: Callable[[str], str] | None = None,
+        skip_diagnosis_gate: bool = False,
         extra_tool_specs: list[dict[str, Any]] | None = None,
         extra_tool_handlers: dict[str, ExtraToolHandler] | None = None,
     ) -> EditSummary:
@@ -1111,12 +1273,14 @@ class DiagnosticianCoderSession:
         hash_before = compute_policy_hash(pol_before, sk_before)
 
         # Mechanical differential diagnosis gate is mandatory on every diagnosis/audit
-        # turn; only pure mechanical repairs (`validation_error` or `purify_loc_miss`
-        # after contract pass) skip re-hypothesizing.
+        # turn; only pure mechanical repairs (`validation_error` / `purify_loc_miss`)
+        # or an explicit turn-limit recovery turn skip re-hypothesizing.
         is_pure_mechanical_repair = bool(audit_findings) and all(
             f.kind in ("validation_error", "purify_loc_miss") for f in audit_findings
         )
-        require_diagnosis = not is_pure_mechanical_repair
+        require_diagnosis = (not is_pure_mechanical_repair) and (
+            not bool(skip_diagnosis_gate)
+        )
 
         # Avoid consecutive `role="user"` messages on Iteration 1 (breaks strict chat templates).
         if not (self.iteration == 1 and not audit_findings):
@@ -1125,21 +1289,42 @@ class DiagnosticianCoderSession:
                 if audit_findings
                 else "(no findings)"
             )
+            paired_sec = _format_paired_delta_summary(
+                active_runs,
+                base_dev_runs if base_dev_runs is not None else self.base_runs,
+            )
+            paired_block = f"{paired_sec}\n\n" if paired_sec else ""
+            ckpt_block = f"{best_ckpt_banner}\n\n" if best_ckpt_banner.strip() else ""
             step_prompt = (
                 f"Iteration {self.iteration} Feedback:\n{fb_text}\n\n"
+                f"{ckpt_block}"
+                f"{paired_block}"
+                f"Latest Telemetry Summary:\n"
+                f"{_format_cohort_telemetry_summary(active_runs)}\n\n"
                 f"Latest Cohort:\n"
                 f"{_format_cohort_table(active_runs, worst_k=8, best_k=2)}\n\n"
                 + (
-                    "Apply the mechanical fix above directly so validation and LOC targets pass."
+                    "Apply the mechanical fix above directly and call `validate_workspace`."
                     if is_pure_mechanical_repair
-                    else "Batch `record_hypotheses` + discriminating evidence calls before editing."
+                    else (
+                        "Apply your planned edits now and call `validate_workspace`."
+                        if skip_diagnosis_gate
+                        else "Batch `record_hypotheses` + discriminating evidence calls before editing, then call `validate_workspace`."
+                    )
                 )
             )
             self.messages.append({"role": "user", "content": step_prompt})
 
         tool_specs = list(CODER_TOOL_SPECS)
         if extra_tool_specs:
-            tool_specs.extend(extra_tool_specs)
+            existing_names = {
+                str((t.get("function") or {}).get("name") or "") for t in tool_specs
+            }
+            for spec in extra_tool_specs:
+                nm = str((spec.get("function") or {}).get("name") or "")
+                if nm and nm not in existing_names:
+                    tool_specs.append(spec)
+                    existing_names.add(nm)
         extra_map = dict(extra_tool_handlers or {})
 
         hypotheses: list[str] = []
@@ -1148,6 +1333,7 @@ class DiagnosticianCoderSession:
         tool_trace: list[dict[str, str]] = []
         final_notes = ""
         turns_used = 0
+        hit_turn_limit = True
 
         for turn in range(self.max_turns_per_step):
             turns_used += 1
@@ -1166,6 +1352,7 @@ class DiagnosticianCoderSession:
             self.messages.append(_build_assistant_message(resp))
             if not tool_calls:
                 final_notes = strip_think_tags(content).strip()
+                hit_turn_limit = False
                 break
 
             for tc in tool_calls:
@@ -1185,6 +1372,7 @@ class DiagnosticianCoderSession:
                         evidence_used=evidence_used,
                         changed_files=changed_files,
                         extra_map=extra_map,
+                        revert_fn=revert_fn,
                     )
                 out_s = str(out)
                 low_out = out_s.lower()
@@ -1220,17 +1408,24 @@ class DiagnosticianCoderSession:
                     }
                 )
 
-            if (
-                not changed_files
-                and self.max_turns_per_step >= 4
-                and turn == (self.max_turns_per_step - 3)
-            ):
+            rem_turns = self.max_turns_per_step - 1 - turn
+            if not changed_files and rem_turns == 3 and self.max_turns_per_step >= 5:
                 self.messages.append(
                     {
                         "role": "user",
                         "content": (
-                            "Budget notice: only 2 turns remain in this iteration. "
-                            "Apply your workspace edit now (`edit_file` / `write_file`) if diagnosis is ready."
+                            "Budget notice: 3 turns remain in this iteration. "
+                            "Apply your workspace edits now (`edit_file` / `write_file`) and run `validate_workspace`."
+                        ),
+                    }
+                )
+            elif not changed_files and rem_turns == 1 and self.max_turns_per_step >= 3:
+                self.messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Final turn: apply your edit right now (`edit_file` / `write_file`) "
+                            "or briefly explain why no edit is needed."
                         ),
                     }
                 )
@@ -1241,8 +1436,8 @@ class DiagnosticianCoderSession:
         if not changed:
             ui.warn(
                 f"[coder it={self.iteration}] exited with no workspace change "
-                f"(turns={turns_used}/{self.max_turns_per_step}, hyp={len(hypotheses)}, "
-                f"ev={evidence_used}, notes={final_notes[:140]!r})"
+                f"(turns={turns_used}/{self.max_turns_per_step}, hit_limit={hit_turn_limit}, "
+                f"hyp={len(hypotheses)}, ev={evidence_used}, notes={final_notes[:140]!r})"
             )
         return EditSummary(
             workspace_changed=changed,
@@ -1252,6 +1447,7 @@ class DiagnosticianCoderSession:
             tool_trace=tool_trace,
             notes=final_notes,
             turns_used=turns_used,
+            hit_turn_limit=hit_turn_limit,
             policy_hash_before=hash_before,
             policy_hash_after=hash_after,
         )
@@ -1268,7 +1464,20 @@ class DiagnosticianCoderSession:
         evidence_used: list[str],
         changed_files: list[str],
         extra_map: dict[str, ExtraToolHandler],
+        revert_fn: Callable[[str], str] | None = None,
     ) -> str:
+        if t_name == "validate_workspace":
+            res = tools.validate_now()
+            return f"validate_workspace ok={res.ok}\n{res.format_summary()}"
+
+        if t_name == "revert_workspace":
+            target = str(t_args.get("target") or "best").strip().lower()
+            if revert_fn is None:
+                return "Error: `revert_workspace` is unavailable in this session."
+            msg = revert_fn(target)
+            changed_files.append(f"<reverted:{target}>")
+            return msg
+
         if t_name == "record_hypotheses":
             raw_h = t_args.get("hypotheses")
             if not isinstance(raw_h, list):
@@ -1292,8 +1501,8 @@ class DiagnosticianCoderSession:
             return (
                 f"Recorded {len(hypotheses)} hypotheses. Now call a discriminating "
                 "evidence tool (`trace_window`, `isolate_minimal_window`, "
-                "`audit_belief_consistency`, `python_slice_logs`, or `query_runs_sql`) "
-                "before editing files."
+                "`audit_belief_consistency`, `inspect_checkpoint`, `run_counterfactual`, "
+                "`python_slice_logs`, or `query_runs_sql`) before editing files."
             )
 
         if t_name in _WRITE_TOOLS:
@@ -1307,6 +1516,7 @@ class DiagnosticianCoderSession:
                     missing.append(
                         "call a discriminating evidence tool (`trace_window`, "
                         "`isolate_minimal_window`, `audit_belief_consistency`, "
+                        "`inspect_checkpoint`, `run_counterfactual`, "
                         "`python_slice_logs`, or `query_runs_sql`)"
                     )
                 if missing:
@@ -1330,6 +1540,13 @@ class DiagnosticianCoderSession:
                 res = tools.delete_file(path=path)
             if path:
                 changed_files.append(path)
+            if tools.fast_edit_check:
+                suffix = (
+                    " (fast per-file check passed; call `validate_workspace` once all edits are in place)"
+                    if res.ok
+                    else ""
+                )
+                return f"file_check ok={res.ok}{suffix}\n{res.format_summary()}"
             return f"validate_workspace ok={res.ok}\n{res.format_summary()}"
 
         if t_name in extra_map:
@@ -1375,28 +1592,49 @@ class ExecutionAuditor:
         base_mean = (
             float(np.mean([r.primary_metric for r in base_runs])) if base_runs else 0.0
         )
-        prior_note = (
-            "Contract PASSED: Call `submit_audit(findings=[])` immediately unless you verify a "
-            "systemic runtime defect affecting >=5% of `dev_runs`."
-            if contract_score.passed
-            else "Contract NOT passed: Inspect worst runs and submit verified execution witnesses."
-        )
-        # Debiasing (EGDP): omit Strategist prose narrative when contract passed to prevent framing bias.
+        dev_exc = sum(1 for r in dev_runs if _is_exc_terminal(r.terminal_reason))
+        dev_col = sum(1 for r in dev_runs if r.entropy_collapse_step is not None)
+        base_col = sum(1 for r in base_runs if r.entropy_collapse_step is not None)
+        base_col_rate = (base_col / len(base_runs)) if base_runs else 0.0
+        dev_col_rate = (dev_col / len(dev_runs)) if dev_runs else 0.0
+        collapse_spike = dev_col >= 2 and (dev_col_rate > base_col_rate + 0.10)
+        clean_pass = contract_score.passed and dev_exc == 0 and not collapse_spike
+        if clean_pass:
+            prior_note = (
+                "Contract PASSED with 0 exceptions and no collapse spike: Call `submit_audit(findings=[])` "
+                "immediately unless you verify a systemic runtime defect affecting >=5% of `dev_runs`."
+            )
+        elif contract_score.passed and collapse_spike:
+            prior_note = (
+                f"Contract passed BUT entropy collapses SPIKED ({base_col}/{len(base_runs)} -> "
+                f"{dev_col}/{len(dev_runs)}): inspect a collapsing run via `trace_window` and submit "
+                "an execution witness if a systemic stall/livelock defect exists."
+            )
+        else:
+            prior_note = (
+                "Contract NOT passed (or exceptions present): Inspect worst/regressed runs and "
+                "submit verified execution witnesses."
+            )
+        # Debiasing (EGDP): omit Strategist prose narrative on clean pass to prevent framing bias.
         brief_line = (
-            ""
-            if contract_score.passed
-            else f"- Objective: {contract.strategic_brief[:240]}\n"
+            "" if clean_pass else f"- Objective: {contract.strategic_brief[:240]}\n"
         )
+        paired_sec = _format_paired_delta_summary(dev_runs, base_runs)
+        paired_line = f"- {paired_sec}\n" if paired_sec else ""
         user_prompt = (
             f"### Audit Context\n"
             f"{brief_line}"
             f"- Contract Passed: **{contract_score.passed}** | score={contract_score.score:.4f} | "
             f"details={contract_score.details}\n"
-            f"- Baseline mean primary: {base_mean:.3f} -> Candidate dev mean primary: {dev_mean:.3f}\n"
+            f"- Baseline mean primary: {base_mean:.3f} -> Candidate dev mean primary: {dev_mean:.3f} "
+            f"(exc={dev_exc}, collapses={dev_col}/{len(dev_runs)} vs base {base_col}/{len(base_runs)})\n"
+            f"{paired_line}"
             f"- Prior: {prior_note}\n\n"
+            f"### Candidate Telemetry Summary\n"
+            f"{_format_cohort_telemetry_summary(dev_runs)}\n\n"
             f"### Candidate Dev Runs (worst-first)\n"
             f"{_format_cohort_table(dev_runs, worst_k=10, best_k=2)}\n\n"
-            "Call `submit_audit(findings=...)` directly (or inspect traces first only if warranted)."
+            "Call `submit_audit(findings=...)` directly (or inspect traces first if warranted)."
         )
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": AUDITOR_SYSTEM_PROMPT},

@@ -122,6 +122,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="medium",
         help="Reasoning effort (none/low/medium/high).",
     )
+    p.add_argument(
+        "--max-tokens",
+        type=int,
+        default=65536,
+        help="Max completion tokens (including reasoning) per Strategist/Coder turn.",
+    )
     p.add_argument("--routing", default="", help="OpenRouter routing suffix.")
     p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) // 2))
     p.add_argument("--role", default="val-hum-law-fem", help="NetHack role string.")
@@ -140,7 +146,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--evalue-max-n", type=int, default=256)
     p.add_argument("--evalue-alpha", type=float, default=0.05)
     p.add_argument("--evalue-beta", type=float, default=0.05)
-    p.add_argument("--purify-interval", type=int, default=5)
+    p.add_argument(
+        "--evalue-scale-r",
+        type=float,
+        default=None,
+        help="Optional fixed E-value payoff scale R (default: F_{i-1}-predictable adaptive scale).",
+    )
+    p.add_argument(
+        "--purify-interval",
+        type=int,
+        default=5,
+        help="Trigger PURIFY after this many capability promotions.",
+    )
     p.add_argument("--hot-stall-threshold", type=int, default=2)
     return p.parse_args(argv)
 
@@ -178,6 +195,7 @@ def main(argv: list[str] | None = None) -> int:
         model=args.model,
         api_key=args.api_key,
         base_url=args.base_url,
+        max_tokens=max(1024, int(args.max_tokens)),
         reasoning_effort=args.reasoning_effort,
         routing=args.routing,
     )
@@ -186,6 +204,7 @@ def main(argv: list[str] | None = None) -> int:
         model=args.strategist_model or args.model,
         api_key=args.api_key,
         base_url=args.base_url,
+        max_tokens=max(1024, int(args.max_tokens)),
         reasoning_effort=args.reasoning_effort,
         routing=args.routing,
     )
@@ -194,7 +213,7 @@ def main(argv: list[str] | None = None) -> int:
         model=args.auditor_model or args.model,
         api_key=args.api_key,
         base_url=args.base_url,
-        max_tokens=4096,
+        max_tokens=8192,
         reasoning_effort="low" if args.reasoning_effort != "none" else "none",
         routing=args.routing,
     )
@@ -208,6 +227,7 @@ def main(argv: list[str] | None = None) -> int:
         evalue_beta=float(args.evalue_beta),
         evalue_batch_size=int(args.evalue_batch_size),
         evalue_max_n=int(args.evalue_max_n),
+        evalue_scale_r=args.evalue_scale_r,
         purify_interval=int(args.purify_interval),
         hot_stall_threshold=int(args.hot_stall_threshold),
         role=str(args.role),

@@ -154,6 +154,7 @@ def run_single_episode_v2(task: dict[str, Any]) -> RunRecord:
     cur_d = int(getattr(state, "depth", 1) or 1)
     max_depth = cur_d
     last_live = recent_snaps[-1]
+    last_live_state: Any = state
     if cur_d > 0:
         dnum0 = int(getattr(state, "dungeon_num", 0) or 0)
         visited_dungeons.add(dnum0)
@@ -204,6 +205,7 @@ def run_single_episode_v2(task: dict[str, Any]) -> RunRecord:
                 (snap["dungeon_num"], snap["depth"], snap["y"], snap["x"])
             )
             last_live = snap
+            last_live_state = next_state
         recent_snaps.append(snap)
 
         state = next_state
@@ -226,9 +228,53 @@ def run_single_episode_v2(task: dict[str, Any]) -> RunRecord:
 
     if len(recent_snaps) >= 3:
         cand_pen = recent_snaps[0]
-        penultimate = cand_pen if cand_pen.get("depth", 0) > 0 else last_live
+        penultimate = dict(cand_pen if cand_pen.get("depth", 0) > 0 else last_live)
     else:
-        penultimate = last_live
+        penultimate = dict(last_live)
+
+    # O(1) end-of-episode enrichment: inventory, encumbrance, conditions, and real death/terminal messages
+    inv_summary: list[str] = []
+    try:
+        for it in getattr(last_live_state, "inventory", ())[:16]:
+            inv_summary.append(f"{it.letter}:{it.name}")
+    except Exception:
+        inv_summary = []
+    penultimate["inventory"] = inv_summary
+    penultimate["gold"] = int(
+        getattr(last_live_state, "gold", 0)
+        if getattr(last_live_state, "gold", None) is not None
+        else 0
+    )
+    penultimate["encumbrance"] = int(
+        getattr(last_live_state, "carrying_capacity", 0)
+        if getattr(last_live_state, "carrying_capacity", None) is not None
+        else 0
+    )
+    penultimate["condition_mask"] = int(
+        getattr(last_live_state, "condition_mask", 0)
+        if getattr(last_live_state, "condition_mask", None) is not None
+        else 0
+    )
+    recent_msgs: list[str] = []
+    mem_obj: Any = getattr(harness, "mem", None)
+    if mem_obj is not None:
+        raw_recent: Any = getattr(mem_obj, "recent_messages", ())
+        for _t, _d, m_txt in list(raw_recent)[-5:]:
+            s_m = str(m_txt or "").strip()
+            if s_m:
+                recent_msgs.append(s_m[:180])
+    term_msg = str(getattr(state, "message", "") or "").strip()[:240]
+    if not term_msg:
+        try:
+            t_lines = getattr(state, "tty_lines", ())
+            if t_lines and str(t_lines[0]).strip():
+                term_msg = str(t_lines[0]).strip()[:240]
+        except Exception:
+            term_msg = ""
+    if not term_msg and recent_msgs:
+        term_msg = recent_msgs[-1]
+    penultimate["last_messages"] = recent_msgs
+    penultimate["terminal_message"] = term_msg
 
     obs_summary = {
         "depth": last_live["depth"],

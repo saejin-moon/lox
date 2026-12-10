@@ -330,6 +330,66 @@ class RunStore:
         finally:
             con.close()
 
+    def format_recent_history(self, limit: int = 5) -> str:
+        """Formats recent `v2_generations` outcomes so Strategist & Coder avoid cross-generation amnesia."""
+        lim = max(1, int(limit))
+        con = connect_db(self.db_path, read_only=True)
+        try:
+            tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
+            if "v2_generations" not in tables:
+                return ""
+            rows = con.execute(
+                """
+                SELECT gen_idx, mode, track, baseline_mean_primary, inner_iterations,
+                       inner_exit_reason, promoted, hot_updated, verdicts_json,
+                       strategic_brief
+                FROM v2_generations
+                ORDER BY gen_idx DESC
+                LIMIT ?
+                """,
+                [lim],
+            ).fetchall()
+        except Exception as exc:
+            _LOG.warning("format_recent_history failed: %s", exc)
+            return ""
+        finally:
+            con.close()
+
+        if not rows:
+            return "(no prior generations yet)"
+
+        lines = [
+            "gen|mode|track|base|iters(exit)|outcome|verdicts|brief",
+        ]
+        for r in reversed(rows):
+            gi, md, trk, bmp, ii, ex, prom, hot, v_j, brief = r
+            try:
+                verdicts = json.loads(str(v_j or "[]"))
+            except Exception:
+                verdicts = []
+            v_parts: list[str] = []
+            if isinstance(verdicts, list):
+                for v in verdicts[:2]:
+                    if not isinstance(v, dict):
+                        continue
+                    v_parts.append(
+                        f"{v.get('status')}(W={v.get('wealth')},n={v.get('n_pairs')},"
+                        f"d={v.get('mean_delta')})"
+                    )
+            outcome = (
+                "PROMOTED"
+                if bool(prom)
+                else ("HOT_UPDATED" if bool(hot) else "REJECTED")
+            )
+            brief_s = (
+                str(brief or "").replace("\n", " ").replace("|", "/").strip()[:110]
+            )
+            lines.append(
+                f"G{int(gi)}|{md}|{trk}|{0.0 if bmp is None else float(bmp):.3f}|"
+                f"{int(ii)}({ex})|{outcome}|{', '.join(v_parts) or '-'}|{brief_s}"
+            )
+        return "\n".join(lines)
+
     def clear_generation_iterations(self, gen_idx: int) -> None:
         """Removes any prior `v2_iterations` rows for `gen_idx` before starting/restarting it."""
         con = connect_db(self.db_path, read_only=False)

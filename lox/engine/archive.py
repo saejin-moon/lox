@@ -119,6 +119,7 @@ class TemperingArchive:
         )
         self.frontier_archive: list[ArchivedPolicy] = [seed_entry]
         self.gens_since_promotion: int = 0
+        self.promotions_since_purify: int = 0
 
         if load_existing:
             loaded = self.load_from_db()
@@ -129,13 +130,51 @@ class TemperingArchive:
 
     def get_parent(self, track: TrackKind) -> ArchivedPolicy:
         if track == "HOT":
+            # When HOT has stalled repeatedly, alternate onto the strongest distinct
+            # diverse frontier exemplar so frontier_archive actively seeds exploration.
+            if (
+                self.gens_since_promotion >= 4
+                and (self.gens_since_promotion % 2 == 0)
+                and self.frontier_archive
+            ):
+                excluded = {
+                    self.cold_trunk.policy_hash,
+                    self.hot_replica.policy_hash,
+                }
+                candidates = [
+                    e for e in self.frontier_archive if e.policy_hash not in excluded
+                ]
+                if candidates:
+                    return max(
+                        candidates,
+                        key=lambda e: (e.p95_primary, e.primary_metric, -e.total_loc),
+                    )
             return self.hot_replica
         return self.cold_trunk
+
+    def format_summary(self) -> str:
+        """Compact summary of cold_trunk, hot_replica, and diverse frontier slots."""
+        lines = [
+            f"- cold_trunk: hash=`{self.cold_trunk.policy_hash[:10]}` primary={self.cold_trunk.primary_metric:.3f} "
+            f"(p95={self.cold_trunk.p95_primary:.2f}) loc={self.cold_trunk.total_loc} "
+            f"promoted_gen={self.cold_trunk.generation} stall={self.gens_since_promotion} "
+            f"proms_since_purify={self.promotions_since_purify}",
+            f"- hot_replica: hash=`{self.hot_replica.policy_hash[:10]}` primary={self.hot_replica.primary_metric:.3f} "
+            f"(p95={self.hot_replica.p95_primary:.2f}) loc={self.hot_replica.total_loc}",
+        ]
+        if self.frontier_archive:
+            f_parts = [
+                f"{e.policy_hash[:8]}(p={e.primary_metric:.2f},p95={e.p95_primary:.1f},loc={e.total_loc})"
+                for e in self.frontier_archive[:5]
+            ]
+            lines.append("- frontier: " + ", ".join(f_parts))
+        return "\n".join(lines)
 
     def update_cold_baseline(
         self, runs: list[RunRecord], generation: int | None = None
     ) -> None:
-        """Refreshes `cold_trunk`'s observed baseline primary/p95 without replacing its code."""
+        """Refreshes `cold_trunk`'s observed baseline primary/p95 without replacing its code or promoted generation."""
+        _ = generation
         if not runs:
             return
         mean_p = float(np.mean([r.primary_metric for r in runs]))
@@ -147,11 +186,7 @@ class TemperingArchive:
             primary_metric=mean_p,
             p95_primary=p95_p,
             total_loc=self.cold_trunk.total_loc,
-            generation=(
-                int(generation)
-                if generation is not None
-                else self.cold_trunk.generation
-            ),
+            generation=self.cold_trunk.generation,
             track="COLD",
             label=self.cold_trunk.label,
             updated_at=time.time(),
@@ -176,6 +211,7 @@ class TemperingArchive:
         policy: PolicySnapshot,
         verdict: EValueVerdict,
         generation: int = 0,
+        mode: str = "CAPABILITY",
     ) -> ArchivedPolicy:
         """Promotes an outer-gate winner to `cold_trunk`, re-syncs `hot_replica`, and resets stall counter."""
         p95 = _compute_p95(verdict.cand_runs, verdict.cand_mean_primary)
@@ -199,9 +235,18 @@ class TemperingArchive:
                 label=f"hot_synced_g{generation}",
             )
         self.gens_since_promotion = 0
+        if str(mode).upper() == "PURIFY":
+            self.promotions_since_purify = 0
+        else:
+            self.promotions_since_purify += 1
         self._insert_frontier_entry(promoted)
         self.persist()
         return promoted
+
+    def record_purify_completed(self) -> None:
+        """Resets promotion cadence counter after a PURIFY generation finishes."""
+        self.promotions_since_purify = 0
+        self.persist()
 
     def update_hot_replica(
         self,
@@ -311,6 +356,7 @@ class TemperingArchive:
                     int(self.cold_trunk.total_loc),
                     int(self.cold_trunk.generation),
                     int(self.gens_since_promotion),
+                    int(self.promotions_since_purify),
                     "COLD",
                     self.cold_trunk.label,
                 ),
@@ -324,6 +370,7 @@ class TemperingArchive:
                     int(self.hot_replica.total_loc),
                     int(self.hot_replica.generation),
                     int(self.gens_since_promotion),
+                    int(self.promotions_since_purify),
                     "HOT",
                     self.hot_replica.label,
                 ),
@@ -340,6 +387,7 @@ class TemperingArchive:
                         int(f_entry.total_loc),
                         int(f_entry.generation),
                         int(self.gens_since_promotion),
+                        int(self.promotions_since_purify),
                         "FRONTIER",
                         f_entry.label,
                     )
@@ -351,8 +399,8 @@ class TemperingArchive:
                 INSERT INTO v2_archive (
                     slot_key, policy_hash, policy_code, skills_json,
                     primary_metric, p95_primary, total_loc, generation,
-                    gens_since_promotion, track, label
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    gens_since_promotion, promotions_since_purify, track, label
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 rows,
             )
@@ -370,11 +418,17 @@ class TemperingArchive:
     def load_from_db(self) -> bool:
         con = connect_db(self.db_path, read_only=True)
         try:
+            cols = {
+                str(c[1])
+                for c in con.execute("PRAGMA table_info('v2_archive')").fetchall()
+            }
+            has_psp = "promotions_since_purify" in cols
+            psp_expr = "promotions_since_purify" if has_psp else "0"
             rows = con.execute(
-                """
+                f"""
                 SELECT slot_key, policy_hash, policy_code, skills_json,
                        primary_metric, p95_primary, total_loc, generation,
-                       gens_since_promotion, track, label
+                       gens_since_promotion, {psp_expr}, track, label
                 FROM v2_archive
                 ORDER BY slot_key ASC
                 """
@@ -401,6 +455,7 @@ class TemperingArchive:
                 tot_loc,
                 gen,
                 g_since,
+                p_since_purify,
                 track,
                 label,
             ) = r
@@ -422,6 +477,9 @@ class TemperingArchive:
             if slot_key == "cold_trunk":
                 self.cold_trunk = entry
                 self.gens_since_promotion = 0 if g_since is None else int(g_since)
+                self.promotions_since_purify = (
+                    0 if p_since_purify is None else int(p_since_purify)
+                )
                 found_cold = True
             elif slot_key == "hot_replica":
                 self.hot_replica = entry

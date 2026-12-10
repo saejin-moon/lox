@@ -118,6 +118,7 @@ CREATE TABLE IF NOT EXISTS v2_archive (
     total_loc INTEGER DEFAULT 0,
     generation INTEGER DEFAULT 0,
     gens_since_promotion INTEGER DEFAULT 0,
+    promotions_since_purify INTEGER DEFAULT 0,
     track VARCHAR DEFAULT 'COLD',
     label VARCHAR DEFAULT '',
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -253,6 +254,12 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> duckdb.DuckDBPyConnection:
             return connect_db(db_path, read_only=False)
         con = connect_db(db_path, read_only=False)
         con.execute(SCHEMA_SQL)
+        try:
+            con.execute(
+                "ALTER TABLE v2_archive ADD COLUMN IF NOT EXISTS promotions_since_purify INTEGER DEFAULT 0"
+            )
+        except Exception as exc:
+            _LOG.warning("v2_archive migration warning: %s", exc)
         sig = _db_file_sig(abs_path)
         if sig is not None:
             _INITIALIZED_DBS[abs_path] = sig

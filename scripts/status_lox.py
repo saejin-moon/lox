@@ -44,10 +44,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"=== LOX v2 Status: {args.db_path} ===")
 
         if "v2_archive" in tables:
+            arch_cols = {
+                str(c[1])
+                for c in con.execute("PRAGMA table_info('v2_archive')").fetchall()
+            }
+            psp_expr = (
+                "promotions_since_purify"
+                if "promotions_since_purify" in arch_cols
+                else "0"
+            )
             arch_rows = con.execute(
-                """
+                f"""
                 SELECT slot_key, track, policy_hash, primary_metric, p95_primary,
-                       total_loc, generation, gens_since_promotion, label
+                       total_loc, generation, gens_since_promotion, {psp_expr}, label
                 FROM v2_archive
                 ORDER BY CASE slot_key WHEN 'cold_trunk' THEN 0 WHEN 'hot_replica' THEN 1 ELSE 2 END,
                          primary_metric DESC
@@ -58,11 +67,12 @@ def main(argv: list[str] | None = None) -> int:
                 print("  (empty)")
             else:
                 for r in arch_rows:
-                    slot, trk, ph, pm, p95, loc, gen, stall, lbl = r
+                    slot, trk, ph, pm, p95, loc, gen, stall, psp, lbl = r
                     print(
                         f"  {slot:12s} | {trk:8s} | hash={str(ph)[:10]} | "
                         f"primary={float(pm):.3f} (p95={float(p95):.2f}) | "
-                        f"loc={int(loc):4d} | gen={int(gen)} | stall={int(stall)} | {lbl}"
+                        f"loc={int(loc):4d} | gen={int(gen)} | stall={int(stall)} | "
+                        f"proms_since_purify={int(psp)} | {lbl}"
                     )
 
         if "v2_runs" in tables:

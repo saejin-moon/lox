@@ -895,9 +895,10 @@ def _compile_skill_unit_cached(
     norm_name = normalize_skill_key(skill_name)
     rel_fn = skill_key_to_relpath(norm_name)
     skill_tree = validate_python_code(skill_code, filename=rel_fn)
-    skill_tree = PolicyInstrumentTransformer(is_macro_module=is_macro_module).visit(
-        skill_tree
-    )
+    mod_prefix = norm_name.replace("/", ".")
+    skill_tree = PolicyInstrumentTransformer(
+        is_macro_module=is_macro_module, module_prefix=mod_prefix
+    ).visit(skill_tree)
     ast.fix_missing_locations(skill_tree)
     code_obj = compile(skill_tree, filename=rel_fn, mode="exec")
     fn_names = [
