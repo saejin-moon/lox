@@ -182,7 +182,7 @@ class BenchmarkAdapter(abc.ABC):
 @runtime_checkable
 class CheckpointAdapter(Protocol):
     """
-    Adapter-agnostic frontier checkpoint protocol (PR 5).
+    Adapter-agnostic frontier checkpoint protocol.
     Owns opaque `CheckpointPayload` creation, deterministic restore, and
     replayability verification so stores and counterfactual engines remain
     100% domain-agnostic across NetHack, Craftax, BALROG, StS, and FLE.

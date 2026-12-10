@@ -1,5 +1,5 @@
 """
-Utility to reset a LOX v2 campaign to Generation 0 clean state
+Utility to reset a LOX campaign to Generation 0 clean state
 while preserving the offline Wiki, real `expert_runs`, and verified `source='reference'`
 frontier checkpoints (unless `--purge-reference` is passed).
 """
@@ -76,7 +76,16 @@ def reset_clean(
         con = duckdb.connect(db_path)
         try:
             tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
-            for table in ("v2_runs", "v2_archive", "v2_generations", "v2_iterations"):
+            for table in (
+                "runs",
+                "archive",
+                "generations",
+                "iterations",
+                "v2_runs",
+                "v2_archive",
+                "v2_generations",
+                "v2_iterations",
+            ):
                 if table in tables:
                     con.execute(f"DELETE FROM {table}")
                     print(f"Cleared table `{table}`")
@@ -113,14 +122,14 @@ def reset_clean(
         finally:
             con.close()
 
-    print("\nClean reset complete. Ready for LOX v2 Generation 1.")
+    print("\nClean reset complete. Ready for LOX Generation 1.")
 
 
 if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Reset LOX v2 campaign workspace and DuckDB (preserving wiki, experts, and reference bank)."
+        description="Reset LOX campaign workspace and DuckDB (preserving wiki, experts, and reference bank)."
     )
     parser.add_argument("--db-path", default=DB_PATH)
     parser.add_argument("--policy-path", default=POLICY_PATH)

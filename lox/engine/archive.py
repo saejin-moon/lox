@@ -1,5 +1,5 @@
 """
-Parallel Tempering Archive for LOX v2 ("Hard Code Nothing").
+Parallel Tempering Archive for LOX ("Hard Code Nothing").
 
 Maintains two coupled temperatures plus a compact diverse frontier so multi-generation
 coupled rewrites can cross non-monotonic valleys without corrupting the main trunk:
@@ -393,10 +393,10 @@ class TemperingArchive:
                     )
                 )
             con.execute("BEGIN TRANSACTION")
-            con.execute("DELETE FROM v2_archive")
+            con.execute("DELETE FROM archive")
             con.executemany(
                 """
-                INSERT INTO v2_archive (
+                INSERT INTO archive (
                     slot_key, policy_hash, policy_code, skills_json,
                     primary_metric, p95_primary, total_loc, generation,
                     gens_since_promotion, promotions_since_purify, track, label
@@ -420,7 +420,7 @@ class TemperingArchive:
         try:
             cols = {
                 str(c[1])
-                for c in con.execute("PRAGMA table_info('v2_archive')").fetchall()
+                for c in con.execute("PRAGMA table_info('archive')").fetchall()
             }
             has_psp = "promotions_since_purify" in cols
             psp_expr = "promotions_since_purify" if has_psp else "0"
@@ -429,7 +429,7 @@ class TemperingArchive:
                 SELECT slot_key, policy_hash, policy_code, skills_json,
                        primary_metric, p95_primary, total_loc, generation,
                        gens_since_promotion, {psp_expr}, track, label
-                FROM v2_archive
+                FROM archive
                 ORDER BY slot_key ASC
                 """
             ).fetchall()

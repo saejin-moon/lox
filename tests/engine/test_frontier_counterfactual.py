@@ -1,5 +1,5 @@
 """
-PR 5 Acceptance Test Suite (`tests/engine/test_frontier_counterfactual.py`):
+Frontier Checkpoints & Paired Counterfactual Acceptance Test Suite (`tests/engine/test_frontier_counterfactual.py`):
 
 1. Deterministic Restore Parity (step 600 -> bit-identical glyphs, blstats, inv_strs,
    step_count, and next-100-step continuation bytes).
@@ -24,7 +24,7 @@ from typing import Any
 import numpy as np
 
 from lox.author.tools.frontier_tools import FrontierToolSurface
-from lox.author.tools_v2 import WorkspaceTools
+from lox.author.workspace_tools import WorkspaceTools
 from lox.core.checkpoints import (
     CheckpointPayload,
     FrontierCheckpoint,
@@ -35,7 +35,7 @@ from lox.db.schema import connect_db
 from lox.engine.counterfactual import run_paired_counterfactuals
 from lox.engine.evalue_gate import PolicySnapshot, run_sequential_evalue_gate
 from lox.engine.frontier_store import CheckpointQuery, FrontierCheckpointStore
-from lox.engine.orchestrator_v2 import materialize_policy
+from lox.engine.orchestrator import materialize_policy
 from lox.engine.reference_recorder import ReferenceBankBuilder
 from lox.env.actions import Action
 from lox.env.nethack.adapter import NetHackCheckpointAdapter

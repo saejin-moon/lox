@@ -1,6 +1,6 @@
-# LOX v2 Operational Guide (`AGENTS.md`)
+# LOX Operational Guide (`AGENTS.md`)
 
-Welcome to **LOX v2**, an autonomous, high-throughput empirical policy synthesis engine for **NetHack 3.6.6** (and portable benchmark adapters) built under the architectural motto: **"Hard Code Nothing."**
+Welcome to **LOX**, an autonomous, high-throughput empirical policy synthesis engine for **NetHack 3.6.6** (and portable benchmark adapters) built under the architectural motto: **"Hard Code Nothing."**
 
 ---
 
@@ -11,16 +11,16 @@ Welcome to **LOX v2**, an autonomous, high-throughput empirical policy synthesis
    - `lox/env/` provides a **pure 1-to-1 connection** between policy yields/returns and native NLE C actions (`Action`, `key(ch)`, `seq(...)`, `repeat(...)`, `extcmd(...)`, `DIR_DELTAS`) and exposes complete NetHack game state lazily via `GameState` (`blstats`, 21x79 screen grids, inventory, `WorldMemory`, and direct C symbol table queries over `nle.nethack.permonst` and `nle.nethack.objclass`).
 2. **Whole-File / Exact-Diff Modular Policy Language & Mechanical Validation**:
    - Policies (`data/workspace/policy.py`) and modular skill packages (`data/workspace/skills/<module>.py` or `skills/<domain>/<module>.py`) support Python 3.11+ syntax (`class Policy`, `step(state)` or generator `run(state)`, optional `observe_only(state)` warm-up hook, `@dataclass`, allowlisted stdlib + `numpy`).
-   - Every workspace edit is mechanically validated by `validate_workspace` (`lox/lang/validate_v2.py`): isolated `ruff` lint (`E,F,B`), minimal AST sandbox (`lox/lang/sandbox.py`), and a live 200-step NLE smoke test (`allow_menu_linger=True` standardized across v2).
-3. **2.5-Role Synthesis Loop (`lox/author/roles_v2.py`, `prompts_v2.py`)**:
+   - Every workspace edit is mechanically validated by `validate_workspace` (`lox/lang/validate.py`): isolated `ruff` lint (`E,F,B`), minimal AST sandbox (`lox/lang/sandbox.py`), and a live 200-step NLE smoke test (`allow_menu_linger=True` standardized across runs).
+3. **2.5-Role Synthesis Loop (`lox/author/roles.py`, `prompts.py`)**:
    - **Role 1 — `ProactiveStrategist`** (called once per generation): Inspects unsupervised `HazardCliff`s (Kaplan-Meier / Nelson-Aalen), `TransitionDAG`, and `FrontierCheckpointStore` bucket coverage, then submits a strategic brief and sandboxed `evaluate_contract(cohort, baseline)` via `submit_contract`.
-   - **Role 2 — `DiagnosticianCoderSession`** (continuous multi-turn inner loop): Owns root-cause diagnosis, multi-file structural rewrites, gene-duplication replacements (`*_v2.py`), and `PURIFY` dead-code cleanup. **Mechanically enforces a Differential Diagnosis Gate**: file edits are blocked until `record_hypotheses` (`>= 2` distinct hypotheses) + a discriminating evidence tool (`trace_window`, `isolate_minimal_window`, `audit_belief_consistency`, `inspect_checkpoint`, `run_counterfactual`, `python_slice_logs`, or `query_runs_sql`) are called.
-   - **Role 3 (0.5) — `ExecutionAuditor`**: Evidence-gated execution verifier with **Default-to-PASS** prior, zero static code-inspection tools (`read_file`/`grep_code` removed), terminal `submit_audit`, and a mechanical `filter_by_execution_witness` stripping any finding lacking a real `seed`, valid `0 <= start_step <= end_step < steps`, and `affected_run_fraction >= 0.05`. Mechanical exit override stops the inner loop as `SATISFIED` when `contract_score.passed` and verified findings are empty.
+   - **Role 2 — `DiagnosticianCoderSession`** (continuous multi-turn inner loop): Owns root-cause diagnosis, multi-file structural rewrites, replacement modules, and `PURIFY` dead-code cleanup. **Mechanically enforces a Differential Diagnosis Gate**: file edits are blocked until `record_hypotheses` (`>= 2` distinct hypotheses) + a discriminating evidence tool (`trace_window`, `isolate_minimal_window`, `audit_belief_consistency`, `inspect_checkpoint`, `run_counterfactual`, `python_slice_logs`, or `query_runs_sql`) are called.
+   - **Role 3 (0.5) — `ExecutionAuditor`**: Evidence-gated execution verifier with **Default-to-PASS** prior, zero static code-inspection tools (`read_file`/`grep_code` removed), terminal `submit_audit`, and a mechanical `filter_by_execution_witness` stripping any finding lacking a real `seed`, valid `0 <= start_step <= end_step < steps`, and `affected_run_fraction >= 0.05`. Mechanical exit override stops the inner loop as `SATISFIED` when `contract_score.passed`, zero verified findings, and (in `PURIFY` mode) LOC reduction target is met.
 4. **Parallel Tempering Archive & Anytime-Valid Sequential E-Value Outer Gate**:
-   - **`TemperingArchive`** (`lox/engine/archive.py`): Maintains `cold_trunk` (updated strictly on outer-gate `PROMOTE`), `hot_replica` (activated after `>= 2` stalled generations, surviving `-50%` structural valleys without corrupting `cold_trunk`), and a diverse 5-slot `frontier_archive` (highest primary, deepest tail `p95`, lowest viable LOC). Every 5th generation triggers `PURIFY` (`>= 20%` LOC reduction + non-inferiority).
+   - **`TemperingArchive`** (`lox/engine/archive.py`): Maintains `cold_trunk` (updated strictly on outer-gate `PROMOTE`), `hot_replica` (activated after `>= 2` stalled generations, surviving `-50%` structural valleys without corrupting `cold_trunk`), and a diverse 5-slot `frontier_archive` (highest primary, deepest tail `p95`, lowest viable LOC). Triggers `PURIFY` every `purify_interval` capability promotions (`>= 20%` LOC reduction + non-inferiority).
    - **Outer Gate (`lox/engine/evalue_gate.py`)**: Anytime-valid ONS betting e-process (`BettingEProcess`, `alpha=0.05`, `beta=0.05`) over strictly unseen paired seeds evaluated from `step = 0`. Never accepts checkpoint or reference-bank inputs.
 5. **Lean DuckDB Storage (Zero `ticks` Table), On-Demand C Replay & Frontier Checkpointing**:
-   - `data/lox.duckdb` stores 6 lean tables (`v2_runs`, `v2_archive`, `frontier_checkpoints`, `expert_runs`, `expert_ticks`, `llm_cost_rates`) with **zero `ticks` table writes**.
+   - `data/lox.duckdb` stores 8 lean tables (`runs`, `archive`, `generations`, `iterations`, `frontier_checkpoints`, `expert_runs`, `expert_ticks`, `llm_cost_rates`) with **zero `ticks` table writes** (automatically migrating pre-existing `v2_*` tables on `init_db`).
    - Full step-by-step traces (`trace_window`, RLE-compressed, max 80 steps) are reconstructed on demand in ~14 ms directly from `(seed, action_bytes, step_byte_offsets)` via `NetHackHarness.replay_bytes(exact_mem=True)`.
    - `FrontierCheckpointStore` (`lox/engine/frontier_store.py`) + `NetHackCheckpointAdapter` + `counterfactual.py` provide **self-first, verified-reference-fallback** inner-loop counterfactual branching (`cf:{seq}:{ckpt_id}` ephemeral handles directly inspectable via `trace_window`) with `observe_only(state)` warm-up sync and `options_fingerprint` drift rejection.
    - `crates/lox-core/` (`lox_core` via PyO3/maturin) accelerates BFS/A* routing, floor memory updates, exit extraction, trap masks, and unexplored frontier masks (`path.rs`, `replay.rs`).
@@ -36,9 +36,9 @@ lox/
 ├── author/
 │   ├── llm_client.py         # Provider-first API key resolver, HTTP retry, KV-cache-frozen block compaction
 │   ├── parsing.py            # Safe LLM tool JSON argument parsing & int coercion
-│   ├── prompts_v2.py         # Compact system prompts & slim OpenAI tool schemas for the 2.5 roles
-│   ├── roles_v2.py           # ProactiveStrategist, DiagnosticianCoderSession, ExecutionAuditor, contracts
-│   ├── tools_v2.py           # WorkspaceTools, RLE render_trace_window, sandboxed python_slice_logs
+│   ├── prompts.py            # Compact system prompts & slim OpenAI tool schemas for the 2.5 roles
+│   ├── roles.py              # ProactiveStrategist, DiagnosticianCoderSession, ExecutionAuditor, contracts
+│   ├── workspace_tools.py    # WorkspaceTools, RLE render_trace_window, sandboxed python_slice_logs
 │   └── tools/
 │       └── frontier_tools.py # list_checkpoints, inspect_checkpoint, run_counterfactual tool surface
 ├── core/
@@ -49,16 +49,16 @@ lox/
 │   ├── wiki.py               # Offline NetHack 3.6.6 Wiki SQLite FTS5 BM25 search engine
 │   └── download_experts.py   # Ingests real NAO human ascensions & ttyrecs into expert_runs / expert_ticks
 ├── db/
-│   ├── schema.py             # Lean 6-table v2 DuckDB schema & process-cached init_db
+│   ├── schema.py             # Lean 8-table DuckDB schema, auto-migration & process-cached init_db
 │   ├── sql_guard.py          # Single-pass read-only SQL lexer & host-read blocker
-│   └── run_store.py          # Zero-ticks v2_runs persistence + ephemeral cf:... ring buffer
+│   └── run_store.py          # Zero-ticks `runs` persistence + ephemeral cf:... ring buffer
 ├── engine/
 │   ├── archive.py            # Parallel Tempering Archive (cold_trunk, hot_replica, diverse frontier)
 │   ├── counterfactual.py     # observe_only warm-up sync & paired counterfactual branching engine
 │   ├── evalue_gate.py        # Anytime-valid ONS betting E-value outer gate (step=0 unseen seeds only)
 │   ├── frontier.py           # FrontierCheckpoint / FrontierCheckpointStore facade
 │   ├── frontier_store.py     # DuckDB self-first / verified-reference-fallback checkpoint store
-│   ├── orchestrator_v2.py    # End-to-end LOX v2 OrchestratorV2 (CAPABILITY / HOT / PURIFY)
+│   ├── orchestrator.py       # End-to-end LOX Orchestrator (CAPABILITY / HOT / PURIFY)
 │   └── reference_recorder.py # One-time verified ReferenceBankBuilder (callable & dataset paths)
 ├── env/
 │   ├── actions.py            # 1-to-1 Action IntEnum, key(), seq(), repeat(), extcmd(), DIR_DELTAS
@@ -77,18 +77,18 @@ lox/
 │   ├── instrument.py         # ExecutionTracer, read-only _TracerProxy, loop watchdog, frame_id stack
 │   ├── sandbox.py            # Python 3.11+ AST sandbox & SAFE_STDLIB_SUBMODULES
 │   ├── starter.py            # Clean zero-heuristic Option-A Gen-0 starter package (+ observe_only)
-│   ├── validate_v2.py        # Mechanical workspace validator (isolated ruff + AST sandbox + 200-step smoke)
-│   └── validator.py          # Thin re-export facade for sandbox, contracts_check & validate_v2
+│   ├── validate.py           # Mechanical workspace validator (isolated ruff + AST sandbox + 200-step smoke)
+│   └── validator.py          # Thin re-export facade for sandbox, contracts_check & validate
 ├── runner/
-│   └── pool.py               # Persistent multi-core NLE worker pool (run_single_episode_v2 / evaluate_v2)
+│   └── pool.py               # Persistent multi-core NLE worker pool (run_single_episode / evaluate)
 └── ui/
     └── console.py            # Thread-safe compact ANSI console UI
 crates/
 └── lox-core/                 # Native Rust PyO3/maturin hot-path acceleration (path.rs, replay.rs, lib.rs)
 scripts/
-├── run_v2.py                         # Main CLI entrypoint for LOX v2 synthesis campaigns
+├── run_lox.py                        # Main CLI entrypoint for LOX synthesis campaigns
 ├── record_reference_checkpoints.py   # Offline verified reference checkpoint recorder (callable / dataset)
-├── status_lox.py                     # Read-only LOX v2 campaign telemetry dashboard
+├── status_lox.py                     # Read-only LOX campaign telemetry dashboard
 ├── reset_clean.py                    # Clean reset (preserves wiki, expert_runs, & reference checkpoints)
 ├── download_experts.py               # Populates real expert_runs / expert_ticks in DuckDB
 ├── build_wiki_db.py                  # Builds data/wiki_index.db from NetHackWiki XML + Guidebook 3.6.6
@@ -109,7 +109,7 @@ Every contribution to LOX **must** adhere to these enforceable rules:
 3. **No Silent `except Exception: pass` on Persistence, Telemetry, Lifecycle, or Guard Logic**:
    - Either propagate the error or log a warning via `ui.warn(...)` / `_LOG.warning(...)` / explicit error return.
 4. **Test-Verified Prompt Docs**:
-   - Every `GameState` attribute and `RunRecord.to_summary_dict()` key referenced in `lox/author/prompts_v2.py` must be verified against live objects in `tests/integration/test_pr4_roles_and_orchestrator_v2.py`.
+   - Every `GameState` attribute and `RunRecord.to_summary_dict()` key referenced in `lox/author/prompts.py` must be verified against live objects in `tests/integration/test_roles_and_orchestrator.py`.
 5. **Cross-Cutting Touchpoint Checklist**:
    - **New DuckDB table**: update `lox/db/schema.py` + `get_schema_markdown()` + `scripts/reset_clean.py` + `scripts/status_lox.py`.
    - **New sandbox builtin or module allowlist entry**: update `lox/lang/sandbox.py`, `lox/lang/compiler.py`, `lox/lang/contracts_check.py`, and `lox/lang/validator.py` together.
@@ -137,7 +137,7 @@ uv run pyright lox/
 # 3. Run the full automated test suite
 uv run pytest -v
 
-# 4. Inspect live v2 campaign status safely in read-only mode
+# 4. Inspect live campaign status safely in read-only mode
 uv run python scripts/status_lox.py --db-path data/lox.duckdb
 
 # 5. Optional: record verified reference checkpoints from a callable or saved policy dir
@@ -147,8 +147,8 @@ uv run python scripts/record_reference_checkpoints.py \
   --source-label ref_baseline \
   --seeds 1..32
 
-# 6. Launch a LOX v2 synthesis campaign
-uv run python scripts/run_v2.py \
+# 6. Launch a LOX synthesis campaign
+uv run python scripts/run_lox.py \
   --provider openrouter \
   --model z-ai/glm-5.3-flash:nitro \
   --workers 8 \

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Read-only LOX v2 Campaign Status Dashboard (`scripts/status_lox.py`).
-Inspects `v2_archive`, `v2_runs`, and `frontier_checkpoints` safely in read-only mode.
+Read-only LOX Campaign Status Dashboard (`scripts/status_lox.py`).
+Inspects `archive`, `runs`, `generations`, and `frontier_checkpoints` safely in read-only mode
+(with fallback to pre-migration `v2_*` table names on unmigrated databases).
 """
 
 from __future__ import annotations
@@ -19,9 +20,7 @@ from lox.db.schema import DEFAULT_DB_PATH, connect_db
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(
-        description="Inspect LOX v2 campaign status (read-only)."
-    )
+    p = argparse.ArgumentParser(description="Inspect LOX campaign status (read-only).")
     p.add_argument("--db-path", default=DEFAULT_DB_PATH, help="DuckDB path.")
     p.add_argument(
         "--recent-gens",
@@ -30,6 +29,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Number of recent generations to summarize.",
     )
     return p.parse_args(argv)
+
+
+def _pick_table(tables: set[str], primary: str, legacy: str) -> str | None:
+    if primary in tables:
+        return primary
+    if legacy in tables:
+        return legacy
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -41,12 +48,13 @@ def main(argv: list[str] | None = None) -> int:
     con = connect_db(args.db_path, read_only=True)
     try:
         tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
-        print(f"=== LOX v2 Status: {args.db_path} ===")
+        print(f"=== LOX Status: {args.db_path} ===")
 
-        if "v2_archive" in tables:
+        arch_tbl = _pick_table(tables, "archive", "v2_archive")
+        if arch_tbl is not None:
             arch_cols = {
                 str(c[1])
-                for c in con.execute("PRAGMA table_info('v2_archive')").fetchall()
+                for c in con.execute(f"PRAGMA table_info('{arch_tbl}')").fetchall()
             }
             psp_expr = (
                 "promotions_since_purify"
@@ -57,7 +65,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"""
                 SELECT slot_key, track, policy_hash, primary_metric, p95_primary,
                        total_loc, generation, gens_since_promotion, {psp_expr}, label
-                FROM v2_archive
+                FROM {arch_tbl}
                 ORDER BY CASE slot_key WHEN 'cold_trunk' THEN 0 WHEN 'hot_replica' THEN 1 ELSE 2 END,
                          primary_metric DESC
                 """
@@ -75,22 +83,23 @@ def main(argv: list[str] | None = None) -> int:
                         f"proms_since_purify={int(psp)} | {lbl}"
                     )
 
-        if "v2_runs" in tables:
+        runs_tbl = _pick_table(tables, "runs", "v2_runs")
+        if runs_tbl is not None:
             gen_rows = con.execute(
-                """
+                f"""
                 SELECT generation, COUNT(*) AS n_runs,
                        AVG(primary_metric) AS mean_p,
                        MAX(primary_metric) AS max_p,
                        AVG(steps) AS mean_steps,
                        SUM(CASE WHEN entropy_collapse_step IS NOT NULL THEN 1 ELSE 0 END) AS collapses
-                FROM v2_runs
+                FROM {runs_tbl}
                 GROUP BY generation
                 ORDER BY generation DESC
                 LIMIT ?
                 """,
                 [max(1, int(args.recent_gens))],
             ).fetchall()
-            print("\n[Recent Generations (`v2_runs`)]")
+            print(f"\n[Recent Generations (`{runs_tbl}`)]")
             if not gen_rows:
                 print("  (no runs recorded yet)")
             else:
@@ -101,19 +110,20 @@ def main(argv: list[str] | None = None) -> int:
                         f"max_primary={float(mxp):.2f} | avg_steps={float(ms):.0f} | collapses={int(col)}"
                     )
 
-        if "v2_generations" in tables:
+        gens_tbl = _pick_table(tables, "generations", "v2_generations")
+        if gens_tbl is not None:
             g_rows = con.execute(
-                """
+                f"""
                 SELECT gen_idx, mode, track, ROUND(baseline_mean_primary, 3),
                        inner_iterations, inner_exit_reason, promoted, hot_updated,
                        usage_json, verdicts_json
-                FROM v2_generations
+                FROM {gens_tbl}
                 ORDER BY gen_idx DESC
                 LIMIT ?
                 """,
                 [max(1, int(args.recent_gens))],
             ).fetchall()
-            print("\n[Synthesis Generations (`v2_generations`)]")
+            print(f"\n[Synthesis Generations (`{gens_tbl}`)]")
             if not g_rows:
                 print("  (none yet)")
             else:

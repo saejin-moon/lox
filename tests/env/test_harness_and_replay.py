@@ -230,8 +230,8 @@ def test_c_symbol_table_bitflags_and_replay_full_memory():
         harness.close()
 
 
-def test_phase1_lossless_memory_traps_prompts_and_seq_abort() -> None:
-    """Phase 1: trap labels, safe_passable_mask, exits, oprop, noautopickup, getobj/getdir, seq_aborted."""
+def test_lossless_memory_traps_prompts_and_seq_abort() -> None:
+    """Verifies trap labels, safe_passable_mask, exits, oprop, noautopickup, getobj/getdir, and seq_aborted."""
     from lox.env.harness import DEFAULT_NETHACKOPTIONS, NetHackHarness
     from lox.env.state import _IS_TRAP_LUT, _TRAP_NAME_BY_GLYPH
 

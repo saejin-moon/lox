@@ -1,1 +1,1 @@
-"""LOX v2 Policy Language & Sandboxed Compiler Package."""
+"""LOX Policy Language & Sandboxed Compiler Package."""

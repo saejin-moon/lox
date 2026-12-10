@@ -1,4 +1,4 @@
-# LOX v2
+# LOX
 
 **Autonomous empirical policy synthesis under one invariant: _Hard Code Nothing_.**
 
@@ -9,7 +9,7 @@ Instead of spending LLM tokens on every decision step or training black-box neur
 - **Between generations**, a **2.5-role synthesis loop** (`ProactiveStrategist`, `DiagnosticianCoderSession`, and evidence-gated `ExecutionAuditor`) inspects unsupervised `HazardCliff`s, `TransitionDAG`s, on-demand deterministic C replays, paired frontier counterfactuals, real human run summaries (`expert_runs`), and an offline NetHackWiki + NetHack 3.6.6 Guidebook index to evolve Python 3.11+ policies (`policy.py` and optional `skills/**/*.py`).
 - **During evaluation**, policies compile into an AST-sandboxed Python module accelerated by a native Rust PyO3 core (`lox_core`) and execute directly against NLE C bindings at CPU speed under an **anytime-valid sequential betting e-process outer gate** on unseen paired seeds.
 
-> **Scope note:** Default campaigns evaluate episodes with `--max-steps 10000` (`OrchestratorV2Config.max_steps = 10_000`), optimizing early-to-mid dungeon progression (`max_depth`, with zero policy exceptions) rather than full ~100k-step NetHack ascension runs.
+> **Scope note:** Default campaigns evaluate episodes with `--max-steps 10000` (`OrchestratorConfig.max_steps = 10_000`), optimizing early-to-mid dungeon progression (`max_depth`, with zero policy exceptions) rather than full ~100k-step NetHack ascension runs.
 
 ---
 
@@ -40,7 +40,7 @@ The harness, Rust extension, AST sandbox/compiler, unsupervised analytics, front
 
 ## 2. Synthesis Loop & Anytime-Valid Outer Gate
 
-Every campaign runs via [`scripts/run_v2.py`](scripts/run_v2.py) and [`OrchestratorV2`](lox/engine/orchestrator_v2.py):
+Every campaign runs via [`scripts/run_lox.py`](scripts/run_lox.py) and [`Orchestrator`](lox/engine/orchestrator.py):
 
 ```mermaid
 flowchart TB
@@ -62,7 +62,7 @@ flowchart TB
 
 1. **Unsupervised Analytics ([`unsupervised.py`](lox/analytics/unsupervised.py))**:
    - Computes Kaplan-Meier / Nelson-Aalen `HazardCliff` clusters, `TransitionDAG` bottleneck transitions, delta-debugging (`isolate_minimal_window`), and policy belief-consistency audits (`audit_belief_consistency`) with zero game-specific rules.
-2. **2.5-Role Synthesis Loop ([`roles_v2.py`](lox/author/roles_v2.py), [`prompts_v2.py`](lox/author/prompts_v2.py))**:
+2. **2.5-Role Synthesis Loop ([`roles.py`](lox/author/roles.py), [`prompts.py`](lox/author/prompts.py))**:
    - **`ProactiveStrategist`**: Runs once per generation over cohort summaries, hazard cliffs, archive history, and traces; emits a strategic brief and sandboxed `evaluate_contract(cohort, baseline)`. Rejects `CAPABILITY` contracts that already return `passed=True` on unchanged baseline.
    - **`DiagnosticianCoderSession`**: Multi-turn workspace editor gated by a mechanical **Differential Diagnosis Gate** requiring `record_hypotheses` (`>= 2` hypotheses) plus at least one discriminating evidence tool before code edits.
    - **`ExecutionAuditor`** (`0.5` role): Default-to-PASS verification with zero static code-inspection tools (`read_file`/`grep_code` removed) and a mechanical `filter_by_execution_witness` stripping any finding lacking a valid `seed`, valid step range, and `affected_run_fraction >= 0.05`.
@@ -79,7 +79,7 @@ flowchart TB
 
 - **Starter Policy ([`starter.py`](lox/lang/starter.py))**: Zero-bias single-file 22-LOC `Policy` (`step(state)` + `observe_only(state)`) handling only bare prompt dismissal and returning `Action.WAIT`; policies can stay single-file or evolve into modular `skills/<domain>/<mod>.py` packages (depth `<= 2`).
 - **AST Sandbox & Compiler ([`sandbox.py`](lox/lang/sandbox.py), [`compiler.py`](lox/lang/compiler.py), [`instrument.py`](lox/lang/instrument.py))**: Supports Python 3.11+ syntax (`step(state)` or generator `run(state)`), sanitized stdlib proxies + `numpy`, read-only `_TracerProxy` loop watchdog, and zero-tolerance policy exception tracking.
-- **Mechanical Validation ([`validate_v2.py`](lox/lang/validate_v2.py))**: Runs on workspace edits via isolated `ruff check --select E,F,B --ignore E501`, AST sandbox & invalid `Action`/`WorldMemory` attribute checks, and a 200-step live NLE smoke rollout (`allow_menu_linger=True`).
+- **Mechanical Validation ([`validate.py`](lox/lang/validate.py))**: Runs on workspace edits via isolated `ruff check --select E,F,B --ignore E501`, AST sandbox & invalid `Action`/`WorldMemory` attribute checks, and a 200-step live NLE smoke rollout (`allow_menu_linger=True`).
 
 ---
 
@@ -98,12 +98,12 @@ flowchart TB
 
 | Table | Purpose |
 | :--- | :--- |
-| `v2_runs` | Per-episode summaries (`primary_metric`, `aux_metrics_json`, `terminal_reason`, `action_hist_json`, `fn_call_counts_json`, `entropy_collapse_step`) plus `action_bytes` and `step_byte_offsets` for ~14 ms on-demand C replay. |
-| `v2_archive` | Parallel tempering slots (`cold_trunk`, `hot_replica`, diverse `frontier_*` slots). |
-| `v2_generations` | Per-generation synthesis telemetry (`mode`, `track`, `strategic_brief`, `contract_code`, `verdicts_json`, `usage_json`). |
-| `v2_iterations` | Per-iteration inner-loop events (`hypotheses_json`, `evidence_tools_json`, `tool_trace_json`, `contract_score`, auditor findings). |
+| `runs` | Per-episode summaries (`primary_metric`, `aux_metrics_json`, `terminal_reason`, `action_hist_json`, `fn_call_counts_json`, `entropy_collapse_step`) plus `action_bytes` and `step_byte_offsets` for ~14 ms on-demand C replay. |
+| `archive` | Parallel tempering slots (`cold_trunk`, `hot_replica`, diverse `frontier_*` slots). |
+| `generations` | Per-generation synthesis telemetry (`mode`, `track`, `strategic_brief`, `contract_code`, `verdicts_json`, `usage_json`). |
+| `iterations` | Per-iteration inner-loop events (`hypotheses_json`, `evidence_tools_json`, `tool_trace_json`, `contract_score`, auditor findings). |
 | `frontier_checkpoints` | Verified `self` and `reference` frontier checkpoints with `options_fingerprint` and compressed blobs/prefix offsets. |
-| `expert_runs` / `expert_ticks` | Ingested reference human run summaries (`expert_ticks` is empty by default and unused by v2). |
+| `expert_runs` / `expert_ticks` | Ingested reference human run summaries (`expert_ticks` is empty by default and unused). |
 | `llm_cost_rates` | Optional per-model token pricing overrides. |
 
 Read-only SQL queries from LLM tools are guarded by [`sql_guard.py`](lox/db/sql_guard.py) (`SELECT`-only, external access disabled).
@@ -116,20 +116,20 @@ Read-only SQL queries from LLM tools are guarded by [`sql_guard.py`](lox/db/sql_
 crates/lox-core/src/            # PyO3 Rust kernels (lib.rs, path.rs, replay.rs)
 lox/
 ├── analytics/unsupervised.py   # HazardCliffs, TransitionDAG, delta-debug & belief audit
-├── author/                     # llm_client, parsing, prompts_v2, roles_v2, tools_v2, tools/frontier_tools
+├── author/                     # llm_client, parsing, prompts, roles, workspace_tools, tools/frontier_tools
 ├── core/                       # checkpoints.py, records.py (RunRecord, byte offsets, policy_hash)
 ├── datasets/                   # symbols.py, wiki.py, download_experts.py
 ├── db/                         # schema.py, sql_guard.py, run_store.py
 ├── engine/                     # archive.py, counterfactual.py, evalue_gate.py, frontier_store.py,
-│                               # frontier.py, orchestrator_v2.py, reference_recorder.py
+│                               # frontier.py, orchestrator.py, reference_recorder.py
 ├── env/                        # actions.py, base.py, grid_utils.py, harness.py, memory.py,
 │                               # state.py, types.py, nethack/adapter.py, benchmarks/nethack_scenarios.py
 ├── lang/                       # bundle.py, compiler.py, contracts_check.py, instrument.py,
-│                               # sandbox.py, starter.py, validate_v2.py, validator.py
+│                               # sandbox.py, starter.py, validate.py, validator.py
 ├── runner/pool.py              # Persistent multi-process NLE evaluation pool
 └── ui/console.py               # Thread-safe compact ANSI console UI
 scripts/
-├── run_v2.py                   # Main CLI entrypoint for LOX v2 synthesis campaigns
+├── run_lox.py                  # Main CLI entrypoint for LOX synthesis campaigns
 ├── status_lox.py               # Read-only campaign status & telemetry inspector
 ├── record_reference_checkpoints.py  # Optional verified reference checkpoint recorder
 ├── reset_clean.py              # Clean reset (preserves wiki, expert_runs & reference checkpoints)
@@ -165,20 +165,20 @@ uv run python scripts/build_wiki_db.py --download-xml
 uv run python scripts/download_experts.py --max-ascensions 1000 --fetch-dumplogs 25
 ```
 
-### 3. Run or Resume a LOX v2 Campaign
+### 3. Run or Resume a LOX Campaign
 
 Set `OPENROUTER_API_KEY` (or your chosen provider key) in `.env`:
 
 ```bash
 # Start fresh or auto-resume from last completed generation + 1
-uv run python scripts/run_v2.py \
+uv run python scripts/run_lox.py \
   --provider openrouter \
   --model z-ai/glm-5.3-flash:nitro \
   --workers 8 \
   --generations 25
 
 # Optionally use a stronger Strategist model while keeping a fast Coder model
-uv run python scripts/run_v2.py \
+uv run python scripts/run_lox.py \
   --provider openrouter \
   --model z-ai/glm-5.3-flash:nitro \
   --strategist-model <strategist-model> \

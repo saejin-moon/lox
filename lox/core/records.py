@@ -1,5 +1,5 @@
 """
-Lean v2 Episode Records & Domain-Agnostic Telemetry Helpers ("Hard Code Nothing").
+Lean Episode Records & Domain-Agnostic Telemetry Helpers ("Hard Code Nothing").
 Stores O(1) per-run summaries + deterministic C replay byte payloads with zero `ticks` bloat.
 """
 

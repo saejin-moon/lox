@@ -1,4 +1,4 @@
-"""LOX v2 Agent Tool Subpackage (Frontier Checkpoint & Counterfactual Tools)."""
+"""LOX Agent Tool Subpackage (Frontier Checkpoint & Counterfactual Tools)."""
 
 from __future__ import annotations
 

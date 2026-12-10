@@ -1,5 +1,5 @@
 """
-Adapter-Agnostic Frontier Checkpoint Data Structures for LOX v2 ("Hard Code Nothing").
+Adapter-Agnostic Frontier Checkpoint Data Structures for LOX ("Hard Code Nothing").
 Lives in `lox/core/` to remain strictly dependency-free below `lox/env/` and `lox/engine/`.
 Uses stdlib `zlib` for compact deterministic blob storage.
 """

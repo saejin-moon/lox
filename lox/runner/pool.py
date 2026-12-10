@@ -1,5 +1,5 @@
 """
-Persistent Multi-Core NLE Evaluation Pool for LOX v2 ("Hard Code Nothing").
+Persistent Multi-Core NLE Evaluation Pool for LOX ("Hard Code Nothing").
 
 Executes full-horizon `RunRecord` rollouts across isolated `spawn` worker processes
 with NumPy sandbox pre-warming, zero per-tick dict allocation, zero `ticks` table writes,
@@ -88,9 +88,9 @@ def _init_worker(role: str, max_steps: int, benchmark: str = "nethack") -> None:
     _get_worker_harness(role, max_steps, benchmark=benchmark)
 
 
-def run_single_episode_v2(task: dict[str, Any]) -> RunRecord:
+def run_single_episode(task: dict[str, Any]) -> RunRecord:
     """
-    Lean v2 episode runner: zero per-tick dict allocation and zero `ticks` table writes.
+    Lean episode runner: zero per-tick dict allocation and zero `ticks` table writes.
     Captures O(1) summary observables, `step - 2` penultimate state snapshot, exact
     policy `action_hist`, `fn_call_counts`, `entropy_collapse_step`, `action_bytes`,
     and packed uint32 `step_byte_offsets`.
@@ -111,7 +111,7 @@ def run_single_episode_v2(task: dict[str, Any]) -> RunRecord:
     harness = _get_worker_harness(role, max_steps, benchmark=benchmark)
     if hasattr(harness, "allow_menu_linger"):
         override_ml = task.get("allow_menu_linger")
-        # Standardized to True for all v2 runs so checkpoints and reference replays share
+        # Standardized to True so checkpoints and reference replays share identical menu handling
         # an identical `options_fingerprint` with zero menu-linger drift.
         harness.allow_menu_linger = True if override_ml is None else bool(override_ml)
     compiled = _get_compiled_policy(policy_code, skills=skills)
@@ -319,7 +319,7 @@ def run_single_episode_v2(task: dict[str, Any]) -> RunRecord:
 
 
 class PersistentEvalPool:
-    """Thread-safe persistent worker pool for high-throughput LOX v2 rollouts."""
+    """Thread-safe persistent worker pool for high-throughput LOX rollouts."""
 
     def __init__(
         self,
@@ -431,7 +431,7 @@ class PersistentEvalPool:
                         self._active_pool_consumers[tracked_gen] = rem
                     self._pool_cond.notify_all()
 
-    def evaluate_v2(
+    def evaluate(
         self,
         policy_code: str,
         seeds: list[int],
@@ -442,7 +442,7 @@ class PersistentEvalPool:
         allow_menu_linger: bool | None = None,
     ) -> list[RunRecord]:
         """
-        Lean v2 cohort evaluator returning `list[RunRecord]` with zero per-tick dict
+        Lean cohort evaluator returning `list[RunRecord]` with zero per-tick dict
         allocation and deterministic ordering by `seeds`.
         """
         if not seeds:
@@ -471,21 +471,19 @@ class PersistentEvalPool:
                 if pool is not None:
                     results = list(
                         self._iter_pool_results(
-                            pool.imap_unordered(
-                                run_single_episode_v2, tasks, chunksize=1
-                            ),
+                            pool.imap_unordered(run_single_episode, tasks, chunksize=1),
                             pool_gen,
                         )
                     )
                 else:
-                    results = [run_single_episode_v2(tk) for tk in tasks]
+                    results = [run_single_episode(tk) for tk in tasks]
                 break
             except (PolicyValidationError, SyntaxError):
                 raise
             except Exception as pool_exc:
                 if attempt == 0 and self.workers > 1:
                     ui.warn(
-                        f"Worker pool encountered transient error in evaluate_v2 ({pool_exc}); "
+                        f"Worker pool encountered transient error in evaluate ({pool_exc}); "
                         "re-initializing pool and retrying..."
                     )
                     self._recover_pool(pool_gen)
@@ -511,5 +509,5 @@ class PersistentEvalPool:
 
 __all__ = [
     "PersistentEvalPool",
-    "run_single_episode_v2",
+    "run_single_episode",
 ]

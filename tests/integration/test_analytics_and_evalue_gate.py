@@ -1,4 +1,4 @@
-"""Unit, statistical Monte Carlo, and live NLE tests for PR 3 (Unsupervised Analytics & E-Value Gate)."""
+"""Unit, statistical Monte Carlo, and live NLE tests for unsupervised analytics and the E-value gate."""
 
 from __future__ import annotations
 
@@ -308,7 +308,7 @@ def test_evalue_gate_type1_error_under_null_and_power_under_alternative() -> Non
 
 def test_sequential_evalue_gate_modes_safety_and_zero_outer_leakage() -> None:
     """Verifies zero checkpoint/reference params, CAPABILITY/PURIFY/SAFETY verdicts, and live NLE pool."""
-    # PR 5 Acceptance Test #7 invariant: zero outer-gate leakage
+    # Invariant: zero outer-gate leakage of checkpoints or reference trajectories
     sig_params = set(inspect.signature(run_sequential_evalue_gate).parameters.keys())
     for forbidden in (
         "checkpoint",
@@ -328,7 +328,7 @@ def test_sequential_evalue_gate_modes_safety_and_zero_outer_leakage() -> None:
             self.exc_tag = exc_tag
             self.calls: list[list[int]] = []
 
-        def evaluate_v2(
+        def evaluate(
             self,
             policy_code: str,
             seeds: list[int],

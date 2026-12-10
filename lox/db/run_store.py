@@ -1,6 +1,6 @@
 """
-Lean DuckDB `RunStore` for LOX v2 ("Hard Code Nothing").
-Persists `RunRecord` rows into `v2_runs` with ZERO `ticks` table writes, and
+Lean DuckDB `RunStore` for LOX ("Hard Code Nothing").
+Persists `RunRecord` rows into `runs` with ZERO `ticks` table writes, and
 maintains a thread-safe ephemeral ring buffer for counterfactual (`cf:...`) runs.
 """
 
@@ -75,7 +75,7 @@ def _row_to_run_record(row: tuple[Any, ...]) -> RunRecord:
 
 class RunStore:
     """
-    Zero-`ticks` persistence layer over DuckDB `v2_runs` + bounded in-memory ephemeral
+    Zero-`ticks` persistence layer over DuckDB `runs` + bounded in-memory ephemeral
     ring buffer (used by counterfactual rollouts and `trace_window`).
     """
 
@@ -110,7 +110,7 @@ class RunStore:
         generation: int = 0,
         store_replay_bytes: bool = True,
     ) -> int:
-        """Bulk-inserts `RunRecord` rows into `v2_runs` via PyArrow with zero `ticks` writes."""
+        """Bulk-inserts `RunRecord` rows into `runs` via PyArrow with zero `ticks` writes."""
         if not records:
             return 0
         cols = {
@@ -146,10 +146,10 @@ class RunStore:
         con = connect_db(self.db_path, read_only=False)
         try:
             con.execute("BEGIN TRANSACTION")
-            con.register("_tmp_v2_runs", tbl)
+            con.register("_tmp_runs", tbl)
             con.execute(
                 """
-                INSERT OR REPLACE INTO v2_runs (
+                INSERT OR REPLACE INTO runs (
                     run_id, cohort_id, generation, policy_hash, seed,
                     primary_metric, aux_metrics_json, steps, terminal_reason,
                     penultimate_state_json, action_hist_json, fn_call_counts_json,
@@ -160,10 +160,10 @@ class RunStore:
                     primary_metric, aux_metrics_json, steps, terminal_reason,
                     penultimate_state_json, action_hist_json, fn_call_counts_json,
                     entropy_collapse_step, action_bytes, step_byte_offsets
-                FROM _tmp_v2_runs
+                FROM _tmp_runs
                 """
             )
-            con.unregister("_tmp_v2_runs")
+            con.unregister("_tmp_runs")
             con.execute("COMMIT")
             return len(records)
         except Exception:
@@ -176,7 +176,7 @@ class RunStore:
             con.close()
 
     def get_run(self, run_id: str) -> RunRecord | None:
-        """Resolves `run_id` from ephemeral ring buffer first, then DuckDB `v2_runs`."""
+        """Resolves `run_id` from ephemeral ring buffer first, then DuckDB `runs`."""
         eph = self.get_ephemeral_run(run_id)
         if eph is not None:
             return eph
@@ -189,7 +189,7 @@ class RunStore:
                     steps, terminal_reason, penultimate_state_json,
                     action_hist_json, fn_call_counts_json, entropy_collapse_step,
                     action_bytes, step_byte_offsets
-                FROM v2_runs
+                FROM runs
                 WHERE run_id = ?
                 LIMIT 1
                 """,
@@ -228,7 +228,7 @@ class RunStore:
                     steps, terminal_reason, penultimate_state_json,
                     action_hist_json, fn_call_counts_json, entropy_collapse_step,
                     action_bytes, step_byte_offsets
-                FROM v2_runs
+                FROM runs
                 {where_sql}
                 ORDER BY seed ASC
                 LIMIT ?
@@ -240,7 +240,7 @@ class RunStore:
             con.close()
 
     def query_sql(self, sql: str, max_rows: int = 50) -> str:
-        """Executes a strictly validated read-only SQL query over `v2_runs` / views."""
+        """Executes a strictly validated read-only SQL query over `runs` / DuckDB tables."""
         err, clean, lead_kw = validate_readonly_sql(sql)
         if err is not None:
             return err
@@ -297,12 +297,12 @@ class RunStore:
         verdicts: list[dict[str, Any]],
         usage_summary: dict[str, Any],
     ) -> None:
-        """Persists O(1) per-generation synthesis telemetry into `v2_generations`."""
+        """Persists O(1) per-generation synthesis telemetry into `generations`."""
         con = connect_db(self.db_path, read_only=False)
         try:
             con.execute(
                 """
-                INSERT OR REPLACE INTO v2_generations (
+                INSERT OR REPLACE INTO generations (
                     gen_idx, mode, track, parent_hash, baseline_mean_primary,
                     target_cliff_id, strategic_brief, contract_code,
                     inner_iterations, inner_exit_reason, checkpoints_evaluated,
@@ -331,19 +331,19 @@ class RunStore:
             con.close()
 
     def format_recent_history(self, limit: int = 5) -> str:
-        """Formats recent `v2_generations` outcomes so Strategist & Coder avoid cross-generation amnesia."""
+        """Formats recent `generations` outcomes so Strategist & Coder avoid cross-generation amnesia."""
         lim = max(1, int(limit))
         con = connect_db(self.db_path, read_only=True)
         try:
             tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
-            if "v2_generations" not in tables:
+            if "generations" not in tables:
                 return ""
             rows = con.execute(
                 """
                 SELECT gen_idx, mode, track, baseline_mean_primary, inner_iterations,
                        inner_exit_reason, promoted, hot_updated, verdicts_json,
                        strategic_brief
-                FROM v2_generations
+                FROM generations
                 ORDER BY gen_idx DESC
                 LIMIT ?
                 """,
@@ -391,11 +391,11 @@ class RunStore:
         return "\n".join(lines)
 
     def clear_generation_iterations(self, gen_idx: int) -> None:
-        """Removes any prior `v2_iterations` rows for `gen_idx` before starting/restarting it."""
+        """Removes any prior `iterations` rows for `gen_idx` before starting/restarting it."""
         con = connect_db(self.db_path, read_only=False)
         try:
             con.execute(
-                "DELETE FROM v2_iterations WHERE gen_idx = ?",
+                "DELETE FROM iterations WHERE gen_idx = ?",
                 [int(gen_idx)],
             )
         finally:
@@ -426,13 +426,13 @@ class RunStore:
         auditor_verified_findings: list[dict[str, Any]],
         auditor_raw_text: str,
     ) -> None:
-        """Persists O(1) per-iteration Coder/Contract/Auditor telemetry into `v2_iterations`."""
+        """Persists O(1) per-iteration Coder/Contract/Auditor telemetry into `iterations`."""
         event_id = f"g{int(gen_idx)}_it{int(iteration)}"
         con = connect_db(self.db_path, read_only=False)
         try:
             con.execute(
                 """
-                INSERT OR REPLACE INTO v2_iterations (
+                INSERT OR REPLACE INTO iterations (
                     event_id, gen_idx, iteration, workspace_changed, turns_used,
                     policy_hash_before, policy_hash_after, hypotheses_json,
                     evidence_tools_json, tool_trace_json, coder_notes,

@@ -1,5 +1,5 @@
 """
-Domain-Agnostic Unsupervised Analytics for LOX v2 ("Hard Code Nothing").
+Domain-Agnostic Unsupervised Analytics for LOX ("Hard Code Nothing").
 Zero hardcoded game heuristics, monster/item names, or branch milestones.
 
 Implements:

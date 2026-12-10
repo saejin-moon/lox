@@ -1,5 +1,5 @@
 """
-Anytime-Valid Betting E-Process Gate for LOX v2 ("Hard Code Nothing").
+Anytime-Valid Betting E-Process Gate for LOX ("Hard Code Nothing").
 
 Implements an Online Newton Step (ONS) betting e-process (Waudby-Smith & Ramdas)
 over bounded paired seed payoffs:
@@ -278,7 +278,7 @@ def run_sequential_evalue_gate(
             break
         batch_idx += 1
 
-        inc_batch = harness_pool.evaluate_v2(
+        inc_batch = harness_pool.evaluate(
             policy_code=inc_pkg.policy_code,
             seeds=batch_seeds,
             skills=inc_pkg.skills,
@@ -286,7 +286,7 @@ def run_sequential_evalue_gate(
             cohort_id=f"egate_inc_b{batch_idx}",
             store_replay_bytes=store_replay_bytes,
         )
-        cand_batch = harness_pool.evaluate_v2(
+        cand_batch = harness_pool.evaluate(
             policy_code=cand_pkg.policy_code,
             seeds=batch_seeds,
             skills=cand_pkg.skills,

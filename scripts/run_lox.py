@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-LOX v2 CLI Entrypoint — 2.5-Role Synthesis + Parallel Tempering + Sequential E-Value Gate.
+LOX CLI Entrypoint — 2.5-Role Synthesis + Parallel Tempering + Sequential E-Value Gate.
 
 Usage example:
-  uv run python scripts/run_v2.py \
+  uv run python scripts/run_lox.py \
     --provider openrouter \
     --model z-ai/glm-5.3-flash:nitro \
     --workers 8 \
@@ -23,7 +23,7 @@ if _REPO_ROOT not in sys.path:
 
 from dotenv import load_dotenv
 
-from lox.author.roles_v2 import (
+from lox.author.roles import (
     ExecutionAuditor,
     LLMConfig,
     ProactiveStrategist,
@@ -33,9 +33,9 @@ from lox.db.schema import DEFAULT_DB_PATH, connect_db
 from lox.engine.archive import TemperingArchive
 from lox.engine.evalue_gate import PolicySnapshot
 from lox.engine.frontier_store import FrontierCheckpointStore
-from lox.engine.orchestrator_v2 import (
-    OrchestratorV2,
-    OrchestratorV2Config,
+from lox.engine.orchestrator import (
+    Orchestrator,
+    OrchestratorConfig,
     materialize_policy,
 )
 from lox.env.nethack.adapter import NetHackCheckpointAdapter
@@ -68,21 +68,23 @@ def _resolve_start_gen(
     con = connect_db(db_path, read_only=True)
     try:
         tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
-        if "v2_generations" in tables:
-            row = con.execute("SELECT MAX(gen_idx) FROM v2_generations").fetchone()
-            if row is not None and row[0] is not None:
-                return int(row[0]) + 1
-        if "v2_archive" in tables:
-            row_a = con.execute("SELECT MAX(generation) FROM v2_archive").fetchone()
-            if row_a is not None and row_a[0] is not None and int(row_a[0]) > 0:
-                return int(row_a[0]) + 1
+        for g_tbl in ("generations", "v2_generations"):
+            if g_tbl in tables:
+                row = con.execute(f"SELECT MAX(gen_idx) FROM {g_tbl}").fetchone()
+                if row is not None and row[0] is not None:
+                    return int(row[0]) + 1
+        for a_tbl in ("archive", "v2_archive"):
+            if a_tbl in tables:
+                row_a = con.execute(f"SELECT MAX(generation) FROM {a_tbl}").fetchone()
+                if row_a is not None and row_a[0] is not None and int(row_a[0]) > 0:
+                    return int(row_a[0]) + 1
         return 1
     finally:
         con.close()
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Run LOX v2 synthesis campaign.")
+    p = argparse.ArgumentParser(description="Run LOX synthesis campaign.")
     p.add_argument("--db-path", default=DEFAULT_DB_PATH, help="DuckDB path.")
     p.add_argument(
         "--workspace-dir",
@@ -97,7 +99,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--fresh-archive",
         action="store_true",
-        help="Ignore existing v2_archive rows and seed fresh from workspace/starter.",
+        help="Ignore existing archive rows and seed fresh from workspace/starter.",
     )
     p.add_argument("--provider", default="openrouter", help="LLM provider.")
     p.add_argument(
@@ -218,7 +220,7 @@ def main(argv: list[str] | None = None) -> int:
         routing=args.routing,
     )
 
-    cfg = OrchestratorV2Config(
+    cfg = OrchestratorConfig(
         max_inner_iters=int(args.max_inner_iters),
         base_seeds_n=int(args.base_seeds),
         dev_seeds_n=int(args.dev_seeds),
@@ -236,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
     start_gen = _resolve_start_gen(
         args.db_path, args.start_gen, bool(args.fresh_archive)
     )
-    ui.info(f"[v2 launch] start_gen={start_gen} (generations={int(args.generations)})")
+    ui.info(f"[lox launch] start_gen={start_gen} (generations={int(args.generations)})")
 
     eval_pool = PersistentEvalPool(
         workers=max(1, int(args.workers)),
@@ -247,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
         role=str(args.role), max_steps=int(args.max_steps)
     )
     try:
-        orch = OrchestratorV2(
+        orch = Orchestrator(
             archive=archive,
             run_store=run_store,
             eval_pool=eval_pool,
@@ -265,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         promoted_cnt = sum(1 for s in summaries if s.promoted)
         ui.info(
-            f"[v2 campaign complete] gens={len(summaries)} promoted={promoted_cnt} "
+            f"[lox campaign complete] gens={len(summaries)} promoted={promoted_cnt} "
             f"cold_trunk={archive.cold_trunk.policy_hash[:10]} "
             f"primary={archive.cold_trunk.primary_metric:.3f} "
             f"loc={archive.cold_trunk.total_loc}"

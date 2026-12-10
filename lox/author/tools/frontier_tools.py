@@ -1,5 +1,5 @@
 """
-Bounded Agent Tool Surface for Frontier Checkpoints & Paired Counterfactual Branching (PR 5).
+Bounded Agent Tool Surface for Frontier Checkpoints & Paired Counterfactual Branching.
 
 Exposes three domain-agnostic tools for the inner loop (`DiagnosticianCoder`,
 `ExecutionAuditor`, and read-only inspection for `ProactiveStrategist`):
@@ -19,7 +19,7 @@ from collections.abc import Callable
 from typing import Any
 
 from lox.author.parsing import safe_as_int
-from lox.author.tools_v2 import WorkspaceTools, render_trace_window
+from lox.author.workspace_tools import WorkspaceTools, render_trace_window
 from lox.core.checkpoints import decompress_blob
 from lox.core.records import RunRecord, compute_policy_hash, pack_step_offsets
 from lox.engine.counterfactual import run_paired_counterfactuals

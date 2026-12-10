@@ -1,4 +1,4 @@
-"""Core v2 data structures: lean episode records and adapter-agnostic checkpoints."""
+"""Core data structures: lean episode records and adapter-agnostic checkpoints."""
 
 from __future__ import annotations
 

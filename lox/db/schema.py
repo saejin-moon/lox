@@ -1,10 +1,11 @@
 """
-Lean LOX v2 DuckDB Schema ("Hard Code Nothing").
+Lean LOX DuckDB Schema ("Hard Code Nothing").
 
-Stores ONLY lean v2 telemetry + verified external knowledge:
-- `v2_runs`: O(1) per-episode summaries + compact C replay `action_bytes` & `step_byte_offsets` (ZERO `ticks` table bloat)
-- `v2_archive`: Parallel Tempering Archive (`cold_trunk`, `hot_replica`, diverse `frontier_*` slots)
+Stores ONLY lean episode telemetry + verified external knowledge:
+- `runs`: O(1) per-episode summaries + compact C replay `action_bytes` & `step_byte_offsets` (ZERO `ticks` table bloat)
+- `archive`: Parallel Tempering Archive (`cold_trunk`, `hot_replica`, diverse `frontier_*` slots)
 - `frontier_checkpoints`: Adapter-agnostic verified checkpoints (`source='self'` & `source='reference'`)
+- `generations` & `iterations`: Per-generation / per-iteration synthesis telemetry & token spend
 - `expert_runs` & `expert_ticks`: Real ingested human/ttyrec NetHack runs (read-only strategy reference)
 - `llm_cost_rates`: Optional provider token cost table
 """
@@ -89,7 +90,7 @@ def connect_db(
 
 
 SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS v2_runs (
+CREATE TABLE IF NOT EXISTS runs (
     run_id VARCHAR PRIMARY KEY,
     cohort_id VARCHAR DEFAULT '',
     generation INTEGER DEFAULT 0,
@@ -108,7 +109,7 @@ CREATE TABLE IF NOT EXISTS v2_runs (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE TABLE IF NOT EXISTS v2_archive (
+CREATE TABLE IF NOT EXISTS archive (
     slot_key VARCHAR PRIMARY KEY,
     policy_hash VARCHAR,
     policy_code TEXT,
@@ -145,7 +146,7 @@ CREATE TABLE IF NOT EXISTS frontier_checkpoints (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE TABLE IF NOT EXISTS v2_generations (
+CREATE TABLE IF NOT EXISTS generations (
     gen_idx INTEGER PRIMARY KEY,
     mode VARCHAR NOT NULL,
     track VARCHAR NOT NULL,
@@ -164,7 +165,7 @@ CREATE TABLE IF NOT EXISTS v2_generations (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE TABLE IF NOT EXISTS v2_iterations (
+CREATE TABLE IF NOT EXISTS iterations (
     event_id VARCHAR PRIMARY KEY,
     gen_idx INTEGER NOT NULL,
     iteration INTEGER NOT NULL,
@@ -243,8 +244,16 @@ CREATE TABLE IF NOT EXISTS llm_cost_rates (
 """
 
 
+_LEGACY_TABLE_RENAMES: tuple[tuple[str, str], ...] = (
+    ("v2_runs", "runs"),
+    ("v2_archive", "archive"),
+    ("v2_generations", "generations"),
+    ("v2_iterations", "iterations"),
+)
+
+
 def init_db(db_path: str = DEFAULT_DB_PATH) -> duckdb.DuckDBPyConnection:
-    """Initializes the lean LOX v2 DuckDB database (idempotent, process-cached)."""
+    """Initializes the lean LOX DuckDB database (idempotent, process-cached)."""
     abs_path = os.path.abspath(db_path)
     if is_db_initialized(abs_path):
         return connect_db(db_path, read_only=False)
@@ -253,13 +262,19 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> duckdb.DuckDBPyConnection:
         if is_db_initialized(abs_path):
             return connect_db(db_path, read_only=False)
         con = connect_db(db_path, read_only=False)
+        existing_tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
+        for old_tbl, new_tbl in _LEGACY_TABLE_RENAMES:
+            if old_tbl in existing_tables and new_tbl not in existing_tables:
+                con.execute(f"ALTER TABLE {old_tbl} RENAME TO {new_tbl}")
+                existing_tables.discard(old_tbl)
+                existing_tables.add(new_tbl)
         con.execute(SCHEMA_SQL)
         try:
             con.execute(
-                "ALTER TABLE v2_archive ADD COLUMN IF NOT EXISTS promotions_since_purify INTEGER DEFAULT 0"
+                "ALTER TABLE archive ADD COLUMN IF NOT EXISTS promotions_since_purify INTEGER DEFAULT 0"
             )
         except Exception as exc:
-            _LOG.warning("v2_archive migration warning: %s", exc)
+            _LOG.warning("archive migration warning: %s", exc)
         sig = _db_file_sig(abs_path)
         if sig is not None:
             _INITIALIZED_DBS[abs_path] = sig
@@ -312,12 +327,12 @@ def get_schema_markdown(db_path: str | None = None) -> str:
 
     return "\n".join(
         [
-            "### LOX v2 DuckDB Schema (`query_runs_sql`)",
-            f"- `v2_runs`: {_fmt_cols('v2_runs', {'action_bytes', 'step_byte_offsets'})}.",
-            f"- `v2_archive`: {_fmt_cols('v2_archive', {'policy_code', 'skills_json'})}.",
+            "### LOX DuckDB Schema (`query_runs_sql`)",
+            f"- `runs`: {_fmt_cols('runs', {'action_bytes', 'step_byte_offsets'})}.",
+            f"- `archive`: {_fmt_cols('archive', {'policy_code', 'skills_json'})}.",
             f"- `frontier_checkpoints`: {_fmt_cols('frontier_checkpoints', {'blob', 'warmup_offsets_json'})}.",
-            f"- `v2_generations`: {_fmt_cols('v2_generations', {'contract_code'})}.",
-            f"- `v2_iterations`: {_fmt_cols('v2_iterations', {'tool_trace_json', 'auditor_raw_text'})}.",
+            f"- `generations`: {_fmt_cols('generations', {'contract_code'})}.",
+            f"- `iterations`: {_fmt_cols('iterations', {'tool_trace_json', 'auditor_raw_text'})}.",
             f"- `expert_runs`: {_fmt_cols('expert_runs')}.",
             f"- `expert_ticks`: {_fmt_cols('expert_ticks')}.",
         ]

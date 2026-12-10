@@ -181,7 +181,7 @@ class Policy:
     assert act3 is not None
 
 
-def test_v3_tracer_primitive_fastpath_and_leaf_subfunction_attribution():
+def test_tracer_primitive_fastpath_and_leaf_subfunction_attribution():
     """Verifies qualified skill tracing, None-returning invocation counts, and leaf subfunction attribution."""
     from lox.lang.compiler import compile_policy_package
 

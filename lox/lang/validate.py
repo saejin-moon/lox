@@ -1,5 +1,5 @@
 """
-Fast Mechanical Validation Layer for LOX v2 (`ruff` + Minimal Sandbox + API/Except Checks + 200-Step Smoke Test).
+Fast Mechanical Validation Layer for LOX (`ruff` + Minimal Sandbox + API/Except Checks + 200-Step Smoke Test).
 Supports both fast single-file edit checks (`validate_file_fast`) and full workspace validation
 (`validate_workspace`) so multi-file refactors don't fail mid-edit on transient cross-file lint.
 """

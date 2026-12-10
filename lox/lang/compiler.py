@@ -811,7 +811,7 @@ class PolicyRunner:
     def observe_only(self, state: Any) -> None:
         """
         Synchronizes internal policy state/memory caches on `state` WITHOUT emitting
-        an action or calling `step(state)`/`run(state)`. Used by PR 5 counterfactual
+        an action or calling `step(state)`/`run(state)`. Used by counterfactual
         warm-up restoration so reference prefixes never trigger action logic.
         """
         self.tracer.loop_ticks = 0

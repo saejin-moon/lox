@@ -1,5 +1,5 @@
 """
-LOX v2 Agent Tool Surface ("Hard Code Nothing").
+LOX Agent Tool Surface ("Hard Code Nothing").
 Provides:
 - Whole-file & exact-diff workspace editing (`list_files`, `read_file`, `edit_file`,
   `write_file`, `delete_file`, `grep_code`) backed by `validate_workspace` (`ruff` + sandbox + smoke).
@@ -41,7 +41,7 @@ from lox.lang.compiler import (
 )
 from lox.lang.instrument import ExecutionTracer, PolicyInstrumentTransformer
 from lox.lang.sandbox import validate_python_code
-from lox.lang.validate_v2 import (
+from lox.lang.validate import (
     ValidationResult,
     validate_file_fast,
     validate_workspace,
@@ -468,7 +468,7 @@ def run_sandboxed_slice_code(
 
 class WorkspaceTools:
     """
-    Shared v2 tool surface for `ProactiveStrategist`, `DiagnosticianCoder`, and
+    Shared tool surface for `ProactiveStrategist`, `DiagnosticianCoder`, and
     `ExecutionAuditor`. All workspace edits are exact/whole-file and mechanically
     validated with `validate_workspace` (`ruff` + sandbox + 200-step smoke test).
     """
@@ -815,7 +815,7 @@ class WorkspaceTools:
         seeds = [base_offset + i for i in range(max(1, int(n_seeds)))]
         cohort_id = f"{seed_set}_g{int(gen_idx)}_{p_hash[:8]}"
 
-        records = self.eval_pool.evaluate_v2(
+        records = self.eval_pool.evaluate(
             policy_code=pol_code,
             seeds=seeds,
             skills=skills,

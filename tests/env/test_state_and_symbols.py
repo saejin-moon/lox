@@ -298,8 +298,8 @@ def test_gamestate_cursed_bug_traps_menu_and_guarded_range():
         pass
 
 
-def test_v3_gamestate_hotpath_caches_and_trap_mask_parity():
-    """Verifies Component 5 cached GameState slots, WorldMemory._cached_floor, cached trap_mask/is_trap, and stairs_down_positions."""
+def test_gamestate_hotpath_caches_and_trap_mask_parity():
+    """Verifies cached GameState slots, WorldMemory._cached_floor, cached trap_mask/is_trap, and stairs_down_positions."""
     from lox.env.state import _IS_TRAP_LUT
 
     h = NetHackHarness(max_steps=40)

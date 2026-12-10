@@ -1,5 +1,5 @@
 """
-LOX v2 Campaign Orchestrator ("Hard Code Nothing").
+LOX Campaign Orchestrator ("Hard Code Nothing").
 
 Implements the 2.5-Role Synthesis Loop + Parallel Tempering Archive + Anytime-Valid
 Sequential E-Value Outer Gate:
@@ -28,7 +28,7 @@ from lox.analytics.unsupervised import (
     build_transition_dag,
     compute_hazard_cliffs,
 )
-from lox.author.roles_v2 import (
+from lox.author.roles import (
     AuditFinding,
     DiagnosticianCoderSession,
     ExecutionAuditor,
@@ -46,7 +46,7 @@ from lox.author.tools.frontier_tools import (
     FRONTIER_READ_TOOL_SPECS,
     FrontierToolSurface,
 )
-from lox.author.tools_v2 import WorkspaceTools
+from lox.author.workspace_tools import WorkspaceTools
 from lox.core.records import RunRecord, compute_policy_hash
 from lox.datasets.wiki import DEFAULT_WIKI_DB
 from lox.db.run_store import RunStore
@@ -62,7 +62,7 @@ from lox.engine.frontier_store import FrontierCheckpointStore
 from lox.env.base import CheckpointAdapter, EnvHarness
 from lox.env.nethack.adapter import NetHackCheckpointAdapter
 from lox.lang.bundle import write_skills_dir
-from lox.lang.validate_v2 import validate_workspace
+from lox.lang.validate import validate_workspace
 from lox.runner.pool import PersistentEvalPool
 from lox.ui.console import ui
 
@@ -164,8 +164,8 @@ def select_top_checkpoints(
 
 
 @dataclass(frozen=True)
-class OrchestratorV2Config:
-    """Runtime hyperparameters for `OrchestratorV2`."""
+class OrchestratorConfig:
+    """Runtime hyperparameters for `Orchestrator`."""
 
     max_inner_iters: int = 16
     base_seeds_n: int = 64
@@ -191,7 +191,7 @@ class OrchestratorV2Config:
 
 @dataclass(frozen=True)
 class GenerationSummary:
-    """Structured telemetry summary emitted at the end of each v2 generation."""
+    """Structured telemetry summary emitted at the end of each generation."""
 
     gen_idx: int
     mode: GateMode
@@ -212,9 +212,9 @@ class GenerationSummary:
     gens_since_promotion: int = 0
 
 
-class OrchestratorV2:
+class Orchestrator:
     """
-    End-to-end LOX v2 Synthesis Orchestrator combining:
+    End-to-end LOX Synthesis Orchestrator combining:
     - Parallel Tempering Archive (`cold_trunk`, `hot_replica`, diverse `frontier_archive`)
     - Unsupervised Analytics (`HazardCliff`, `TransitionDAG`)
     - 2.5-Role Loop (`ProactiveStrategist`, `DiagnosticianCoderSession`, `ExecutionAuditor`)
@@ -231,7 +231,7 @@ class OrchestratorV2:
         auditor: ExecutionAuditor,
         coder_llm_fn: LLMCallable,
         workspace_dir: Path | str,
-        config: OrchestratorV2Config | None = None,
+        config: OrchestratorConfig | None = None,
         frontier_store: FrontierCheckpointStore | None = None,
         checkpoint_adapter: CheckpointAdapter | None = None,
         harness_factory: Callable[[], EnvHarness] | None = None,
@@ -252,7 +252,7 @@ class OrchestratorV2:
         self.auditor = auditor
         self.coder_llm_fn = coder_llm_fn
         self.workspace_dir = Path(workspace_dir).resolve()
-        self.config = config or OrchestratorV2Config()
+        self.config = config or OrchestratorConfig()
         self.frontier_store = frontier_store
         self.checkpoint_adapter = checkpoint_adapter
         self.harness_factory = harness_factory
@@ -311,7 +311,7 @@ class OrchestratorV2:
         self,
         *,
         gen_idx: int,
-        cfg: OrchestratorV2Config,
+        cfg: OrchestratorConfig,
         mode: GateMode,
         track: TrackKind,
         parent_policy: Any,
@@ -319,11 +319,11 @@ class OrchestratorV2:
         ledger: UsageLedger,
     ) -> GenerationSummary:
 
-        # Clear any stale `v2_iterations` rows left over from an interrupted run of `gen_idx`
+        # Clear any stale `iterations` rows left over from an interrupted run of `gen_idx`
         self.run_store.clear_generation_iterations(gen_idx)
 
         ui.info(
-            f"[v2 gen={gen_idx}] mode={mode} track={track} "
+            f"[lox gen={gen_idx}] mode={mode} track={track} "
             f"parent={parent_policy.policy_hash[:10]} "
             f"(cold={self.archive.cold_trunk.primary_metric:.3f}, "
             f"hot={self.archive.hot_replica.primary_metric:.3f}, "
@@ -332,8 +332,8 @@ class OrchestratorV2:
 
         # 1. Baseline cohort (full horizon, zero `ticks` writes) + unsupervised analytics
         base_seed_list = dev_seeds(gen_idx, n=cfg.base_seeds_n)
-        base_cohort_id = f"v2_base_g{gen_idx}_{parent_policy.policy_hash[:8]}"
-        base_runs = self.eval_pool.evaluate_v2(
+        base_cohort_id = f"base_g{gen_idx}_{parent_policy.policy_hash[:8]}"
+        base_runs = self.eval_pool.evaluate(
             policy_code=parent_policy.policy_code,
             seeds=base_seed_list,
             skills=parent_policy.skills,
@@ -603,8 +603,8 @@ class OrchestratorV2:
             cand_hash = compute_policy_hash(cand_code, cand_skills)
             tools.register_policy_source(cand_code, cand_skills)
 
-            dev_cohort_id = f"v2_dev_g{gen_idx}_it{it}_{cand_hash[:8]}"
-            dev_runs = self.eval_pool.evaluate_v2(
+            dev_cohort_id = f"dev_g{gen_idx}_it{it}_{cand_hash[:8]}"
+            dev_runs = self.eval_pool.evaluate(
                 policy_code=cand_code,
                 seeds=dev_seed_list,
                 skills=cand_skills,
@@ -910,7 +910,7 @@ class OrchestratorV2:
             summary = self.run_generation(g)
             summaries.append(summary)
             ui.info(
-                f"[v2 gen={g} done] promoted={summary.promoted} hot_updated={summary.hot_updated} "
+                f"[lox gen={g} done] promoted={summary.promoted} hot_updated={summary.hot_updated} "
                 f"exit={summary.inner_exit_reason} cold={summary.cold_trunk_primary:.3f} "
                 f"verdicts={summary.verdicts}"
             )
@@ -955,8 +955,8 @@ class OrchestratorV2:
 
 __all__ = [
     "GenerationSummary",
-    "OrchestratorV2",
-    "OrchestratorV2Config",
+    "Orchestrator",
+    "OrchestratorConfig",
     "dev_seeds",
     "materialize_policy",
     "select_top_checkpoints",

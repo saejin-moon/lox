@@ -1,5 +1,5 @@
 """
-System prompts and slim OpenAI tool schemas for the LOX v2 2.5-role synthesis loop
+System prompts and slim OpenAI tool schemas for the LOX 2.5-role synthesis loop
 ("Hard Code Nothing"):
 - Role 1: `ProactiveStrategist` (called once per generation, terminal `submit_contract`)
 - Role 2: `DiagnosticianCoder` (continuous inner-loop workspace session with
@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
-LOX_V2_POLICY_API_BRIEF = """\
+LOX_POLICY_API_BRIEF = """\
 Policy API & Runtime Facts (Python 3.11+, sandboxed, zero-heuristic harness):
 - Entrypoint: `policy.py` (`class Policy` with `step(self, state)` or generator `run(self, state)`, plus optional `observe_only(self, state)` warm-up hook). You may keep a single-file `policy.py` or organize into `skills/<mod>.py` / `skills/<domain>/<mod>.py` (max depth 2; all non-`__init__.py` skill files load automatically in dependency order; **`skills/**/__init__.py` is ignored—never edit it**).
 - Actions (`from lox.env.actions import Action, key, seq, repeat, extcmd, DIR_DELTAS`):
@@ -34,9 +34,9 @@ Policy API & Runtime Facts (Python 3.11+, sandboxed, zero-heuristic harness):
 """
 
 STRATEGIST_SYSTEM_PROMPT = f"""\
-You are the **Proactive Strategist** for LOX v2. Called ONCE per generation to diagnose the highest-leverage structural bottleneck and emit an executable acceptance contract.
+You are the **Proactive Strategist** for LOX. Called ONCE per generation to diagnose the highest-leverage structural bottleneck and emit an executable acceptance contract.
 
-{LOX_V2_POLICY_API_BRIEF}
+{LOX_POLICY_API_BRIEF}
 
 Outer Gate Reality:
 - At the end of this generation, top inner checkpoints are evaluated on strictly unseen paired seeds from `step = 0` by an anytime-valid sequential E-value gate measuring **`primary_metric`** with zero exceptions (`PURIFY` tests non-inferiority + `>= 20%` LOC reduction).
@@ -57,9 +57,9 @@ Workflow:
 """
 
 CODER_SYSTEM_PROMPT = f"""\
-You are the **Diagnostician-Coder** for LOX v2. You own root-cause diagnosis, implementation, refactoring, and verification.
+You are the **Diagnostician-Coder** for LOX. You own root-cause diagnosis, implementation, refactoring, and verification.
 
-{LOX_V2_POLICY_API_BRIEF}
+{LOX_POLICY_API_BRIEF}
 
 Outer Gate & Architecture Freedom:
 - Final promotion is decided on strictly unseen paired seeds from `step = 0` on **`primary_metric`** with zero exceptions (or non-inferiority + `>= 20%` LOC cut in `PURIFY` mode).
@@ -74,7 +74,7 @@ Workflow:
 """
 
 AUDITOR_SYSTEM_PROMPT = """\
-You are the **Execution Auditor** (0.5 role) for LOX v2. Verify whether `dev_runs` exhibit a systemic runtime defect affecting `>= 5%` of runs.
+You are the **Execution Auditor** (0.5 role) for LOX. Verify whether `dev_runs` exhibit a systemic runtime defect affecting `>= 5%` of runs.
 
 Rules:
 1. **Collapse-Aware Default-to-PASS**: When `contract_score.passed` is `True` AND exceptions are 0 AND entropy collapses did not spike relative to baseline, call `submit_audit(findings=[])` immediately without extra tool calls. If exceptions occurred OR collapses spiked OR the contract did not pass, inspect worst/regressed runs before deciding.
@@ -216,7 +216,7 @@ _TOOL_AUDIT_BELIEF = _fn_spec(
 
 _TOOL_QUERY_RUNS_SQL = _fn_spec(
     "query_runs_sql",
-    "Read-only SELECT SQL over v2_runs, v2_archive, v2_generations, v2_iterations, frontier_checkpoints, expert_runs.",
+    "Read-only SELECT SQL over runs, archive, generations, iterations, frontier_checkpoints, expert_runs.",
     {"sql": {"type": "string", "description": "SELECT query."}},
     ["sql"],
 )
@@ -339,7 +339,7 @@ __all__ = [
     "AUDITOR_TOOL_SPECS",
     "CODER_SYSTEM_PROMPT",
     "CODER_TOOL_SPECS",
-    "LOX_V2_POLICY_API_BRIEF",
+    "LOX_POLICY_API_BRIEF",
     "STRATEGIST_SYSTEM_PROMPT",
     "STRATEGIST_TOOL_SPECS",
 ]

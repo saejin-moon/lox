@@ -1,4 +1,4 @@
-"""Domain-agnostic unsupervised analytics for LOX v2 ("Hard Code Nothing")."""
+"""Domain-agnostic unsupervised analytics for LOX ("Hard Code Nothing")."""
 
 from lox.analytics.unsupervised import (
     HazardCliff,

@@ -1,4 +1,4 @@
-"""Comprehensive unit & adversarial regression tests for PR 1 (Phase 0 Cleanup & Env Fixes)."""
+"""Unit & adversarial regression tests for core environment, symbols, and worker pool."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import nle.nethack as nh
 import numpy as np
 import pytest
 
-from lox.author.tools_v2 import WorkspaceTools
+from lox.author.workspace_tools import WorkspaceTools
 from lox.datasets.download_experts import ingest_expert_runs_into_duckdb
 from lox.datasets.symbols import SYMBOL_REGISTRY
 from lox.db.run_store import RunStore
@@ -225,11 +225,11 @@ class Policy:
 """
     pool = PersistentEvalPool(workers=1, max_steps=10)
     try:
-        runs = pool.evaluate_v2(
+        runs = pool.evaluate(
             policy_code=pol_np_dc,
             seeds=[11, 12],
             max_steps=10,
-            cohort_id="pr1_np_worker",
+            cohort_id="np_worker_test",
         )
         assert len(runs) == 2
         assert all(r.terminal_reason != "exception" for r in runs)
@@ -239,7 +239,7 @@ class Policy:
 
 def test_workspace_tools_skill_write_and_validate(tmp_path) -> None:
     """Verifies WorkspaceTools edits & smoke-validates multi-file packages cleanly."""
-    db_p = str(tmp_path / "pr1_tools.duckdb")
+    db_p = str(tmp_path / "tools_ws.duckdb")
     ws_dir = tmp_path / "ws"
     ws_dir.mkdir(parents=True, exist_ok=True)
     (ws_dir / "policy.py").write_text(

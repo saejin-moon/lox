@@ -1,5 +1,5 @@
 """
-Thin re-export facade for LOX's sandbox, contracts checker, and v2 workspace validator.
+Thin re-export facade for LOX's sandbox, contracts checker, and workspace validator.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from lox.lang.sandbox import (
     smart_dedent,
     validate_python_code,
 )
-from lox.lang.validate_v2 import ValidationResult, validate_workspace
+from lox.lang.validate import ValidationResult, validate_workspace
 
 __all__ = [
     "ALLOWED_DUNDERS",

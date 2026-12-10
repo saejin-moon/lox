@@ -1,4 +1,4 @@
-"""Unit, boundary, and adversarial tests for PR 2 (Lean Storage, Replay Tools, & `validate_workspace`)."""
+"""Unit, boundary, and adversarial tests for lean storage, replay tools, and `validate_workspace`."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from lox.author.tools_v2 import WorkspaceTools, render_trace_window
+from lox.author.workspace_tools import WorkspaceTools, render_trace_window
 from lox.core.records import (
     RunRecord,
     compute_policy_hash,
@@ -21,7 +21,7 @@ from lox.env.harness import NetHackHarness
 from lox.env.nethack.adapter import NetHackAdapter
 from lox.lang.bundle import write_skills_dir
 from lox.lang.starter import build_clean_option_a_starter
-from lox.lang.validate_v2 import validate_workspace
+from lox.lang.validate import validate_workspace
 from lox.runner.pool import PersistentEvalPool
 
 
@@ -125,9 +125,9 @@ def test_exact_replay_bytes_parity() -> None:
         h_rep.close()
 
 
-def test_run_store_and_evaluate_v2_zero_ticks_writes(tmp_path: Path) -> None:
-    """evaluate_v2 + RunStore persist O(1) RunRecords into v2_runs with 0 rows written to ticks."""
-    db_path = str(tmp_path / "v2_store.duckdb")
+def test_run_store_and_evaluate_zero_ticks_writes(tmp_path: Path) -> None:
+    """evaluate + RunStore persist O(1) RunRecords into runs with 0 rows written to ticks."""
+    db_path = str(tmp_path / "store.duckdb")
     store = RunStore(db_path=db_path, ephemeral_capacity=8)
     pol = """from lox.env.actions import Action
 
@@ -137,7 +137,7 @@ class Policy:
 """
     pool = PersistentEvalPool(workers=1, max_steps=60)
     try:
-        records = pool.evaluate_v2(
+        records = pool.evaluate(
             policy_code=pol,
             seeds=[0, 1, 2],
             max_steps=60,
@@ -156,16 +156,16 @@ class Policy:
     saved = store.save_cohort(records, cohort_id="dev_g1", generation=1)
     assert saved == 3
 
-    # Verify legacy `ticks` table does not exist in v2 and v2_runs holds 3 rows
+    # Verify legacy `ticks` table does not exist and `runs` holds 3 rows
     con = connect_db(db_path, read_only=True)
     try:
         tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
-        n_v2_row = con.execute("SELECT COUNT(*) FROM v2_runs").fetchone()
-        n_v2 = int(n_v2_row[0]) if n_v2_row is not None else 0
+        n_runs_row = con.execute("SELECT COUNT(*) FROM runs").fetchone()
+        n_runs = int(n_runs_row[0]) if n_runs_row is not None else 0
     finally:
         con.close()
     assert "ticks" not in tables
-    assert n_v2 == 3
+    assert n_runs == 3
 
     # Seed == 0 round-trip integrity
     loaded0 = store.get_run(records[0].run_id)
@@ -189,10 +189,10 @@ class Policy:
 
     # SQL guard blocks mutations and permits read-only SELECT
     assert (
-        "only read-only" in store.query_sql("DELETE FROM v2_runs").lower()
-        or "error" in store.query_sql("DELETE FROM v2_runs").lower()
+        "only read-only" in store.query_sql("DELETE FROM runs").lower()
+        or "error" in store.query_sql("DELETE FROM runs").lower()
     )
-    sql_out = store.query_sql("SELECT COUNT(*) AS n FROM v2_runs")
+    sql_out = store.query_sql("SELECT COUNT(*) AS n FROM runs")
     assert "3" in sql_out
 
 
@@ -259,7 +259,7 @@ def pick_step(state):
     (ws / "skills").mkdir()
     (ws / "skills" / "nav.py").write_text(nav_sk, encoding="utf-8")
 
-    db_path = str(tmp_path / "tools_v2.duckdb")
+    db_path = str(tmp_path / "tools_test.duckdb")
     store = RunStore(db_path=db_path)
 
     # Seed one real expert row + one legacy synthetic row to verify filtering
@@ -301,14 +301,14 @@ def pick_step(state):
         )
         assert ok_edit.ok is True, ok_edit.format_summary()
 
-        # Side-by-side module_v2 write & safe delete (refuses deleting policy.py)
+        # Side-by-side replacement module write & safe delete (refuses deleting policy.py)
         w_res = tools.write_file(
-            "skills/nav_v2.py",
-            "from lox.env.actions import Action\n\ndef pick_v2(state):\n    return Action.SEARCH\n",
+            "skills/nav_alt.py",
+            "from lox.env.actions import Action\n\ndef pick_alt(state):\n    return Action.SEARCH\n",
         )
         assert w_res.ok is True, w_res.format_summary()
         assert tools.delete_file("policy.py").ok is False
-        assert tools.delete_file("skills/nav_v2.py").ok is True
+        assert tools.delete_file("skills/nav_alt.py").ok is True
 
         # Full-horizon dev cohort -> RunRecord + zero ticks writes
         report = tools.run_dev_cohort(n_seeds=2, max_steps=100, gen_idx=1)

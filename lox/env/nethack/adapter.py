@@ -120,9 +120,9 @@ class NetHackAdapter(BenchmarkAdapter):
         }
 
     def get_api_docs(self) -> str:
-        from lox.author.prompts_v2 import LOX_V2_POLICY_API_BRIEF
+        from lox.author.prompts import LOX_POLICY_API_BRIEF
 
-        return LOX_V2_POLICY_API_BRIEF
+        return LOX_POLICY_API_BRIEF
 
     def search_knowledge_base(self, query: str, top_k: int = 3) -> str:
         return self.wiki_engine.query(query, top_k=top_k)

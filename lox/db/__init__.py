@@ -1,4 +1,4 @@
-"""LOX v2 DuckDB Storage Package (`v2_runs`, `v2_archive`, `frontier_checkpoints`, `expert_runs`)."""
+"""LOX DuckDB Storage Package (`runs`, `archive`, `frontier_checkpoints`, `expert_runs`)."""
 
 from __future__ import annotations
 

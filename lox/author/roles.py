@@ -1,5 +1,5 @@
 """
-LOX v2 2.5-Role Synthesis Agents, Sandboxed Acceptance Contracts, Mechanical
+LOX 2.5-Role Synthesis Agents, Sandboxed Acceptance Contracts, Mechanical
 Differential Diagnosis Gate, and Mechanical Execution Witness Filter
 ("Hard Code Nothing").
 """
@@ -32,7 +32,7 @@ from lox.author.llm_client import (
     resolve_api_key,
 )
 from lox.author.parsing import parse_tool_args, safe_as_int
-from lox.author.prompts_v2 import (
+from lox.author.prompts import (
     AUDITOR_SYSTEM_PROMPT,
     AUDITOR_TOOL_SPECS,
     CODER_SYSTEM_PROMPT,
@@ -40,7 +40,7 @@ from lox.author.prompts_v2 import (
     STRATEGIST_SYSTEM_PROMPT,
     STRATEGIST_TOOL_SPECS,
 )
-from lox.author.tools_v2 import WorkspaceTools
+from lox.author.workspace_tools import WorkspaceTools
 from lox.core.records import RunRecord, compute_policy_hash
 from lox.engine.archive import ArchivedPolicy
 from lox.engine.evalue_gate import GateMode, PolicySnapshot
@@ -53,7 +53,7 @@ from lox.lang.compiler import (
 )
 from lox.lang.instrument import ExecutionTracer, PolicyInstrumentTransformer
 from lox.lang.sandbox import validate_python_code
-from lox.lang.validate_v2 import ValidationResult
+from lox.lang.validate import ValidationResult
 from lox.ui.console import ui
 
 _LOG = logging.getLogger(__name__)

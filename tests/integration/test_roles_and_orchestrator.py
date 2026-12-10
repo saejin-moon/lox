@@ -1,11 +1,11 @@
 """
-PR 4 Integration & Adversarial Tests:
+Roles & Orchestrator Integration and Adversarial Tests:
 - Parallel Tempering Archive (`cold_trunk`, `hot_replica`, diverse `frontier_archive`, DuckDB persistence)
 - Sandboxed Acceptance Contract validation & execution (security + boundary tests)
 - Mechanical Differential Diagnosis Gate in `DiagnosticianCoderSession`
 - Mechanical Execution Witness Filter + Default-to-PASS / SATISFIED exit override
 - `select_top_checkpoints` peak selection
-- End-to-End `OrchestratorV2` across `CAPABILITY`, `HOT` valley survival, `PURIFY`, and live NLE (zero `ticks` writes)
+- End-to-End `Orchestrator` across `CAPABILITY`, `HOT` valley survival, `PURIFY`, and live NLE (zero `ticks` writes)
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from lox.author.roles_v2 import (
+from lox.author.roles import (
     DEFAULT_CAPABILITY_CONTRACT_CODE,
     AuditFinding,
     ContractScore,
@@ -30,15 +30,15 @@ from lox.author.roles_v2 import (
     filter_by_execution_witness,
     validate_contract_callable,
 )
-from lox.author.tools_v2 import WorkspaceTools
+from lox.author.workspace_tools import WorkspaceTools
 from lox.core.records import RunRecord, compute_policy_hash, pack_step_offsets
 from lox.db.run_store import RunStore
 from lox.db.schema import connect_db
 from lox.engine.archive import TemperingArchive
 from lox.engine.evalue_gate import EValueVerdict, PolicySnapshot
-from lox.engine.orchestrator_v2 import (
-    OrchestratorV2,
-    OrchestratorV2Config,
+from lox.engine.orchestrator import (
+    Orchestrator,
+    OrchestratorConfig,
     materialize_policy,
     select_top_checkpoints,
 )
@@ -126,7 +126,7 @@ class _SyntheticEvalPool:
     def __init__(self, score_fn: Any) -> None:
         self.score_fn = score_fn
 
-    def evaluate_v2(
+    def evaluate(
         self,
         policy_code: str,
         seeds: list[int],
@@ -543,11 +543,11 @@ def test_select_top_checkpoints_picks_peak_not_just_final() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. End-to-End OrchestratorV2: CAPABILITY, HOT Valley, PURIFY
+# 6. End-to-End Orchestrator: CAPABILITY, HOT Valley, PURIFY
 # ---------------------------------------------------------------------------
 
 
-def test_orchestrator_v2_capability_hot_valley_and_purify(tmp_path: Path) -> None:
+def test_orchestrator_capability_hot_valley_and_purify(tmp_path: Path) -> None:
     db_path = str(tmp_path / "orch.duckdb")
     ws_dir = tmp_path / "ws"
     store = RunStore(db_path=db_path)
@@ -674,7 +674,7 @@ def test_orchestrator_v2_capability_hot_valley_and_purify(tmp_path: Path) -> Non
 
         return _llm
 
-    cfg = OrchestratorV2Config(
+    cfg = OrchestratorConfig(
         max_inner_iters=2,
         base_seeds_n=8,
         dev_seeds_n=8,
@@ -685,7 +685,7 @@ def test_orchestrator_v2_capability_hot_valley_and_purify(tmp_path: Path) -> Non
     )
 
     # --- Case A: Gen 1 CAPABILITY promotion + SATISFIED mechanical exit ---
-    orch = OrchestratorV2(
+    orch = Orchestrator(
         archive=arch,
         run_store=store,
         eval_pool=pool,  # type: ignore[arg-type]
@@ -716,7 +716,7 @@ def test_orchestrator_v2_capability_hot_valley_and_purify(tmp_path: Path) -> Non
     arch2.gens_since_promotion = 2
     hot_valley_code = POLICY_BASE + "\n# HOT_VALLEY_MARKER\n"
     target_policy_box["code"] = hot_valley_code
-    orch_hot = OrchestratorV2(
+    orch_hot = Orchestrator(
         archive=arch2,
         run_store=RunStore(db_path=str(tmp_path / "orch_hot.duckdb")),
         eval_pool=pool,  # type: ignore[arg-type]
@@ -724,7 +724,7 @@ def test_orchestrator_v2_capability_hot_valley_and_purify(tmp_path: Path) -> Non
         auditor=ExecutionAuditor(auditor_llm),
         coder_llm_fn=make_coder_llm(),
         workspace_dir=tmp_path / "ws_hot",
-        config=OrchestratorV2Config(
+        config=OrchestratorConfig(
             max_inner_iters=1,
             base_seeds_n=8,
             dev_seeds_n=8,
@@ -750,7 +750,7 @@ def test_orchestrator_v2_capability_hot_valley_and_purify(tmp_path: Path) -> Non
     )
     assert arch_gen0.cold_trunk.generation == 0
     target_policy_box["code"] = POLICY_BETTER
-    orch_gen0_g5 = OrchestratorV2(
+    orch_gen0_g5 = Orchestrator(
         archive=arch_gen0,
         run_store=RunStore(db_path=str(tmp_path / "orch_gen0_g5.duckdb")),
         eval_pool=pool,  # type: ignore[arg-type]
@@ -758,7 +758,7 @@ def test_orchestrator_v2_capability_hot_valley_and_purify(tmp_path: Path) -> Non
         auditor=ExecutionAuditor(auditor_llm),
         coder_llm_fn=make_coder_llm(),
         workspace_dir=tmp_path / "ws_gen0_g5",
-        config=OrchestratorV2Config(
+        config=OrchestratorConfig(
             max_inner_iters=1,
             base_seeds_n=8,
             dev_seeds_n=8,
@@ -818,7 +818,7 @@ def test_orchestrator_v2_capability_hot_valley_and_purify(tmp_path: Path) -> Non
         generation=4,
     )
     target_policy_box["code"] = POLICY_PURIFIED
-    orch_purify = OrchestratorV2(
+    orch_purify = Orchestrator(
         archive=arch_purify,
         run_store=RunStore(db_path=str(tmp_path / "orch_purify.duckdb")),
         eval_pool=pool,  # type: ignore[arg-type]
@@ -826,7 +826,7 @@ def test_orchestrator_v2_capability_hot_valley_and_purify(tmp_path: Path) -> Non
         auditor=ExecutionAuditor(auditor_llm),
         coder_llm_fn=make_coder_llm(),
         workspace_dir=tmp_path / "ws_purify",
-        config=OrchestratorV2Config(
+        config=OrchestratorConfig(
             max_inner_iters=1,
             base_seeds_n=8,
             dev_seeds_n=8,
@@ -852,8 +852,8 @@ def test_orchestrator_v2_capability_hot_valley_and_purify(tmp_path: Path) -> Non
 # ---------------------------------------------------------------------------
 
 
-def test_orchestrator_v2_live_nle_zero_ticks_written(tmp_path: Path) -> None:
-    db_path = str(tmp_path / "live_v2.duckdb")
+def test_orchestrator_live_nle_zero_ticks_written(tmp_path: Path) -> None:
+    db_path = str(tmp_path / "live_lox.duckdb")
     ws_dir = tmp_path / "live_ws"
     store = RunStore(db_path=db_path)
     arch = TemperingArchive(PolicySnapshot(policy_code=POLICY_BASE), db_path=db_path)
@@ -935,7 +935,7 @@ def test_orchestrator_v2_live_nle_zero_ticks_written(tmp_path: Path) -> None:
 
     pool = PersistentEvalPool(workers=1)
     try:
-        orch = OrchestratorV2(
+        orch = Orchestrator(
             archive=arch,
             run_store=store,
             eval_pool=pool,
@@ -943,7 +943,7 @@ def test_orchestrator_v2_live_nle_zero_ticks_written(tmp_path: Path) -> None:
             auditor=ExecutionAuditor(aud_llm),
             coder_llm_fn=coder_llm,
             workspace_dir=ws_dir,
-            config=OrchestratorV2Config(
+            config=OrchestratorConfig(
                 max_inner_iters=1,
                 base_seeds_n=2,
                 dev_seeds_n=2,
@@ -962,15 +962,15 @@ def test_orchestrator_v2_live_nle_zero_ticks_written(tmp_path: Path) -> None:
     con = connect_db(db_path, read_only=True)
     try:
         tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
-        v2_runs_cnt = con.execute("SELECT COUNT(*) FROM v2_runs").fetchone()
-        v2_arch_cnt = con.execute("SELECT COUNT(*) FROM v2_archive").fetchone()
+        runs_cnt = con.execute("SELECT COUNT(*) FROM runs").fetchone()
+        arch_cnt = con.execute("SELECT COUNT(*) FROM archive").fetchone()
         assert "ticks" not in tables
-        assert v2_runs_cnt is not None and int(v2_runs_cnt[0]) >= 4
-        assert v2_arch_cnt is not None and int(v2_arch_cnt[0]) >= 2
-        v2_gen_cnt = con.execute("SELECT COUNT(*) FROM v2_generations").fetchone()
-        v2_it_cnt = con.execute("SELECT COUNT(*) FROM v2_iterations").fetchone()
-        assert v2_gen_cnt is not None and int(v2_gen_cnt[0]) == 1
-        assert v2_it_cnt is not None and int(v2_it_cnt[0]) == 1
+        assert runs_cnt is not None and int(runs_cnt[0]) >= 4
+        assert arch_cnt is not None and int(arch_cnt[0]) >= 2
+        gen_cnt = con.execute("SELECT COUNT(*) FROM generations").fetchone()
+        it_cnt = con.execute("SELECT COUNT(*) FROM iterations").fetchone()
+        assert gen_cnt is not None and int(gen_cnt[0]) == 1
+        assert it_cnt is not None and int(it_cnt[0]) == 1
     finally:
         con.close()
 
@@ -980,16 +980,16 @@ def test_orchestrator_v2_live_nle_zero_ticks_written(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_prompts_v2_gamestate_and_runrecord_contracts() -> None:
+def test_prompts_gamestate_and_runrecord_contracts() -> None:
     import re
 
-    from lox.author.prompts_v2 import (
+    from lox.author.prompts import (
         AUDITOR_TOOL_SPECS,
-        LOX_V2_POLICY_API_BRIEF,
+        LOX_POLICY_API_BRIEF,
         STRATEGIST_SYSTEM_PROMPT,
     )
 
-    # Verify every `.attr` documented in LOX_V2_POLICY_API_BRIEF exists on a live GameState,
+    # Verify every `.attr` documented in LOX_POLICY_API_BRIEF exists on a live GameState,
     # WorldMemory, and Action enum.
     from lox.env.actions import Action
     from lox.env.harness import NetHackHarness
@@ -997,7 +997,7 @@ def test_prompts_v2_gamestate_and_runrecord_contracts() -> None:
     h = NetHackHarness(max_steps=40)
     try:
         st = h.reset(seed=1)
-        brief_lines = LOX_V2_POLICY_API_BRIEF.splitlines()
+        brief_lines = LOX_POLICY_API_BRIEF.splitlines()
         state_idx = next(
             i for i, ln in enumerate(brief_lines) if "`state` (`GameState`)" in ln
         )
@@ -1352,7 +1352,7 @@ def test_submit_contract_submit_audit_and_no_consecutive_user_messages(
 def test_validate_workspace_catches_invalid_action_and_worldmemory_attrs(
     tmp_path: Path,
 ) -> None:
-    from lox.lang.validate_v2 import validate_workspace
+    from lox.lang.validate import validate_workspace
 
     ws = tmp_path / "bad_api_ws"
     ws.mkdir(parents=True, exist_ok=True)
@@ -1642,7 +1642,7 @@ def test_purify_inner_loop_enforces_loc_target_and_clears_stale_iterations(
         return {"content": "Removed both dead helpers."}
 
     pool = _SyntheticEvalPool(lambda _code, _seed: 2.0)
-    orch = OrchestratorV2(
+    orch = Orchestrator(
         archive=archive,
         run_store=store,
         eval_pool=pool,  # type: ignore[arg-type]
@@ -1650,7 +1650,7 @@ def test_purify_inner_loop_enforces_loc_target_and_clears_stale_iterations(
         auditor=ExecutionAuditor(aud_llm),
         coder_llm_fn=coder_llm,
         workspace_dir=ws_dir,
-        config=OrchestratorV2Config(
+        config=OrchestratorConfig(
             max_inner_iters=4,
             base_seeds_n=4,
             dev_seeds_n=4,
@@ -1673,7 +1673,7 @@ def test_purify_inner_loop_enforces_loc_target_and_clears_stale_iterations(
         it_rows = [
             int(r[0])
             for r in con.execute(
-                "SELECT iteration FROM v2_iterations WHERE gen_idx = 5 ORDER BY iteration"
+                "SELECT iteration FROM iterations WHERE gen_idx = 5 ORDER BY iteration"
             ).fetchall()
         ]
         assert it_rows == [1, 2]
@@ -1684,7 +1684,7 @@ def test_purify_inner_loop_enforces_loc_target_and_clears_stale_iterations(
 def test_fail_fast_validation_broad_except_getattr_and_fast_edit_check(
     tmp_path: Path,
 ) -> None:
-    from lox.lang.validate_v2 import validate_file_fast, validate_workspace
+    from lox.lang.validate import validate_file_fast, validate_workspace
 
     ws = tmp_path / "strict_ws"
     ws.mkdir(parents=True, exist_ok=True)
@@ -1748,8 +1748,8 @@ class Policy:
 def test_trace_window_map_inventory_warmup_and_runrecord_enrichment(
     tmp_path: Path,
 ) -> None:
-    from lox.author.tools_v2 import render_trace_window
-    from lox.runner.pool import run_single_episode_v2
+    from lox.author.workspace_tools import render_trace_window
+    from lox.runner.pool import run_single_episode
 
     pol = """\
 from lox.env.actions import Action
@@ -1772,7 +1772,7 @@ class Policy:
             return self.active_after_warmup()
         return Action.WAIT
 """
-    rec = run_single_episode_v2(
+    rec = run_single_episode(
         {
             "seed": 42,
             "run_id": "enrich_42",
@@ -1816,7 +1816,7 @@ def test_archive_generation_preservation_promotion_cadence_purify_and_frontier_h
     # 2. With 0 promotions, gen 5 stays CAPABILITY (never premature PURIFY)
     store = RunStore(db_path=db_path)
     pool = _SyntheticEvalPool(lambda _c, _s: 1.0)
-    orch = OrchestratorV2(
+    orch = Orchestrator(
         archive=arch,
         run_store=store,
         eval_pool=pool,  # type: ignore[arg-type]
@@ -1824,7 +1824,7 @@ def test_archive_generation_preservation_promotion_cadence_purify_and_frontier_h
         auditor=ExecutionAuditor(lambda *a: {"content": '{"findings": []}'}),
         coder_llm_fn=lambda *a: {"content": "done"},
         workspace_dir=tmp_path / "ws_cad",
-        config=OrchestratorV2Config(purify_interval=2),
+        config=OrchestratorConfig(purify_interval=2),
     )
     mode_g5, _ = orch._select_mode_and_track(5)
     assert mode_g5 == "CAPABILITY"
@@ -2000,7 +2000,7 @@ def test_strategist_rejects_trivial_capability_contract_and_coder_recovers_turn_
         return {"content": "Applied fix on recovery iteration."}
 
     pool = _SyntheticEvalPool(lambda code, _seed: 3.0 if "Action.EAST" in code else 1.0)
-    orch = OrchestratorV2(
+    orch = Orchestrator(
         archive=arch,
         run_store=store,
         eval_pool=pool,  # type: ignore[arg-type]
@@ -2008,7 +2008,7 @@ def test_strategist_rejects_trivial_capability_contract_and_coder_recovers_turn_
         auditor=ExecutionAuditor(lambda *a: {"content": '{"findings": []}'}),
         coder_llm_fn=coder_llm,
         workspace_dir=ws_dir,
-        config=OrchestratorV2Config(
+        config=OrchestratorConfig(
             max_inner_iters=3,
             coder_max_turns_per_step=2,
             base_seeds_n=4,
