@@ -17,6 +17,7 @@ Sequential E-Value Outer Gate:
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -401,6 +402,12 @@ class Orchestrator:
         gen0_mean, gen0_p95 = self._gen0_bench_stats
         cold_mean, cold_p95 = self._cold_bench_stats
         delta = cold_mean - gen0_mean
+        ui.phase(
+            "BENCH",
+            f"frozen {n_bench}-seed track │ cold={cold_mean:.3f} (p95={cold_p95:.2f}) "
+            f"vs gen0={gen0_mean:.3f} (p95={gen0_p95:.2f}) │ delta={ui.delta_str(delta)}",
+            ui.CYAN,
+        )
         return cold_mean, cold_p95, gen0_mean, gen0_p95, delta
 
     def _select_mode_and_track(self, gen_idx: int) -> tuple[GateMode, TrackKind]:
@@ -494,16 +501,28 @@ class Orchestrator:
 
         # Clear any stale `iterations` rows left over from an interrupted run of `gen_idx`
         self.run_store.clear_generation_iterations(gen_idx)
+        t_gen_start = time.monotonic()
 
-        ui.info(
-            f"[lox gen={gen_idx}] mode={mode} track={track} "
-            f"parent={parent_policy.policy_hash[:10]} "
-            f"(cold={self.archive.cold_trunk.primary_metric:.3f}, "
-            f"hot={self.archive.hot_replica.primary_metric:.3f}, "
-            f"stall={self.archive.gens_since_promotion})"
+        mode_col = (
+            ui.YELLOW
+            if mode == "PURIFY"
+            else (ui.MAGENTA if track == "HOT" else ui.BRIGHT_CYAN)
+        )
+        ui.header(f"Gen {gen_idx} │ {ui.style(mode, mode_col)} ({track})")
+        parent_snap = parent_policy.to_snapshot()
+        ui.phase(
+            "BASE",
+            f"parent={parent_policy.policy_hash[:10]} │ "
+            f"cold={self.archive.cold_trunk.primary_metric:.3f} "
+            f"hot={self.archive.hot_replica.primary_metric:.3f} "
+            f"stall={self.archive.gens_since_promotion} "
+            f"purify_debt={self.archive.promotions_since_purify}/{cfg.purify_interval} │ "
+            f"LOC={parent_policy.total_loc} SLOC={parent_snap.total_sloc}",
+            ui.CYAN,
         )
 
         # 1. Baseline cohort (full horizon, zero `ticks` writes) + unsupervised analytics
+        t_base0 = time.monotonic()
         base_seed_list = dev_seeds(gen_idx, n=cfg.base_seeds_n)
         base_cohort_id = f"base_g{gen_idx}_{parent_policy.policy_hash[:8]}"
         base_runs = self.eval_pool.evaluate(
@@ -537,6 +556,42 @@ class Orchestrator:
                 self.checkpoint_adapter,
                 gen_idx=gen_idx,
                 hazard_cliffs=cliffs,
+            )
+        base_vals = [float(r.primary_metric) for r in base_runs]
+        base_p95 = float(np.percentile(base_vals, 95)) if base_vals else 0.0
+        base_max = max(base_vals) if base_vals else 0.0
+        base_steps = float(np.mean([r.steps for r in base_runs])) if base_runs else 0.0
+        base_cols = sum(1 for r in base_runs if r.entropy_collapse_step is not None)
+        base_excs = sum(
+            1 for r in base_runs if "exception" in str(r.terminal_reason or "").lower()
+        )
+        ui.success(
+            f"n={len(base_runs)} │ mean={base_mean:.3f} p95={base_p95:.2f} max={base_max:.1f} │ "
+            f"avg_steps={base_steps:.0f} collapses={base_cols} exc={base_excs} ({time.monotonic() - t_base0:.1f}s)",
+            tag="BASE",
+        )
+        if cliffs:
+            cliff_str = " │ ".join(
+                f"{c.bucket_label} (H={c.hazard_rate:.2f}, {c.events}/{c.at_risk})"
+                for c in cliffs[:3]
+            )
+            ui.detail(f"cliffs: {cliff_str}", branch="├─" if base_runs else "└─")
+        dc_counts: dict[str, int] = {}
+        for r in base_runs:
+            if r.terminal_reason == "win":
+                continue
+            dc = str(
+                (r.penultimate_state or {}).get("death_cause")
+                or (r.penultimate_state or {}).get("terminal_message")
+                or r.terminal_reason
+                or "unknown"
+            ).strip()[:52]
+            dc_counts[dc] = dc_counts.get(dc, 0) + 1
+        if dc_counts:
+            top_dc = sorted(dc_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
+            ui.detail(
+                "deaths: " + " | ".join(f"{cnt}x {k}" for k, cnt in top_dc),
+                branch="└─",
             )
 
         # 2. Materialize parent into workspace & construct shared tool surface
@@ -885,7 +940,13 @@ class Orchestrator:
                 ]
                 continue
 
+            t_dev0 = time.monotonic()
             dev_cohort_id = f"dev_g{gen_idx}_it{it}_{cand_hash[:8]}"
+            ui.phase(
+                "DEV",
+                f"it={it} rolling out {len(dev_seed_list)} seeds (hash={cand_hash[:8]})...",
+                ui.BLUE,
+            )
             dev_runs = self.eval_pool.evaluate(
                 policy_code=cand_code,
                 seeds=dev_seed_list,
@@ -957,6 +1018,45 @@ class Orchestrator:
             )
             base_collapses = sum(
                 1 for r in base_dev_runs if r.entropy_collapse_step is not None
+            )
+            base_dev_map = {int(r.seed): r for r in base_dev_runs}
+            d_wins = sum(
+                1
+                for r in dev_runs
+                if int(r.seed) in base_dev_map
+                and r.primary_metric > base_dev_map[int(r.seed)].primary_metric + 1e-9
+            )
+            d_losses = sum(
+                1
+                for r in dev_runs
+                if int(r.seed) in base_dev_map
+                and r.primary_metric < base_dev_map[int(r.seed)].primary_metric - 1e-9
+            )
+            d_ties = len(dev_runs) - d_wins - d_losses
+            dev_base_mean = (
+                float(np.mean([r.primary_metric for r in base_dev_runs]))
+                if base_dev_runs
+                else base_mean
+            )
+            dev_max = max((r.primary_metric for r in dev_runs), default=0.0)
+            dev_steps = float(np.mean([r.steps for r in dev_runs])) if dev_runs else 0.0
+            c_badge = (
+                ui.style("PASS", ui.BOLD + ui.GREEN)
+                if c_score.passed
+                else ui.style("FAIL", ui.RED)
+            )
+            ui.phase(
+                "DEV",
+                f"it={it} mean={dev_mean:.3f} ({ui.delta_str(dev_mean - dev_base_mean)}) │ "
+                f"{d_wins}W/{d_losses}L/{d_ties}T max={dev_max:.1f} │ "
+                f"steps={dev_steps:.0f} col={dev_collapses}/{base_collapses} exc={dev_exc} │ "
+                f"{time.monotonic() - t_dev0:.1f}s",
+                ui.GREEN if (dev_mean >= dev_base_mean and dev_exc == 0) else ui.YELLOW,
+            )
+            best_mark = " ★ new best" if improved_best else ""
+            ui.detail(
+                f"contract={c_badge} (score={c_score.score:+.4f}){best_mark} │ {c_score.details[:95]}",
+                branch="└─",
             )
             base_col_rate = (
                 (base_collapses / len(base_dev_runs)) if base_dev_runs else 0.0
@@ -1074,6 +1174,11 @@ class Orchestrator:
 
             if satisfied:
                 exit_reason = "SATISFIED"
+                ui.success(
+                    f"SATISFIED at it={it}/{cfg.max_inner_iters} │ "
+                    f"hash={cand_hash[:10]} mean={dev_mean:.3f} score={c_score.score:+.4f}",
+                    tag="INNER",
+                )
                 break
 
             if (
@@ -1082,6 +1187,10 @@ class Orchestrator:
                 and best_ckpt is not None
             ):
                 exit_reason = "PLATEAU"
+                ui.warn(
+                    f"[INNER] PLATEAU after {no_improve_streak} non-improving iterations "
+                    f"(best=it{best_ckpt.iteration} mean={best_ckpt.mean_primary:.3f})"
+                )
                 break
 
             next_feedback: list[AuditFinding] = list(verified_findings)
@@ -1163,7 +1272,27 @@ class Orchestrator:
         best_hot: tuple[PolicySnapshot, EValueVerdict] | None = None
         best_hot_key: tuple[int, float, float] | None = None
 
+        eff_gate_display = (
+            cfg.evalue_gate_method
+            if cfg.evalue_gate_method is not None
+            else ("ons" if cfg.evalue_scale_r is not None else "gs_t")
+        )
+        fin_str = ", ".join(
+            f"f{i}:{c.policy_hash[:8]}(it{c.iteration},m={c.mean_primary:.2f})"
+            for i, c in enumerate(finalists)
+        )
+        ui.phase(
+            "GATE",
+            f"{len(finalists)} finalist(s) [{fin_str}] │ method={eff_gate_display} alpha={cfg.evalue_alpha} max_n={cfg.evalue_max_n}",
+            ui.BRIGHT_MAGENTA,
+        )
+
         for f_idx, cand in enumerate(finalists):
+            t_f0 = time.monotonic()
+            ui.info(
+                f"[GATE f={f_idx}] testing {cand.policy_hash[:10]} vs incumbent {incumbent_entry.policy_hash[:10]} "
+                f"(LOC={cand.policy.total_loc}, SLOC={cand.policy.total_sloc})..."
+            )
             seed_iter = unseen_seeds(gen_idx, start_offset=f_idx * 10_000)
             verdict: EValueVerdict = run_sequential_evalue_gate(
                 candidate=cand.policy,
@@ -1191,6 +1320,23 @@ class Orchestrator:
                 cfg.evalue_gate_method
                 if cfg.evalue_gate_method is not None
                 else ("ons" if cfg.evalue_scale_r is not None else "gs_t")
+            )
+            v_col = (
+                ui.BOLD + ui.GREEN
+                if verdict.status == "PROMOTE"
+                else (
+                    ui.RED
+                    if verdict.status in ("REJECT_SAFETY", "REJECT_FUTILITY")
+                    else ui.YELLOW
+                )
+            )
+            ui.detail(
+                f"verdict={ui.style(verdict.status, v_col)} │ "
+                f"n={verdict.n_pairs} d={ui.delta_str(verdict.mean_delta)} "
+                f"({verdict.wins}W/{verdict.losses}L/{verdict.ties}T) │ "
+                f"W={verdict.wealth:.2f} cand={verdict.cand_mean_primary:.3f} vs inc={verdict.inc_mean_primary:.3f} │ "
+                f"{time.monotonic() - t_f0:.1f}s",
+                branch="└─",
             )
             verdict_dicts.append(
                 {
@@ -1226,8 +1372,15 @@ class Orchestrator:
                 )
 
             if verdict.status == "PROMOTE":
+                prev_cold = self.archive.cold_trunk.primary_metric
                 self.archive.promote_to_cold_trunk(
                     cand.policy, verdict, generation=gen_idx, mode=mode
+                )
+                ui.success(
+                    f"cold_trunk promoted -> {cand.policy_hash[:10]} │ "
+                    f"{prev_cold:.3f} -> {verdict.cand_mean_primary:.3f} "
+                    f"({ui.delta_str(verdict.mean_delta)}, W={verdict.wealth:.2f}, n={verdict.n_pairs})",
+                    tag="PROMOTE",
                 )
                 promoted = True
                 break
@@ -1255,7 +1408,15 @@ class Orchestrator:
 
         if (not promoted) and best_hot is not None:
             hot_pol, hot_verd = best_hot
-            self.archive.update_hot_replica(hot_pol, hot_verd, generation=gen_idx)
+            upd_hot = self.archive.update_hot_replica(
+                hot_pol, hot_verd, generation=gen_idx
+            )
+            ui.phase(
+                "HOT",
+                f"updated hot_replica -> {upd_hot.policy_hash[:10]} "
+                f"(primary={upd_hot.primary_metric:.3f}, delta={ui.delta_str(hot_verd.mean_delta)})",
+                ui.MAGENTA,
+            )
             hot_updated = True
 
         if not promoted:
@@ -1271,6 +1432,7 @@ class Orchestrator:
 
         # Keep workspace_dir clean and synchronized with the authoritative cold_trunk
         materialize_policy(self.archive.cold_trunk.to_snapshot(), self.workspace_dir)
+        usage_d = ledger.to_dict()
         self.run_store.save_generation_event(
             gen_idx=gen_idx,
             mode=mode,
@@ -1286,12 +1448,22 @@ class Orchestrator:
             promoted=promoted,
             hot_updated=hot_updated,
             verdicts=verdict_dicts,
-            usage_summary=ledger.to_dict(),
+            usage_summary=usage_d,
             cold_benchmark_primary=cb_p,
             cold_benchmark_p95=cb_p95,
             gen0_benchmark_primary=g0_p,
             gen0_benchmark_p95=g0_p95,
             cold_vs_gen0_delta=b_delta,
+        )
+        p_tok = int(usage_d.get("prompt_tokens", 0) or 0)
+        c_tok = int(usage_d.get("completion_tokens", 0) or 0)
+        c_hit = float(usage_d.get("cache_hit_rate", 0.0) or 0.0)
+        cost_u = float(usage_d.get("cost_usd", 0.0) or 0.0)
+        ui.phase(
+            "USAGE",
+            f"gen={gen_idx} elapsed={time.monotonic() - t_gen_start:.1f}s │ "
+            f"calls={usage_d.get('calls', 0)} tok={p_tok + c_tok:,} (cache={c_hit:.0%}) ${cost_u:.4f}",
+            ui.DIM,
         )
 
         return self._build_summary(
@@ -1319,9 +1491,18 @@ class Orchestrator:
         for g in range(int(start_gen), int(start_gen) + max(0, int(num_generations))):
             summary = self.run_generation(g)
             summaries.append(summary)
+            prom_s = (
+                ui.style("True", ui.BOLD + ui.GREEN) if summary.promoted else "False"
+            )
+            bench_s = (
+                f" bench={summary.cold_benchmark_primary:.3f}({ui.delta_str(summary.cold_vs_gen0_delta or 0.0)})"
+                if summary.cold_benchmark_primary is not None
+                and summary.cold_vs_gen0_delta is not None
+                else ""
+            )
             ui.info(
-                f"[lox gen={g} done] promoted={summary.promoted} hot_updated={summary.hot_updated} "
-                f"exit={summary.inner_exit_reason} cold={summary.cold_trunk_primary:.3f} "
+                f"[lox gen={g} done] promoted={prom_s} hot_updated={summary.hot_updated} "
+                f"exit={summary.inner_exit_reason} cold={summary.cold_trunk_primary:.3f}{bench_s} "
                 f"verdicts={summary.verdicts}"
             )
         return summaries

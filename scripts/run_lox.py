@@ -384,7 +384,26 @@ def main(argv: list[str] | None = None) -> int:
     start_gen = _resolve_start_gen(
         args.db_path, args.start_gen, bool(args.fresh_archive)
     )
-    ui.info(f"[lox launch] start_gen={start_gen} (generations={int(args.generations)})")
+    ui.header("LOX Autonomous Policy Synthesis Campaign")
+    ui.phase(
+        "BOOT",
+        f"start_gen={start_gen} gens={int(args.generations)} role={args.role} "
+        f"workers={int(args.workers)} max_steps={int(args.max_steps)}+{int(args.steps_per_dlvl)}/dlvl "
+        f"(cap {max(int(args.max_steps), int(args.hard_max_steps))})",
+        ui.BRIGHT_CYAN,
+    )
+    ui.detail(
+        f"coder={coder_cfg.provider}:{coder_cfg.model} │ "
+        f"strategist={strat_cfg.provider}:{strat_cfg.model} │ "
+        f"auditor={aud_cfg.provider}:{aud_cfg.model}",
+        branch="├─",
+    )
+    ui.detail(
+        f"cold_trunk={archive.cold_trunk.policy_hash[:10]} (primary={archive.cold_trunk.primary_metric:.3f}, loc={archive.cold_trunk.total_loc}) │ "
+        f"gate={cfg.evalue_gate_method or ('ons' if cfg.evalue_scale_r is not None else 'gs_t')} "
+        f"(alpha={cfg.evalue_alpha}, max_n={cfg.evalue_max_n}, bench={cfg.benchmark_seeds_n})",
+        branch="└─",
+    )
 
     eval_pool = PersistentEvalPool(
         workers=max(1, int(args.workers)),

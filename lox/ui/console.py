@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 
 
 class ConsoleUI:
@@ -22,6 +23,9 @@ class ConsoleUI:
     RED = "\033[31m"
     MAGENTA = "\033[35m"
     BLUE = "\033[34m"
+    BRIGHT_CYAN = "\033[96m"
+    BRIGHT_GREEN = "\033[92m"
+    BRIGHT_MAGENTA = "\033[95m"
 
     def __init__(self, enabled: bool = True, use_color: bool | None = None):
         self.enabled = enabled
@@ -30,9 +34,16 @@ class ConsoleUI:
         self._lock = threading.Lock()
 
     def _c(self, color: str, text: str) -> str:
-        if not self.use_color:
+        if not self.use_color or not color:
             return text
         return f"{color}{text}{self.RESET}"
+
+    def style(self, text: str, color: str = "") -> str:
+        """Styles `text` with ANSI color/weight when TTY color is enabled."""
+        return self._c(color, str(text))
+
+    def _ts(self) -> str:
+        return self._c(self.DIM, time.strftime("%H:%M:%S"))
 
     def _clear_progress(self) -> None:
         if self._in_progress_line and self.enabled:
@@ -46,8 +57,48 @@ class ConsoleUI:
         t = str(title or "")
         with self._lock:
             self._clear_progress()
-            line = "═" * max(10, 72 - len(t))
-            print("\n" + self._c(self.BOLD + self.CYAN, f"═══ {t} {line}"))
+            line = "═" * max(8, 74 - len(t))
+            print("\n" + self._c(self.BOLD + self.BRIGHT_CYAN, f"═══ {t} {line}"))
+
+    def phase(self, tag: str, msg: str, color: str | None = None) -> None:
+        """Prints a timestamped, badged stage transition line (`▶ [TAG] msg`)."""
+        if not self.enabled:
+            return
+        col = color if color is not None else self.BRIGHT_CYAN
+        tag_s = f"[{str(tag):<6}]"
+        with self._lock:
+            self._clear_progress()
+            print(
+                f"  {self._ts()} {self._c(self.BOLD + col, '▶')} {self._c(self.BOLD + col, tag_s)} {msg}"
+            )
+
+    def success(self, msg: str, tag: str | None = None) -> None:
+        """Prints a timestamped completion/win line (`✓ ...`)."""
+        if not self.enabled:
+            return
+        prefix = f"{self._c(self.BOLD + self.GREEN, f'[{tag:<6}]')} " if tag else ""
+        with self._lock:
+            self._clear_progress()
+            print(
+                f"  {self._ts()} {self._c(self.BOLD + self.GREEN, '✓')} {prefix}{msg}"
+            )
+
+    def detail(self, msg: str, branch: str = "├─") -> None:
+        """Prints an indented tree detail line aligned beneath a timestamped stage."""
+        if not self.enabled:
+            return
+        with self._lock:
+            self._clear_progress()
+            print(f"             {self._c(self.DIM, branch)} {msg}")
+
+    def delta_str(self, val: float, fmt: str = "+.3f") -> str:
+        """Formats a numeric delta in green (>0), red (<0), or dim (~0)."""
+        s = format(float(val), fmt)
+        if val > 1e-9:
+            return self._c(self.GREEN, s)
+        if val < -1e-9:
+            return self._c(self.RED, s)
+        return self._c(self.DIM, s)
 
     def tool_call(
         self,
@@ -79,19 +130,54 @@ class ConsoleUI:
                 return
 
         arg_clean = " ".join(arg_s.strip().split())
-        if len(arg_clean) > 42:
-            arg_clean = arg_clean[:39] + "..."
+        if len(arg_clean) > 56:
+            arg_clean = arg_clean[:53] + "..."
         res_clean = " ".join(res_s.strip().split())
-        if len(res_clean) > 46:
-            res_clean = res_clean[:43] + "..."
+        if len(res_clean) > 72:
+            res_clean = res_clean[:69] + "..."
 
-        turn_tag = f"[{role_s[:16]}:T{turn_i}]" if is_swarm else f"[T{turn_i}]"
+        res_low = res_clean.lower()
+        is_err = (
+            res_low.startswith(
+                (
+                    "error:",
+                    "runtime error",
+                    "sandbox",
+                    "sql error",
+                    "tool_arg_error",
+                    "differential_",
+                    "contract_validation_error",
+                )
+            )
+            or "ok=false" in res_low[:60]
+        )
+        if is_err:
+            tool_col = self.RED
+            res_styled = self._c(self.RED, res_clean)
+        elif tool_s in ("edit_file", "write_file", "delete_file", "revert_workspace"):
+            tool_col = self.YELLOW
+            res_styled = (
+                self._c(self.GREEN, res_clean) if "ok=true" in res_low else res_clean
+            )
+        elif tool_s in (
+            "validate_workspace",
+            "submit_contract",
+            "submit_audit",
+            "record_hypotheses",
+        ):
+            tool_col = self.GREEN
+            res_styled = self._c(self.GREEN, res_clean)
+        else:
+            tool_col = self.CYAN
+            res_styled = res_clean
+
+        turn_tag = f"[{role_s[:14]}:T{turn_i}]" if is_swarm else f"[T{turn_i}]"
         with self._lock:
             self._clear_progress()
             print(
-                f"  {self._c(self.DIM, turn_tag)} "
-                f"{self._c(self.CYAN, f'{tool_s:<18}')} "
-                f"{self._c(self.DIM, f'({arg_clean})')} -> {res_clean} "
+                f"    {self._c(self.DIM, f'{turn_tag:<17}')} "
+                f"{self._c(tool_col, f'{tool_s:<22}')} "
+                f"{self._c(self.DIM, f'({arg_clean})')} -> {res_styled} "
                 f"{self._c(self.DIM, f'[{ms_v:.0f}ms]')}"
             )
 
@@ -147,21 +233,23 @@ class ConsoleUI:
             return
         with self._lock:
             self._clear_progress()
-            print(f"  {self._c(self.CYAN, '•')} {msg}")
+            print(f"  {self._ts()} {self._c(self.CYAN, '•')} {msg}")
 
     def warn(self, msg: str) -> None:
         if not self.enabled:
             return
         with self._lock:
             self._clear_progress()
-            print(f"  {self._c(self.YELLOW, '!')} {msg}")
+            print(
+                f"  {self._ts()} {self._c(self.YELLOW, '!')} {self._c(self.YELLOW, msg)}"
+            )
 
     def error(self, msg: str) -> None:
         if not self.enabled:
             return
         with self._lock:
             self._clear_progress()
-            print(f"  {self._c(self.RED, '✗')} {msg}")
+            print(f"  {self._ts()} {self._c(self.RED, '✗')} {self._c(self.RED, msg)}")
 
 
 ui = ConsoleUI()

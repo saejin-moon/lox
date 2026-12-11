@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import statistics
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -882,6 +883,56 @@ def _find_run_in_lists(
     return None
 
 
+def _fmt_tool_args_for_log(t_name: str, t_args: dict[str, Any]) -> str:
+    if not isinstance(t_args, dict) or not t_args:
+        return ""
+    if t_name in ("read_file", "edit_file", "write_file", "delete_file"):
+        p = str(t_args.get("path") or "")
+        if t_name == "read_file" and (
+            t_args.get("start_line") is not None or t_args.get("end_line") is not None
+        ):
+            return f"{p}:{t_args.get('start_line', 1)}-{t_args.get('end_line', 600)}"
+        return p
+    if t_name == "trace_window":
+        return f"{t_args.get('run_id', '')}@{t_args.get('start_step', 0)}..{t_args.get('end_step', 40)}"
+    if t_name == "record_hypotheses":
+        hs = t_args.get("hypotheses")
+        cnt = len(hs) if isinstance(hs, list) else 0
+        return f"{cnt} hypotheses"
+    if t_name in ("query_wiki", "read_wiki_article", "query_real_experts", "grep_code"):
+        q = str(
+            t_args.get("title") or t_args.get("query") or t_args.get("pattern") or ""
+        )
+        sec = str(t_args.get("section") or "")
+        return f"{q}#{sec}" if sec else q
+    if t_name == "inspect_checkpoint":
+        return str(t_args.get("ckpt_id") or "")
+    if t_name == "run_counterfactual":
+        cids = t_args.get("ckpt_ids")
+        if isinstance(cids, list) and cids:
+            return f"ckpts={len(cids)} h={t_args.get('horizon_steps', 500)}"
+        return f"n={t_args.get('n_samples', 12)} cluster={t_args.get('hazard_cluster_id', '*')}"
+    if t_name == "query_runs_sql":
+        return str(t_args.get("sql") or "")
+    if t_name == "python_slice_logs":
+        first_ln = str(t_args.get("code") or "").strip().splitlines()
+        return first_ln[0] if first_ln else ""
+    if t_name == "submit_contract":
+        return f"cliff={t_args.get('target_cliff_id', '')!r}"
+    if t_name == "submit_audit":
+        f_list = t_args.get("findings")
+        return f"findings={len(f_list) if isinstance(f_list, list) else '?'}"
+    return ", ".join(f"{k}={v}" for k, v in list(t_args.items())[:3])
+
+
+def _fmt_tool_result_for_log(out: Any) -> str:
+    txt = str(out or "").strip()
+    if not txt:
+        return "(empty)"
+    first_ln = txt.splitlines()[0].strip()
+    return first_ln[:80]
+
+
 def _dispatch_read_tool(
     name: str,
     args: dict[str, Any],
@@ -1105,6 +1156,12 @@ class ProactiveStrategist:
         )
         default_cliff = hazard_cliffs[0].cluster_id if hazard_cliffs else ""
         prev_compact = 0
+        t_strat_start = time.monotonic()
+        ui.phase(
+            "STRAT",
+            f"planning {mode} contract │ cliffs={len(hazard_cliffs)} baseline={mean_p:.3f} (max_turns={self.max_turns})",
+            ui.MAGENTA,
+        )
 
         def _validate_submitted_contract(code_str: str) -> None:
             res = validate_contract_callable(code_str, val_sample)
@@ -1129,6 +1186,7 @@ class ProactiveStrategist:
                     fn_obj = tc.get("function") or {}
                     t_name = str(fn_obj.get("name") or "")
                     t_args, err = parse_tool_args(fn_obj.get("arguments"))
+                    t_tc0 = time.monotonic()
                     if err is not None:
                         out = err
                     elif t_name == "submit_contract":
@@ -1139,9 +1197,26 @@ class ProactiveStrategist:
                         code = str(t_args.get("contract_code") or "").strip()
                         try:
                             _validate_submitted_contract(code)
+                            eff_brief = (
+                                brief
+                                or f"Improve cohort performance in {mode} mode targeting cliff `{cliff_id}`."
+                            )
+                            elapsed_ms = (time.monotonic() - t_tc0) * 1000.0
+                            ui.tool_call(
+                                turn + 1,
+                                t_name,
+                                _fmt_tool_args_for_log(t_name, t_args),
+                                "contract validated",
+                                elapsed_ms,
+                                agent_role="strategist",
+                            )
+                            ui.success(
+                                f"target={cliff_id or '-'} │ {eff_brief[:110]} "
+                                f"({time.monotonic() - t_strat_start:.1f}s, {turn + 1}t)",
+                                tag="STRAT",
+                            )
                             return GenerationContract(
-                                strategic_brief=brief
-                                or f"Improve cohort performance in {mode} mode targeting cliff `{cliff_id}`.",
+                                strategic_brief=eff_brief,
                                 target_cliff_id=cliff_id,
                                 contract_code=code,
                                 mode=mode,
@@ -1152,6 +1227,9 @@ class ProactiveStrategist:
                                 turn,
                                 exc,
                             )
+                            ui.warn(
+                                f"[STRAT T{turn + 1}] contract invalid: {str(exc).splitlines()[0][:120]}"
+                            )
                             out = (
                                 f"CONTRACT_VALIDATION_ERROR: {exc}\n"
                                 "Fix `contract_code` and call `submit_contract` again."
@@ -1160,6 +1238,14 @@ class ProactiveStrategist:
                         out = extra_map[t_name](t_args)
                     else:
                         out = _dispatch_read_tool(t_name, t_args, tools, base_runs)
+                    ui.tool_call(
+                        turn + 1,
+                        t_name,
+                        _fmt_tool_args_for_log(t_name, t_args),
+                        _fmt_tool_result_for_log(out),
+                        (time.monotonic() - t_tc0) * 1000.0,
+                        agent_role="strategist",
+                    )
                     messages.append(
                         {
                             "role": "tool",
@@ -1458,6 +1544,18 @@ class DiagnosticianCoderSession:
         final_notes = ""
         turns_used = 0
         hit_turn_limit = True
+        t_iter_start = time.monotonic()
+        step_mode_tag = (
+            "repair"
+            if is_pure_mechanical_repair
+            else ("diagnosis" if require_diagnosis else "refine")
+        )
+        ui.phase(
+            "CODER",
+            f"it={self.iteration} │ mode={step_mode_tag} │ max_turns={self.max_turns_per_step}"
+            + (f" │ feedback={len(audit_findings)}" if audit_findings else ""),
+            ui.BRIGHT_CYAN,
+        )
 
         for turn in range(self.max_turns_per_step):
             turns_used += 1
@@ -1483,6 +1581,7 @@ class DiagnosticianCoderSession:
                 fn_obj = tc.get("function") or {}
                 t_name = str(fn_obj.get("name") or "")
                 t_args, err = parse_tool_args(fn_obj.get("arguments"))
+                t_tc0 = time.monotonic()
                 if err is not None:
                     out = err
                 else:
@@ -1498,6 +1597,14 @@ class DiagnosticianCoderSession:
                         extra_map=extra_map,
                         revert_fn=revert_fn,
                     )
+                ui.tool_call(
+                    turn + 1,
+                    t_name,
+                    _fmt_tool_args_for_log(t_name, t_args),
+                    _fmt_tool_result_for_log(out),
+                    (time.monotonic() - t_tc0) * 1000.0,
+                    agent_role=f"coder.it{self.iteration}",
+                )
                 out_s = str(out)
                 low_out = out_s.lower()
                 status_tag = (
@@ -1559,11 +1666,27 @@ class DiagnosticianCoderSession:
         changed = hash_after != hash_before
         if len(hypotheses) >= 2 and evidence_used:
             self._diagnosis_completed = True
-        if not changed:
+        elapsed_it = time.monotonic() - t_iter_start
+        if changed:
+            edited_s = ", ".join(sorted(set(changed_files))[:5]) or "workspace"
+            loc_after = len((pol_after or "").splitlines()) + sum(
+                len(str(v or "").splitlines()) for v in (sk_after or {}).values()
+            )
+            loc_before = len((pol_before or "").splitlines()) + sum(
+                len(str(v or "").splitlines()) for v in (sk_before or {}).values()
+            )
+            ui.success(
+                f"it={self.iteration} edited [{edited_s}] │ "
+                f"hash={hash_before[:6]}->{hash_after[:6]} LOC={loc_before}->{loc_after} │ "
+                f"{turns_used}/{self.max_turns_per_step}t ({elapsed_it:.1f}s)"
+                + (f" │ {final_notes[:90]}" if final_notes else ""),
+                tag="CODER",
+            )
+        else:
             ui.warn(
                 f"[coder it={self.iteration}] exited with no workspace change "
                 f"(turns={turns_used}/{self.max_turns_per_step}, hit_limit={hit_turn_limit}, "
-                f"hyp={len(hypotheses)}, ev={evidence_used}, notes={final_notes[:140]!r})"
+                f"hyp={len(hypotheses)}, ev={evidence_used}, {elapsed_it:.1f}s, notes={final_notes[:120]!r})"
             )
         return EditSummary(
             workspace_changed=changed,
@@ -1762,6 +1885,17 @@ class ExecutionAuditor:
             f"{_format_cohort_table(dev_runs, worst_k=10, best_k=2)}\n\n"
             "Call `submit_audit(findings=...)` directly (or inspect traces first if warranted)."
         )
+        t_aud_start = time.monotonic()
+        aud_reason = (
+            "exceptions"
+            if dev_exc > 0
+            else ("collapse_spike" if collapse_spike else "contract_pass")
+        )
+        ui.phase(
+            "AUDIT",
+            f"auditing dev cohort (trigger={aud_reason}, exc={dev_exc}, collapses={dev_col}/{len(dev_runs)})",
+            ui.YELLOW,
+        )
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": AUDITOR_SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
@@ -1782,12 +1916,39 @@ class ExecutionAuditor:
                     fn_obj = tc.get("function") or {}
                     t_name = str(fn_obj.get("name") or "")
                     t_args, err = parse_tool_args(fn_obj.get("arguments"))
+                    t_tc0 = time.monotonic()
                     if err is not None:
                         out = err
                     elif t_name == "submit_audit":
-                        return _parse_audit_findings(t_args.get("findings"))
+                        findings = _parse_audit_findings(t_args.get("findings"))
+                        ui.tool_call(
+                            turn + 1,
+                            t_name,
+                            _fmt_tool_args_for_log(t_name, t_args),
+                            f"{len(findings)} finding(s)",
+                            (time.monotonic() - t_tc0) * 1000.0,
+                            agent_role="auditor",
+                        )
+                        elapsed_aud = time.monotonic() - t_aud_start
+                        if not findings:
+                            ui.success(
+                                f"PASS (0 findings, {elapsed_aud:.1f}s)", tag="AUDIT"
+                            )
+                        else:
+                            ui.warn(
+                                f"[AUDIT] flagged {len(findings)} raw finding(s) in {elapsed_aud:.1f}s"
+                            )
+                        return findings
                     else:
                         out = _dispatch_read_tool(t_name, t_args, tools, dev_runs)
+                    ui.tool_call(
+                        turn + 1,
+                        t_name,
+                        _fmt_tool_args_for_log(t_name, t_args),
+                        _fmt_tool_result_for_log(out),
+                        (time.monotonic() - t_tc0) * 1000.0,
+                        agent_role="auditor",
+                    )
                     messages.append(
                         {
                             "role": "tool",

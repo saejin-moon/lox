@@ -29,6 +29,7 @@ from typing import Any, Literal
 
 from lox.core.records import RunRecord
 from lox.runner.pool import PersistentEvalPool
+from lox.ui.console import ui
 
 GateMode = Literal["CAPABILITY", "PURIFY"]
 GateMethod = Literal["gs_t", "ons"]
@@ -641,6 +642,13 @@ def run_sequential_evalue_gate(
                         reason = gs_note
                         stopped = True
                         break
+                    look_mean_d = sum(deltas) / len(deltas)
+                    look_idx = sorted(gs_look_set).index(len(deltas)) + 1
+                    ui.detail(
+                        f"look {look_idx}/{gs_k_looks} n={len(deltas)}/{cap_n} │ "
+                        f"d={ui.delta_str(look_mean_d)} │ {wins}W/{losses}L/{ties}T │ "
+                        f"W={w_f:.2f} (pending)"
+                    )
                 continue
 
             if len(deltas) <= warmup_n:
