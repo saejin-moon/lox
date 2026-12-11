@@ -22,14 +22,16 @@ ALWAYS executes full single-pass, zero-rewind episodes on unseen seeds from step
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
+from statistics import NormalDist
 from typing import Any, Literal
 
 from lox.core.records import RunRecord
 from lox.runner.pool import PersistentEvalPool
 
 GateMode = Literal["CAPABILITY", "PURIFY"]
+GateMethod = Literal["gs_t", "ons"]
 GateStatus = Literal[
     "PROMOTE",
     "REJECT_FUTILITY",
@@ -40,6 +42,7 @@ GateStatus = Literal[
 
 # ONS step size constant 2 / (2 - ln(3)) from Waudby-Smith & Ramdas (2024)
 _ONS_ETA: float = 2.0 / (2.0 - math.log(3.0))
+_STD_NORMAL = NormalDist(0.0, 1.0)
 
 
 @dataclass(frozen=True)
@@ -164,6 +167,199 @@ def evaluate_eprocess_deltas(
     return ("REJECT_MAX_N", fwd.wealth, rev.wealth, n_used)
 
 
+def _resolve_gs_looks(
+    max_n: int, looks: Sequence[int] | None = None
+) -> tuple[int, ...]:
+    cap = max(1, int(max_n))
+    raw = (
+        [int(x) for x in looks if int(x) > 0]
+        if looks is not None
+        else [64, 128, 256, 512, 1024]
+    )
+    sched = sorted({x for x in raw if x < cap})
+    sched.append(cap)
+    return tuple(sched)
+
+
+def _t_to_normal_z(t_stat: float, df: int) -> float:
+    """Wallace approximation mapping Student's t(df) tail closely to N(0, 1) z-score."""
+    if df <= 0:
+        return t_stat
+    if df >= 60:
+        return t_stat
+    # Conservative Student-t -> Normal equivalence prevents anti-conservative small-df tail error
+    val = (df - 0.5) * math.log1p((t_stat * t_stat) / max(1.0, float(df)))
+    return math.copysign(math.sqrt(max(0.0, val)), t_stat)
+
+
+def _evaluate_gs_t_checkpoint(
+    shifted_vals: Sequence[float],
+    *,
+    k_looks: int,
+    final_n: int,
+    alpha: float,
+    beta: float,
+    midcheck_n: int | None,
+    midcheck_min_t: float,
+) -> tuple[GateStatus | None, float, float, float, str]:
+    """
+    Evaluates one scheduled look of the scale-invariant Group-Sequential Paired t-Test.
+    Returns `(verdict_or_none, wealth_equiv, reverse_wealth_equiv, t_stat, note)`.
+    """
+    n = len(shifted_vals)
+    is_final = n >= final_n
+    a_clamped = max(1e-9, min(0.49, float(alpha)))
+    b_clamped = max(1e-9, min(0.49, float(beta)))
+    k_safe = max(1, int(k_looks))
+    z_crit = _STD_NORMAL.inv_cdf(1.0 - a_clamped / k_safe)
+    z_fut = _STD_NORMAL.inv_cdf(1.0 - b_clamped / k_safe)
+
+    m = sum(shifted_vals) / max(1, n)
+    var = (sum((x - m) ** 2 for x in shifted_vals) / (n - 1)) if n > 1 else 0.0
+    sd = math.sqrt(max(0.0, var))
+
+    if sd <= 1e-12:
+        if m > 1e-12:
+            if n >= min(16, final_n) or is_final:
+                return (
+                    "PROMOTE",
+                    1_000_000.0,
+                    0.0,
+                    999.0,
+                    f"Consistent positive gain mean={m:+.4f} (zero variance) at N={n}.",
+                )
+            return None, 1.0, 1.0, 999.0, ""
+        if m < -1e-12:
+            if n >= min(16, final_n) or is_final:
+                return (
+                    "REJECT_FUTILITY",
+                    0.0,
+                    1_000_000.0,
+                    -999.0,
+                    f"Consistent regression mean={m:+.4f} (zero variance) at N={n}.",
+                )
+            return None, 1.0, 1.0, -999.0, ""
+        if is_final:
+            return (
+                "REJECT_MAX_N",
+                1.0,
+                1.0,
+                0.0,
+                f"All {n} pairs tied at 0.0000.",
+            )
+        if (
+            midcheck_n is not None
+            and n >= int(midcheck_n)
+            and 0.0 < float(midcheck_min_t)
+        ):
+            return (
+                "REJECT_MAX_N",
+                1.0,
+                1.0,
+                0.0,
+                f"Stopped at midcheck N={n}/{final_n} (all pairs tied at 0.0000).",
+            )
+        return None, 1.0, 1.0, 0.0, ""
+
+    se = sd / math.sqrt(n)
+    t_stat = m / se
+    z_eq = _t_to_normal_z(t_stat, n - 1)
+    p_fwd = max(1e-12, 1.0 - _STD_NORMAL.cdf(z_eq))
+    p_rev = max(1e-12, _STD_NORMAL.cdf(z_eq))
+    w_fwd = min(1_000_000.0, 1.0 / (k_safe * p_fwd))
+    w_rev = min(1_000_000.0, 1.0 / (k_safe * p_rev))
+
+    if z_eq >= z_crit:
+        return (
+            "PROMOTE",
+            w_fwd,
+            w_rev,
+            t_stat,
+            f"GS-t crossed alpha={a_clamped:.3f} (t={t_stat:+.2f}, z_eq={z_eq:+.2f} >= {z_crit:.2f}, "
+            f"W_eq={w_fwd:.2f}, N={n}/{final_n}).",
+        )
+
+    fut_floor = min(final_n, max(32, min(96, final_n // 2)))
+    if n >= fut_floor and z_eq <= -z_fut:
+        return (
+            "REJECT_FUTILITY",
+            w_fwd,
+            w_rev,
+            t_stat,
+            f"GS-t futility bound crossed (t={t_stat:+.2f}, z_eq={z_eq:+.2f} <= -{z_fut:.2f}, "
+            f"W_rev={w_rev:.2f}, N={n}/{final_n}).",
+        )
+
+    if (
+        midcheck_n is not None
+        and not is_final
+        and n >= int(midcheck_n)
+        and t_stat < float(midcheck_min_t)
+    ):
+        return (
+            "REJECT_MAX_N",
+            w_fwd,
+            w_rev,
+            t_stat,
+            f"Stopped at midcheck N={n}/{final_n} (t={t_stat:+.2f} < {midcheck_min_t:.2f}, W_eq={w_fwd:.2f}).",
+        )
+
+    if is_final:
+        return (
+            "REJECT_MAX_N",
+            w_fwd,
+            w_rev,
+            t_stat,
+            f"Reached N={n}/{final_n} (t={t_stat:+.2f}, z_eq={z_eq:+.2f} < {z_crit:.2f}, "
+            f"W_eq={w_fwd:.2f}, mean={m:+.4f}).",
+        )
+
+    return None, w_fwd, w_rev, t_stat, ""
+
+
+def evaluate_group_sequential_t(
+    deltas: Iterable[float],
+    *,
+    alpha: float = 0.10,
+    beta: float = 0.10,
+    looks: Sequence[int] | None = None,
+    max_n: int | None = None,
+    margin: float = 0.0,
+    midcheck_n: int | None = 256,
+    midcheck_min_t: float = 0.50,
+) -> tuple[GateStatus, float, float, int]:
+    """
+    Pure scale-invariant Group-Sequential Paired t-Test across scheduled look horizons.
+    Normalizes by empirical paired standard deviation rather than worst-case max |d|,
+    preserving statistical power as outcome scales grow (e.g., deeper NetHack levels)
+    while bounding Type-I error <= `alpha` across all scheduled looks.
+    """
+    delta_list = [float(x) + float(margin) for x in deltas]
+    if not delta_list:
+        return ("REJECT_MAX_N", 1.0, 1.0, 0)
+    cap = int(max_n) if max_n is not None else len(delta_list)
+    cap = min(cap, len(delta_list))
+    sched = _resolve_gs_looks(cap, looks)
+    k_looks = len(sched)
+
+    last_w = 1.0
+    last_w_rev = 1.0
+    for look_n in sched:
+        verdict, w_fwd, w_rev, _t, _note = _evaluate_gs_t_checkpoint(
+            delta_list[:look_n],
+            k_looks=k_looks,
+            final_n=cap,
+            alpha=alpha,
+            beta=beta,
+            midcheck_n=midcheck_n,
+            midcheck_min_t=midcheck_min_t,
+        )
+        last_w, last_w_rev = w_fwd, w_rev
+        if verdict is not None:
+            return (verdict, w_fwd, w_rev, look_n)
+    return ("REJECT_MAX_N", last_w, last_w_rev, cap)
+
+
 def _coerce_policy(obj: Any) -> PolicySnapshot:
     if isinstance(obj, PolicySnapshot):
         return obj
@@ -199,23 +395,33 @@ def run_sequential_evalue_gate(
     unseen_seed_stream: Iterable[int],
     *,
     mode: GateMode = "CAPABILITY",
-    alpha: float = 0.05,
-    beta: float = 0.05,
+    gate_method: GateMethod | None = None,
+    alpha: float = 0.10,
+    beta: float = 0.10,
     batch_size: int = 16,
-    max_n: int = 256,
+    max_n: int = 512,
     max_steps: int = 10_000,
     scale_r: float | None = None,
     adaptive_scale_floor: float = 1.5,
     adaptive_warmup_pairs: int = 16,
     max_bet: float = 0.75,
-    non_inferiority_margin: float = 0.15,
+    midcheck_n: int | None = 256,
+    midcheck_min_t: float = 0.50,
+    non_inferiority_margin: float = 0.25,
     min_purify_loc_reduction: float = 0.20,
     store_replay_bytes: bool = False,
 ) -> EValueVerdict:
     """
-    Anytime-valid sequential betting E-value promotion gate on strictly unseen seeds.
+    Anytime/Group-Sequential outer promotion gate on strictly unseen paired seeds.
+    Defaults to scale-invariant Group-Sequential Paired t-Test (`gs_t`), or runs
+    the bounded ONS betting e-process (`ons`) when selected or when `scale_r` is passed.
     Always evaluates full single-pass, zero-rewind episodes from `step = 0`.
     """
+    eff_method: GateMethod = (
+        gate_method
+        if gate_method is not None
+        else ("ons" if scale_r is not None else "gs_t")
+    )
     cand_pkg = _coerce_policy(candidate)
     inc_pkg = _coerce_policy(incumbent)
 
@@ -261,14 +467,22 @@ def run_sequential_evalue_gate(
     all_cand: list[RunRecord] = []
     all_inc: list[RunRecord] = []
     deltas: list[float] = []
+    shifted_deltas: list[float] = []
     wins = 0
     losses = 0
     ties = 0
     cand_exc = 0
     inc_exc = 0
 
+    gs_looks = _resolve_gs_looks(cap_n)
+    gs_k_looks = len(gs_looks)
+    gs_look_set = set(gs_looks)
+    final_wealth = 1.0
+    final_rev_wealth = 1.0
+
     status: GateStatus = "REJECT_MAX_N"
     reason = ""
+    stopped = False
 
     batch_idx = 0
     while len(deltas) < cap_n:
@@ -318,6 +532,8 @@ def run_sequential_evalue_gate(
 
             d_i = float(r_cand.primary_metric) - float(r_inc.primary_metric)
             deltas.append(d_i)
+            shifted = d_i + margin
+            shifted_deltas.append(shifted)
             if d_i > 1e-9:
                 wins += 1
             elif d_i < -1e-9:
@@ -331,7 +547,25 @@ def run_sequential_evalue_gate(
                 stopped = True
                 break
 
-            shifted = d_i + margin
+            if eff_method == "gs_t":
+                if len(deltas) in gs_look_set:
+                    gs_verdict, w_f, w_r, _t_s, gs_note = _evaluate_gs_t_checkpoint(
+                        shifted_deltas,
+                        k_looks=gs_k_looks,
+                        final_n=cap_n,
+                        alpha=alpha,
+                        beta=beta,
+                        midcheck_n=midcheck_n,
+                        midcheck_min_t=midcheck_min_t,
+                    )
+                    final_wealth, final_rev_wealth = w_f, w_r
+                    if gs_verdict is not None:
+                        status = gs_verdict
+                        reason = gs_note
+                        stopped = True
+                        break
+                continue
+
             if len(deltas) <= warmup_n:
                 running_r = max(running_r, abs(shifted))
                 continue
@@ -340,6 +574,7 @@ def run_sequential_evalue_gate(
             g_i = max(-1.0, min(1.0, shifted / eff_r))
             w_fwd = fwd.update(g_i)
             w_rev = rev.update(-g_i)
+            final_wealth, final_rev_wealth = w_fwd, w_rev
             if fixed_r is None:
                 running_r = max(running_r, abs(shifted))
 
@@ -364,6 +599,21 @@ def run_sequential_evalue_gate(
             break
 
     n_pairs = len(deltas)
+    if eff_method == "gs_t" and not stopped and n_pairs > 0:
+        gs_verdict, w_f, w_r, _t_s, gs_note = _evaluate_gs_t_checkpoint(
+            shifted_deltas,
+            k_looks=gs_k_looks,
+            final_n=n_pairs,
+            alpha=alpha,
+            beta=beta,
+            midcheck_n=None,
+            midcheck_min_t=midcheck_min_t,
+        )
+        final_wealth, final_rev_wealth = w_f, w_r
+        if gs_verdict is not None:
+            status = gs_verdict
+            reason = gs_note
+
     mean_d = (sum(deltas) / n_pairs) if n_pairs > 0 else 0.0
     cand_mean = (
         sum(r.primary_metric for r in all_cand) / len(all_cand) if all_cand else 0.0
@@ -372,14 +622,14 @@ def run_sequential_evalue_gate(
     if not reason:
         reason = (
             f"Reached N={n_pairs}/{cap_n} without crossing promotion threshold "
-            f"(W={fwd.wealth:.2f} < {promote_thresh:.1f}, W_rev={rev.wealth:.2f}, "
+            f"(W={final_wealth:.2f} < {promote_thresh:.1f}, W_rev={final_rev_wealth:.2f}, "
             f"{wins}W/{losses}L/{ties}T, mean_delta={mean_d:+.4f})."
         )
 
     return EValueVerdict(
         status=status,
-        wealth=round(fwd.wealth, 6),
-        reverse_wealth=round(rev.wealth, 6),
+        wealth=round(final_wealth, 6),
+        reverse_wealth=round(final_rev_wealth, 6),
         n_pairs=n_pairs,
         wins=wins,
         losses=losses,
@@ -398,9 +648,11 @@ def run_sequential_evalue_gate(
 __all__ = [
     "BettingEProcess",
     "EValueVerdict",
+    "GateMethod",
     "GateMode",
     "GateStatus",
     "PolicySnapshot",
     "evaluate_eprocess_deltas",
+    "evaluate_group_sequential_t",
     "run_sequential_evalue_gate",
 ]

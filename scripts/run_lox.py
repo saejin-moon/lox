@@ -187,20 +187,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--generations", type=int, default=20, help="Number of generations.")
     p.add_argument("--max-inner-iters", type=int, default=6)
-    p.add_argument("--coder-turns", type=int, default=8)
+    p.add_argument("--coder-turns", type=int, default=10)
     p.add_argument("--plateau-patience", type=int, default=3)
     p.add_argument("--base-seeds", type=int, default=64)
     p.add_argument("--dev-seeds", type=int, default=64)
     p.add_argument("--max-steps", type=int, default=10_000)
+    p.add_argument(
+        "--evalue-gate-method",
+        default="gs_t",
+        choices=["gs_t", "ons"],
+        help="Outer promotion test: scale-invariant group-sequential paired t ('gs_t') or bounded ONS ('ons').",
+    )
     p.add_argument("--evalue-batch-size", type=int, default=16)
-    p.add_argument("--evalue-max-n", type=int, default=256)
-    p.add_argument("--evalue-alpha", type=float, default=0.05)
-    p.add_argument("--evalue-beta", type=float, default=0.05)
+    p.add_argument("--evalue-max-n", type=int, default=512)
+    p.add_argument("--evalue-midcheck-n", type=int, default=256)
+    p.add_argument("--evalue-alpha", type=float, default=0.10)
+    p.add_argument("--evalue-beta", type=float, default=0.10)
     p.add_argument(
         "--evalue-scale-r",
         type=float,
         default=None,
-        help="Optional fixed E-value payoff scale R (default: F_{i-1}-predictable adaptive scale).",
+        help="Optional fixed E-value payoff scale R (only used when --evalue-gate-method ons).",
     )
     p.add_argument(
         "--purify-interval",
@@ -335,10 +342,14 @@ def main(argv: list[str] | None = None) -> int:
         base_seeds_n=int(args.base_seeds),
         dev_seeds_n=int(args.dev_seeds),
         max_steps=int(args.max_steps),
+        evalue_gate_method=args.evalue_gate_method,
         evalue_alpha=float(args.evalue_alpha),
         evalue_beta=float(args.evalue_beta),
         evalue_batch_size=int(args.evalue_batch_size),
         evalue_max_n=int(args.evalue_max_n),
+        evalue_midcheck_n=int(args.evalue_midcheck_n)
+        if int(args.evalue_midcheck_n) > 0
+        else None,
         evalue_scale_r=args.evalue_scale_r,
         purify_interval=int(args.purify_interval),
         hot_stall_threshold=int(args.hot_stall_threshold),

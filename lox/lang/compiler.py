@@ -406,6 +406,13 @@ def _build_safe_stdlib_modules() -> dict[str, types.ModuleType]:
 _SAFE_STDLIB_MODULES: dict[str, types.ModuleType] = _build_safe_stdlib_modules()
 
 
+def reseed_episode_rng(seed: int) -> None:
+    """Deterministically seeds policy-accessible `random` and `np.random` for an episode."""
+    s_int = int(seed)
+    random.seed(s_int)
+    np.random.seed(s_int & 0xFFFFFFFF)
+
+
 def _make_scoped_import(scoped_modules: dict[str, types.ModuleType] | None = None):
     """Returns an isolated `__import__` bound strictly to safe stdlib, safe `lox.*` proxies, and this runner's `skills.*` dict."""
     scoped = scoped_modules if scoped_modules is not None else {}

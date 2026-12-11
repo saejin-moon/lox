@@ -54,6 +54,7 @@ from lox.db.schema import get_schema_markdown
 from lox.engine.archive import TemperingArchive, TrackKind
 from lox.engine.evalue_gate import (
     EValueVerdict,
+    GateMethod,
     GateMode,
     PolicySnapshot,
     run_sequential_evalue_gate,
@@ -171,10 +172,13 @@ class OrchestratorConfig:
     base_seeds_n: int = 64
     dev_seeds_n: int = 64
     max_steps: int = 10_000
-    evalue_alpha: float = 0.05
-    evalue_beta: float = 0.05
+    evalue_gate_method: GateMethod | None = None
+    evalue_alpha: float = 0.10
+    evalue_beta: float = 0.10
     evalue_batch_size: int = 16
-    evalue_max_n: int = 256
+    evalue_max_n: int = 512
+    evalue_midcheck_n: int | None = 256
+    evalue_midcheck_min_t: float = 0.50
     evalue_scale_r: float | None = None
     purify_interval: int = 5
     purify_min_loc_reduction: float = 0.20
@@ -186,7 +190,7 @@ class OrchestratorConfig:
     smoke_steps: int = 200
     role: str = "val-hum-law-fem"
     wiki_db_path: str = DEFAULT_WIKI_DB
-    coder_max_turns_per_step: int = 8
+    coder_max_turns_per_step: int = 10
     plateau_patience: int = 3
 
 
@@ -498,6 +502,7 @@ class Orchestrator:
         )
 
         checkpoints: list[InnerCheckpoint] = []
+        evaluated_hashes: dict[str, InnerCheckpoint] = {}
         best_ckpt: InnerCheckpoint | None = None
         audit_feedback: list[AuditFinding] = []
         latest_runs: list[RunRecord] = list(base_runs)
@@ -506,6 +511,19 @@ class Orchestrator:
         consecutive_turn_exhaustions = 0
         no_improve_streak = 0
         next_skip_diagnosis = False
+
+        if parent_policy.policy_hash == self.archive.cold_trunk.policy_hash:
+            base_c_score = execute_contract(
+                contract.contract_code, base_dev_runs, base_dev_runs
+            )
+            evaluated_hashes[parent_policy.policy_hash] = InnerCheckpoint(
+                iteration=0,
+                policy=parent_policy.to_snapshot(),
+                policy_hash=parent_policy.policy_hash,
+                dev_runs=base_dev_runs,
+                contract_score=base_c_score,
+                mean_primary=base_mean,
+            )
 
         def _revert_workspace(target: str) -> str:
             if target == "best" and best_ckpt is not None:
@@ -659,6 +677,65 @@ class Orchestrator:
             cand_hash = compute_policy_hash(cand_code, cand_skills)
             tools.register_policy_source(cand_code, cand_skills)
 
+            cached_ckpt = evaluated_hashes.get(cand_hash)
+            if cached_ckpt is not None:
+                no_improve_streak += 1
+                self.run_store.save_iteration_event(
+                    gen_idx=gen_idx,
+                    iteration=it,
+                    workspace_changed=True,
+                    turns_used=edit_summary.turns_used,
+                    policy_hash_before=edit_summary.policy_hash_before,
+                    policy_hash_after=cand_hash,
+                    hypotheses=edit_summary.hypotheses_recorded,
+                    evidence_tools=edit_summary.evidence_tools_used,
+                    tool_trace=edit_summary.tool_trace,
+                    coder_notes=edit_summary.notes,
+                    validation_ok=True,
+                    validation_error="",
+                    dev_mean_primary=cached_ckpt.mean_primary,
+                    dev_collapses=0,
+                    contract_passed=cached_ckpt.contract_score.passed,
+                    contract_score=cached_ckpt.contract_score.score,
+                    contract_details=cached_ckpt.contract_score.details,
+                    contract_error=cached_ckpt.contract_score.error or "",
+                    auditor_raw_findings=[],
+                    auditor_verified_findings=[],
+                    auditor_raw_text="(skipped: duplicate policy hash)",
+                )
+                coder_session.record_attempt_outcome(
+                    iteration=it,
+                    policy_hash=cand_hash,
+                    changed_files=edit_summary.changed_files,
+                    dev_mean=cached_ckpt.mean_primary,
+                    contract_passed=cached_ckpt.contract_score.passed,
+                    contract_score=cached_ckpt.contract_score.score,
+                    outcome="duplicate_policy_hash",
+                    notes=edit_summary.notes,
+                )
+                if (
+                    int(cfg.plateau_patience) > 0
+                    and no_improve_streak >= int(cfg.plateau_patience)
+                    and best_ckpt is not None
+                ):
+                    exit_reason = "PLATEAU"
+                    break
+                audit_feedback = [
+                    AuditFinding(
+                        seed=None,
+                        start_step=0,
+                        end_step=0,
+                        observed_behavior=(
+                            f"Workspace hash `{cand_hash[:10]}` was already evaluated in this generation "
+                            f"(mean={cached_ckpt.mean_primary:.3f}, score={cached_ckpt.contract_score.score:.4f}). "
+                            "If you reverted with `revert_workspace`, apply a concrete new edit before finishing your turn."
+                        ),
+                        affected_run_fraction=1.0,
+                        kind="duplicate_policy_hash",
+                    )
+                ]
+                continue
+
             dev_cohort_id = f"dev_g{gen_idx}_it{it}_{cand_hash[:8]}"
             dev_runs = self.eval_pool.evaluate(
                 policy_code=cand_code,
@@ -702,6 +779,7 @@ class Orchestrator:
                 mean_primary=dev_mean,
             )
             checkpoints.append(new_ckpt)
+            evaluated_hashes[cand_hash] = new_ckpt
             improved_best = best_ckpt is None or (
                 1 if new_ckpt.contract_score.passed else 0,
                 new_ckpt.contract_score.score,
@@ -900,12 +978,14 @@ class Orchestrator:
             min_purify_loc_reduction=float(cfg.purify_min_loc_reduction),
         )
 
-        # 6. Outer Gate: Anytime-Valid Sequential E-Value Test on Strictly Unseen Seeds
+        # 6. Outer Gate: Group-Sequential / Anytime-Valid Test on Strictly Unseen Seeds
         incumbent_snap = incumbent_entry.to_snapshot()
         promoted = False
         hot_updated = False
         verdict_tags: list[str] = []
         verdict_dicts: list[dict[str, Any]] = []
+        best_hot: tuple[PolicySnapshot, EValueVerdict] | None = None
+        best_hot_key: tuple[int, float, float] | None = None
 
         for f_idx, cand in enumerate(finalists):
             seed_iter = unseen_seeds(gen_idx, start_offset=f_idx * 10_000)
@@ -915,12 +995,15 @@ class Orchestrator:
                 harness_pool=self.eval_pool,
                 unseen_seed_stream=seed_iter,
                 mode=mode,
+                gate_method=cfg.evalue_gate_method,
                 alpha=cfg.evalue_alpha,
                 beta=cfg.evalue_beta,
                 batch_size=cfg.evalue_batch_size,
                 max_n=cfg.evalue_max_n,
                 max_steps=cfg.max_steps,
                 scale_r=cfg.evalue_scale_r,
+                midcheck_n=cfg.evalue_midcheck_n,
+                midcheck_min_t=cfg.evalue_midcheck_min_t,
                 min_purify_loc_reduction=float(cfg.purify_min_loc_reduction),
             )
             verdict_tags.append(
@@ -966,14 +1049,23 @@ class Orchestrator:
                 and verdict.cand_exceptions == 0
                 and verdict.mean_delta > valley_floor
             ):
-                self.archive.update_hot_replica(
-                    cand.policy, verdict, generation=gen_idx
+                hot_key = (
+                    1 if verdict.status != "REJECT_FUTILITY" else 0,
+                    float(verdict.mean_delta),
+                    float(verdict.wealth),
                 )
-                hot_updated = True
+                if best_hot_key is None or hot_key > best_hot_key:
+                    best_hot_key = hot_key
+                    best_hot = (cand.policy, verdict)
 
             self.archive.maybe_insert_diverse_frontier(
                 cand.policy, verdict, generation=gen_idx
             )
+
+        if (not promoted) and best_hot is not None:
+            hot_pol, hot_verd = best_hot
+            self.archive.update_hot_replica(hot_pol, hot_verd, generation=gen_idx)
+            hot_updated = True
 
         if not promoted:
             self.archive.record_no_change(gen_idx)

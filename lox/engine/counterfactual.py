@@ -30,7 +30,7 @@ from lox.core.records import RunRecord, compute_policy_hash, pack_step_offsets
 from lox.db.run_store import RunStore
 from lox.env.base import CheckpointAdapter, EnvHarness
 from lox.env.state import GameState
-from lox.lang.compiler import CompiledPolicy, PolicyRunner
+from lox.lang.compiler import CompiledPolicy, PolicyRunner, reseed_episode_rng
 from lox.lang.instrument import PolicyLoopError
 
 _LOG = logging.getLogger(__name__)
@@ -241,6 +241,10 @@ def _run_branch_continuation(
                 cont_offsets,
             )
 
+        reseed_episode_rng(
+            int(payload.seed if payload.seed is not None else 0) * 1_000_003
+            + int(payload.step_idx)
+        )
         for _ in range(max(1, int(horizon_steps))):
             if harness.done:
                 terminal = "death"

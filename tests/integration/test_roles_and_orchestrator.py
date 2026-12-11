@@ -2816,3 +2816,242 @@ def test_run_lox_parse_args_hybrid_provider_overrides() -> None:
     assert strat_cfg.routing == "nitro"
     assert aud_cfg.provider == "polystrata"
     assert aud_cfg.base_url == "http://127.0.0.1:8080/v1"
+
+
+def test_eval_pool_reseed_makes_random_policy_deterministic() -> None:
+    random_policy = """
+import random
+from lox.env.actions import Action
+
+class Policy:
+    def __init__(self):
+        self._bias = random.randint(0, 100)
+
+    def step(self, state):
+        return random.choice([Action.NORTH, Action.SOUTH, Action.EAST, Action.WEST])
+""".strip()
+    noise_policy = """
+import random
+from lox.env.actions import Action
+
+class Policy:
+    def step(self, state):
+        for _ in range(17):
+            random.random()
+        return Action.WAIT
+""".strip()
+
+    pool = PersistentEvalPool(workers=1, max_steps=15)
+    try:
+        seeds = [101, 102, 103, 104]
+        run_a = pool.evaluate(
+            policy_code=random_policy,
+            seeds=seeds,
+            max_steps=15,
+            cohort_id="det_a",
+            store_replay_bytes=True,
+        )
+        # Perturb worker global RNG in between
+        pool.evaluate(
+            policy_code=noise_policy,
+            seeds=[901, 902, 903],
+            max_steps=15,
+            cohort_id="det_noise",
+            store_replay_bytes=False,
+        )
+        run_b = pool.evaluate(
+            policy_code=random_policy,
+            seeds=list(reversed(seeds)),
+            max_steps=15,
+            cohort_id="det_b",
+            store_replay_bytes=True,
+        )
+        by_seed_a = {r.seed: r for r in run_a}
+        by_seed_b = {r.seed: r for r in run_b}
+        for s in seeds:
+            assert by_seed_a[s].action_bytes == by_seed_b[s].action_bytes
+            assert by_seed_a[s].steps == by_seed_b[s].steps
+            assert by_seed_a[s].primary_metric == by_seed_b[s].primary_metric
+    finally:
+        pool.close()
+
+
+def test_orchestrator_skips_duplicate_hash_eval_and_picks_best_hot_finalist(
+    tmp_path: Path,
+) -> None:
+    db_path = str(tmp_path / "hot_dedup.duckdb")
+    ws_dir = tmp_path / "ws_hot_dedup"
+    base_snap = PolicySnapshot(policy_code=POLICY_BASE)
+    materialize_policy(base_snap, ws_dir)
+    store = RunStore(db_path=db_path)
+    arch = TemperingArchive(base_snap, db_path=db_path, initial_primary=4.0)
+    # Trigger HOT track immediately
+    arch.gens_since_promotion = 2
+
+    pol_ok = POLICY_BASE + "\n# marker_ok\n"
+    pol_bad = POLICY_BASE + "\n# marker_bad\n"
+
+    def score_fn(code: str, _seed: int) -> float:
+        if "marker_ok" in code:
+            return 3.9  # d = -0.10 vs 4.0 (REJECT_MAX_N, mild negative)
+        if "marker_bad" in code:
+            return 3.0  # d = -1.00 vs 4.0 (REJECT_FUTILITY, worse finalist)
+        return 4.0
+
+    pool = _SyntheticEvalPool(score_fn)
+
+    # Contract picks pol_bad as contract-score winner (f_idx=0) and pol_ok as higher mean (f_idx=1);
+    # HOT must still choose pol_ok (-0.10) over pol_bad (-1.00).
+    unreach_contract = """
+def evaluate_contract(cohort, baseline):
+    mean_c = sum(float(r['primary_metric']) for r in cohort) / max(1, len(cohort))
+    return {'passed': mean_c >= 99.0, 'score': 5.0 if abs(mean_c - 3.0) < 0.05 else mean_c, 'details': 'unreach'}
+""".strip()
+
+    def strat_llm_2(*_a: Any) -> dict[str, Any]:
+        return {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "sc1",
+                    "function": {
+                        "name": "submit_contract",
+                        "arguments": json.dumps(
+                            {
+                                "strategic_brief": "hot dedup",
+                                "target_cliff_id": "",
+                                "contract_code": unreach_contract,
+                            }
+                        ),
+                    },
+                }
+            ],
+        }
+
+    iters = {"n": 0}
+    saw_dup_finding = {"ok": False}
+
+    def coder_llm(
+        messages: list[dict[str, Any]],
+        _ts: list[dict[str, Any]],
+        _at: bool,
+        _role: str,
+    ) -> dict[str, Any]:
+        if len(messages) == 2:
+            iters["n"] += 1
+            if (
+                "duplicate policy hash" in str(messages[1].get("content", "")).lower()
+                or "already evaluated" in str(messages[1].get("content", "")).lower()
+            ):
+                saw_dup_finding["ok"] = True
+            it = iters["n"]
+            if it == 1:
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "h1",
+                            "function": {
+                                "name": "record_hypotheses",
+                                "arguments": json.dumps(
+                                    {"hypotheses": ["H1: a", "H2: b"]}
+                                ),
+                            },
+                        },
+                        {
+                            "id": "ev1",
+                            "function": {
+                                "name": "python_slice_logs",
+                                "arguments": json.dumps({"code": "print(len(runs))"}),
+                            },
+                        },
+                    ],
+                }
+            if it == 2:
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "w2",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps(
+                                    {"path": "policy.py", "content": pol_bad}
+                                ),
+                            },
+                        }
+                    ],
+                }
+            if it == 3:
+                # Re-writes exact pol_ok hash (simulating revert without new edit) -> must NOT re-eval!
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "w3",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps(
+                                    {"path": "policy.py", "content": pol_ok}
+                                ),
+                            },
+                        }
+                    ],
+                }
+            return {"content": "done"}
+        if iters["n"] == 1 and len(messages) >= 3:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "w1",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps(
+                                {"path": "policy.py", "content": pol_ok}
+                            ),
+                        },
+                    }
+                ],
+            }
+        return {"content": "done"}
+
+    dev_eval_calls = {"n": 0}
+    orig_eval = pool.evaluate
+
+    def tracked_eval(**kwargs: Any) -> list[RunRecord]:
+        cid = str(kwargs.get("cohort_id", ""))
+        if cid.startswith("dev_"):
+            dev_eval_calls["n"] += 1
+        return orig_eval(**kwargs)
+
+    pool.evaluate = tracked_eval  # type: ignore[method-assign]
+
+    orch = Orchestrator(
+        archive=arch,
+        run_store=store,
+        eval_pool=pool,  # type: ignore[arg-type]
+        strategist=ProactiveStrategist(strat_llm_2),
+        auditor=ExecutionAuditor(lambda *a: {"content": '{"findings": []}'}),
+        coder_llm_fn=coder_llm,
+        workspace_dir=ws_dir,
+        config=OrchestratorConfig(
+            max_inner_iters=4,
+            plateau_patience=3,
+            coder_max_turns_per_step=3,
+            base_seeds_n=4,
+            dev_seeds_n=4,
+            evalue_gate_method="gs_t",
+            evalue_batch_size=16,
+            evalue_max_n=64,
+            smoke_steps=10,
+        ),
+    )
+    summary = orch.run_generation(1)
+    assert summary.track == "HOT"
+    # Only it1 (pol_ok) and it2 (pol_bad) evaluated; it3 duplicate skipped!
+    assert dev_eval_calls["n"] == 2
+    assert saw_dup_finding["ok"] is True
+    assert summary.hot_updated is True
+    # Best HOT finalist (pol_ok, d=-0.10) wins over contract-score winner (pol_bad, d=-1.00)
+    assert arch.hot_replica.policy_hash == compute_policy_hash(pol_ok)

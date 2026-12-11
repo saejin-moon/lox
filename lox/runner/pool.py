@@ -28,6 +28,7 @@ from lox.lang.compiler import (
     CompiledPolicy,
     compile_policy_package,
     prewarm_numpy_internals,
+    reseed_episode_rng,
 )
 from lox.lang.validator import PolicyValidationError
 from lox.ui.console import ui
@@ -115,6 +116,7 @@ def run_single_episode(task: dict[str, Any]) -> RunRecord:
         # an identical `options_fingerprint` with zero menu-linger drift.
         harness.allow_menu_linger = True if override_ml is None else bool(override_ml)
     compiled = _get_compiled_policy(policy_code, skills=skills)
+    reseed_episode_rng(seed)
     runner = compiled.create_runner()
 
     state = harness.reset(seed=seed)

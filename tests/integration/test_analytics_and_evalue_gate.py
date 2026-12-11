@@ -19,6 +19,7 @@ from lox.engine.evalue_gate import (
     BettingEProcess,
     PolicySnapshot,
     evaluate_eprocess_deltas,
+    evaluate_group_sequential_t,
     run_sequential_evalue_gate,
 )
 from lox.env.actions import Action
@@ -464,3 +465,91 @@ def test_sequential_evalue_gate_modes_safety_and_zero_outer_leakage() -> None:
         assert v_live.ties == 4
     finally:
         live_pool.close()
+
+
+def test_group_sequential_t_null_validity_and_outlier_resilience() -> None:
+    """
+    Verifies scale-invariant Group-Sequential Paired t-Test (`gs_t`):
+    - Controls Type-I error <= alpha across symmetric, right/left-skewed, and +-20 outlier nulls
+    - Preserves high promotion power (> 70%) on incremental +0.25 gains & outlier-heavy regimes
+    - Stops flat/weak candidates early at midcheck_n=256 and regressions via futility
+    """
+    rng = np.random.default_rng(2027)
+    alpha = 0.10
+    n_trials = 600
+
+    for label, dist_fn in (
+        ("sym", lambda n: rng.choice([-2.0, -1.0, 0.0, 1.0, 2.0], size=n)),
+        ("right_skew", lambda n: rng.choice([-1.0, 3.0], size=n, p=[0.75, 0.25])),
+        ("left_skew", lambda n: rng.choice([1.0, -3.0], size=n, p=[0.75, 0.25])),
+        (
+            "outlier_20",
+            lambda n: np.where(
+                rng.random(n) < 0.04,
+                rng.choice([-20.0, 20.0], size=n),
+                rng.normal(0.0, 2.0, size=n),
+            ),
+        ),
+    ):
+        fp = sum(
+            1
+            for _ in range(n_trials)
+            if evaluate_group_sequential_t(
+                dist_fn(512),
+                alpha=alpha,
+                beta=0.10,
+                midcheck_n=256,
+                midcheck_min_t=0.50,
+            )[0]
+            == "PROMOTE"
+        )
+        assert fp / n_trials <= alpha + 0.015, f"{label} null FPR={fp}/{n_trials}"
+
+    # Incremental +0.25 dlvl gain promotes with strong power despite max_n=512 / midcheck=256
+    tp_small = sum(
+        1
+        for _ in range(300)
+        if evaluate_group_sequential_t(
+            np.round(rng.normal(0.25, 1.9, size=512)),
+            alpha=alpha,
+            beta=0.10,
+            midcheck_n=256,
+            midcheck_min_t=0.50,
+        )[0]
+        == "PROMOTE"
+    )
+    assert tp_small / 300 >= 0.70, f"Low GS-t power on +0.25 gain: {tp_small}/300"
+
+    # Down-the-line outlier regime: +0.50 mean gain with +-20 tail outliers keeps >= 60% power
+    tp_out = sum(
+        1
+        for _ in range(300)
+        if evaluate_group_sequential_t(
+            np.where(
+                rng.random(512) < 0.04,
+                rng.choice([-20.0, 20.0], size=512),
+                rng.normal(0.50, 2.0, size=512),
+            ),
+            alpha=alpha,
+            beta=0.10,
+            midcheck_n=256,
+            midcheck_min_t=0.50,
+        )[0]
+        == "PROMOTE"
+    )
+    assert tp_out / 300 >= 0.60, f"Low GS-t power under +-20 outliers: {tp_out}/300"
+
+    # Flat/negative candidate stops early at midcheck_n=256 instead of running all 512 pairs
+    st_mid, _, _, n_mid = evaluate_group_sequential_t(
+        [0.0] * 512, alpha=alpha, beta=0.10, midcheck_n=256, midcheck_min_t=0.50
+    )
+    assert st_mid == "REJECT_MAX_N"
+    assert n_mid == 256
+
+    # Regression aborts early with REJECT_FUTILITY
+    st_fut, _, w_rev, n_fut = evaluate_group_sequential_t(
+        rng.normal(-0.8, 1.2, size=512), alpha=alpha, beta=0.10, midcheck_n=256
+    )
+    assert st_fut == "REJECT_FUTILITY"
+    assert n_fut <= 128
+    assert w_rev >= 10.0
