@@ -18,8 +18,10 @@ from lox.core.records import RunRecord, pack_step_offsets
 from lox.engine.evalue_gate import (
     BettingEProcess,
     PolicySnapshot,
+    bounded_branch_survival_score,
     evaluate_eprocess_deltas,
     evaluate_group_sequential_t,
+    paired_progress_delta,
     run_sequential_evalue_gate,
 )
 from lox.env.actions import Action
@@ -553,3 +555,104 @@ def test_group_sequential_t_null_validity_and_outlier_resilience() -> None:
     assert st_fut == "REJECT_FUTILITY"
     assert n_fut <= 128
     assert w_rev >= 10.0
+
+
+def test_bounded_branch_survival_tiebreaker() -> None:
+    """
+    Verifies the bounded branch/XP/score tiebreaker:
+    - Bounded strictly in [0.0, 0.45] and ignores raw turns/steps (zero idle gaming)
+    - Never overrides even a 1-floor depth difference
+    - Breaks exact primary_metric ties cleanly inside `run_sequential_evalue_gate`
+    """
+    idle_run = _make_run("idle", seed=1, primary=4.0)
+    idle_run.aux_metrics.update(
+        {
+            "turns": 9999.0,
+            "dungeons_visited": 1.0,
+            "xp_level": 1.0,
+            "score": 0.0,
+        }
+    )
+    assert bounded_branch_survival_score(idle_run) == 0.0
+
+    maxed_run = _make_run("maxed", seed=1, primary=3.0)
+    maxed_run.aux_metrics.update(
+        {
+            "dungeons_visited": 99.0,
+            "xp_level": 99.0,
+            "score": 9_999_999.0,
+        }
+    )
+    assert bounded_branch_survival_score(maxed_run) == 0.45
+
+    # Deeper depth beats extreme aux on a shallower floor
+    assert paired_progress_delta(maxed_run, idle_run, use_tiebreaker=True) == (
+        -1.0,
+        -1.0,
+    )
+
+    # Equal depth breaks cleanly by branch/XP/score unless disabled
+    rich_eq = _make_run("rich_eq", seed=1, primary=4.0)
+    rich_eq.aux_metrics.update(
+        {"dungeons_visited": 2.0, "xp_level": 4.0, "score": 1200.0}
+    )
+    raw_d, eff_d = paired_progress_delta(rich_eq, idle_run, use_tiebreaker=True)
+    assert raw_d == 0.0
+    assert 0.10 < eff_d <= 0.45
+    assert paired_progress_delta(rich_eq, idle_run, use_tiebreaker=False) == (0.0, 0.0)
+
+    class _TieBreakPool:
+        def evaluate(
+            self,
+            policy_code: str,
+            seeds: list[int],
+            skills: dict[str, str] | None = None,
+            max_steps: int = 10_000,
+            cohort_id: str = "cohort",
+            store_replay_bytes: bool = False,
+            allow_menu_linger: bool | None = None,
+        ) -> list[RunRecord]:
+            is_cand = "CAND" in policy_code
+            out: list[RunRecord] = []
+            for s in seeds:
+                rec = _make_run(f"{cohort_id}_{s}", seed=s, primary=4.0)
+                rec.aux_metrics.update(
+                    {
+                        "dungeons_visited": 2.0 + float(s % 2),
+                        "xp_level": 4.0,
+                        "score": 800.0 + float(s % 50),
+                    }
+                    if is_cand
+                    else {"dungeons_visited": 1.0, "xp_level": 2.0, "score": 150.0}
+                )
+                out.append(rec)
+            return out
+
+    pool = _TieBreakPool()
+    inc_pol = PolicySnapshot("# INC\nx = 1\n")
+    cand_pol = PolicySnapshot("# CAND\nx = 2\n")
+
+    v_on = run_sequential_evalue_gate(
+        cand_pol,
+        inc_pol,
+        pool,  # type: ignore[arg-type]
+        range(1000, 1256),
+        batch_size=16,
+        max_n=128,
+        use_tiebreaker=True,
+    )
+    assert v_on.status == "PROMOTE"
+    assert v_on.ties == v_on.n_pairs
+    assert v_on.mean_delta == 0.0
+    assert "tiebreak" in v_on.reason
+
+    v_off = run_sequential_evalue_gate(
+        cand_pol,
+        inc_pol,
+        pool,  # type: ignore[arg-type]
+        range(2000, 2256),
+        batch_size=16,
+        max_n=128,
+        use_tiebreaker=False,
+    )
+    assert v_off.status == "REJECT_MAX_N"

@@ -221,6 +221,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--evalue-alpha", type=float, default=0.10)
     p.add_argument("--evalue-beta", type=float, default=0.10)
     p.add_argument(
+        "--no-evalue-tiebreaker",
+        action="store_true",
+        help="Disable bounded branch/XP/score tiebreaking on equal-depth pairs.",
+    )
+    p.add_argument(
         "--evalue-scale-r",
         type=float,
         default=None,
@@ -369,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
         evalue_midcheck_n=int(args.evalue_midcheck_n)
         if int(args.evalue_midcheck_n) > 0
         else None,
+        evalue_use_tiebreaker=not bool(args.no_evalue_tiebreaker),
         evalue_scale_r=args.evalue_scale_r,
         purify_interval=int(args.purify_interval),
         hot_stall_threshold=int(args.hot_stall_threshold),

@@ -378,6 +378,53 @@ def _coerce_policy(obj: Any) -> PolicySnapshot:
     raise TypeError(f"Unsupported policy representation: {type(obj).__name__}")
 
 
+def _aux_float(aux: Any, key: str, default: float) -> float:
+    if not isinstance(aux, dict):
+        return default
+    val = aux.get(key)
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def bounded_branch_survival_score(run: RunRecord) -> float:
+    """
+    Bounded sub-integer progression signal in `[0.0, 0.45]` used ONLY to break
+    exact `primary_metric` ties on paired seeds (`< 0.50` so it never overrides a
+    1-floor depth difference, and ignores raw `turns`/`steps` to prevent idling).
+    """
+    aux = run.aux_metrics
+    branches = max(0.0, _aux_float(aux, "dungeons_visited", 1.0) - 1.0)
+    xp_lvl = max(0.0, _aux_float(aux, "xp_level", 1.0) - 1.0)
+    score = max(0.0, _aux_float(aux, "score", 0.0))
+    b_branch = 0.06 * min(4.0, branches)
+    b_xp = 0.015 * min(10.0, xp_lvl)
+    b_score = 0.06 * min(1.0, math.log1p(score) / math.log1p(2500.0))
+    return min(0.45, b_branch + b_xp + b_score)
+
+
+def paired_progress_delta(
+    cand: RunRecord,
+    inc: RunRecord,
+    *,
+    use_tiebreaker: bool = True,
+) -> tuple[float, float]:
+    """
+    Returns `(raw_depth_delta, effective_delta)`. When `use_tiebreaker=True` and paired
+    runs tie on `primary_metric`, breaks ties cleanly via `bounded_branch_survival_score`.
+    """
+    raw_d = float(cand.primary_metric) - float(inc.primary_metric)
+    if (not use_tiebreaker) or abs(raw_d) > 1e-9:
+        return raw_d, raw_d
+    return raw_d, bounded_branch_survival_score(cand) - bounded_branch_survival_score(
+        inc
+    )
+
+
 def _take_seeds(seed_iter: Iterator[int], count: int) -> list[int]:
     out: list[int] = []
     for _ in range(count):
@@ -409,6 +456,7 @@ def run_sequential_evalue_gate(
     midcheck_min_t: float = 0.50,
     non_inferiority_margin: float = 0.25,
     min_purify_loc_reduction: float = 0.20,
+    use_tiebreaker: bool = True,
     store_replay_bytes: bool = False,
 ) -> EValueVerdict:
     """
@@ -471,6 +519,8 @@ def run_sequential_evalue_gate(
     wins = 0
     losses = 0
     ties = 0
+    tiebreak_wins = 0
+    tiebreak_losses = 0
     cand_exc = 0
     inc_exc = 0
 
@@ -530,9 +580,11 @@ def run_sequential_evalue_gate(
             cand_exc += c_e
             inc_exc += i_e
 
-            d_i = float(r_cand.primary_metric) - float(r_inc.primary_metric)
+            d_i, eff_d_i = paired_progress_delta(
+                r_cand, r_inc, use_tiebreaker=bool(use_tiebreaker)
+            )
             deltas.append(d_i)
-            shifted = d_i + margin
+            shifted = eff_d_i + margin
             shifted_deltas.append(shifted)
             if d_i > 1e-9:
                 wins += 1
@@ -540,6 +592,10 @@ def run_sequential_evalue_gate(
                 losses += 1
             else:
                 ties += 1
+                if eff_d_i > 1e-9:
+                    tiebreak_wins += 1
+                elif eff_d_i < -1e-9:
+                    tiebreak_losses += 1
 
             if cand_exc > 0:
                 status = "REJECT_SAFETY"
@@ -620,10 +676,19 @@ def run_sequential_evalue_gate(
     )
     inc_mean = sum(r.primary_metric for r in all_inc) / len(all_inc) if all_inc else 0.0
     if not reason:
+        tb_note = (
+            f" (tiebreak {tiebreak_wins}W/{tiebreak_losses}L)"
+            if (tiebreak_wins or tiebreak_losses)
+            else ""
+        )
         reason = (
             f"Reached N={n_pairs}/{cap_n} without crossing promotion threshold "
             f"(W={final_wealth:.2f} < {promote_thresh:.1f}, W_rev={final_rev_wealth:.2f}, "
-            f"{wins}W/{losses}L/{ties}T, mean_delta={mean_d:+.4f})."
+            f"{wins}W/{losses}L/{ties}T{tb_note}, mean_delta={mean_d:+.4f})."
+        )
+    elif tiebreak_wins or tiebreak_losses:
+        reason = (
+            f"{reason} [tiebreak {tiebreak_wins}W/{tiebreak_losses}L on depth ties]"
         )
 
     return EValueVerdict(
@@ -652,7 +717,9 @@ __all__ = [
     "GateMode",
     "GateStatus",
     "PolicySnapshot",
+    "bounded_branch_survival_score",
     "evaluate_eprocess_deltas",
     "evaluate_group_sequential_t",
+    "paired_progress_delta",
     "run_sequential_evalue_gate",
 ]

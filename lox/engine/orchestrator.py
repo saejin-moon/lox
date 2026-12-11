@@ -181,6 +181,7 @@ class OrchestratorConfig:
     evalue_max_n: int = 512
     evalue_midcheck_n: int | None = 256
     evalue_midcheck_min_t: float = 0.50
+    evalue_use_tiebreaker: bool = True
     evalue_scale_r: float | None = None
     purify_interval: int = 5
     purify_min_loc_reduction: float = 0.20
@@ -1012,6 +1013,7 @@ class Orchestrator:
                 scale_r=cfg.evalue_scale_r,
                 midcheck_n=cfg.evalue_midcheck_n,
                 midcheck_min_t=cfg.evalue_midcheck_min_t,
+                use_tiebreaker=cfg.evalue_use_tiebreaker,
                 min_purify_loc_reduction=float(cfg.purify_min_loc_reduction),
             )
             verdict_tags.append(
