@@ -172,6 +172,8 @@ class OrchestratorConfig:
     base_seeds_n: int = 64
     dev_seeds_n: int = 64
     max_steps: int = 10_000
+    steps_per_dlvl: int = 2_500
+    hard_max_steps: int = 100_000
     evalue_gate_method: GateMethod | None = None
     evalue_alpha: float = 0.10
     evalue_beta: float = 0.10
@@ -439,7 +441,13 @@ class Orchestrator:
                 self.checkpoint_adapter, NetHackCheckpointAdapter
             ):
                 nh_adapter = self.checkpoint_adapter
-                h_factory = lambda: nh_adapter.make_harness(max_steps=cfg.max_steps)  # noqa: E731
+                cf_max_steps = max(cfg.max_steps, cfg.hard_max_steps)
+
+                def _make_cf_harness() -> EnvHarness:
+                    return nh_adapter.make_harness(max_steps=cf_max_steps)
+
+                h_factory = _make_cf_harness
+
             if h_factory is not None:
                 f_surface = FrontierToolSurface(
                     store=self.frontier_store,

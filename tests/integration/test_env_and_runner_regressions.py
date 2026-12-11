@@ -281,3 +281,152 @@ def test_download_experts_writes_zero_synthetic_ticks(tmp_path) -> None:
         assert n_ticks == 0
     finally:
         con.close()
+
+
+def test_compute_adaptive_step_budget_and_pool_expansion(monkeypatch) -> None:
+    """Verifies adaptive dlvl/branch step budget math and dynamic `harness.max_steps` expansion."""
+    from dataclasses import dataclass
+
+    import lox.runner.pool as pool_mod
+    from lox.runner.pool import PersistentEvalPool, compute_adaptive_step_budget
+    from scripts.run_lox import parse_args
+
+    assert (
+        compute_adaptive_step_budget(
+            10_000, max_depth=10, dungeons_visited=3, steps_per_dlvl=0
+        )
+        == 10_000
+    )
+    assert (
+        compute_adaptive_step_budget(
+            10_000,
+            max_depth=1,
+            dungeons_visited=1,
+            steps_per_dlvl=2_500,
+            hard_max_steps=100_000,
+        )
+        == 10_000
+    )
+    assert (
+        compute_adaptive_step_budget(
+            10_000,
+            max_depth=5,
+            dungeons_visited=1,
+            steps_per_dlvl=2_500,
+            hard_max_steps=100_000,
+        )
+        == 20_000
+    )
+    assert (
+        compute_adaptive_step_budget(
+            10_000,
+            max_depth=5,
+            dungeons_visited=2,
+            steps_per_dlvl=2_500,
+            hard_max_steps=100_000,
+        )
+        == 22_500
+    )
+    assert (
+        compute_adaptive_step_budget(
+            10_000,
+            max_depth=50,
+            dungeons_visited=4,
+            steps_per_dlvl=2_500,
+            hard_max_steps=100_000,
+        )
+        == 100_000
+    )
+
+    @dataclass
+    class _FakeState:
+        step_count: int
+        turn: int
+        depth: int
+        dungeon_num: int = 0
+        y: int = 5
+        x: int = 5
+        hp: int = 10
+        max_hp: int = 10
+        ac: int = 10
+        xp_level: int = 1
+        score: int = 0
+        hunger_state: int = 1
+        message: str = ""
+        gold: int = 0
+        encumbrance: int = 0
+        inventory: tuple = ()
+
+    class _FakeHarness:
+        def __init__(self, max_steps: int) -> None:
+            self.max_steps = max_steps
+            self.step_count = 0
+            self.done = False
+            self.action_bytes = bytearray()
+            self.step_byte_offsets = [0]
+            self.seed = 0
+
+        def reset(self, seed: int) -> _FakeState:
+            self.seed = int(seed)
+            self.step_count = 0
+            self.done = False
+            self.action_bytes = bytearray()
+            self.step_byte_offsets = [0]
+            return _FakeState(step_count=0, turn=0, depth=1)
+
+        def step(self, _act):
+            self.step_count += 1
+            self.action_bytes.append(ord("."))
+            self.step_byte_offsets.append(len(self.action_bytes))
+            # Seed 2 descends to depth=2 at step 2 and depth=3 at step 4; seed 1 stays at depth=1
+            depth = 1
+            if self.seed == 2:
+                depth = (
+                    3 if self.step_count >= 4 else (2 if self.step_count >= 2 else 1)
+                )
+            truncated = self.step_count >= self.max_steps
+            self.done = truncated
+            return (
+                _FakeState(
+                    step_count=self.step_count, turn=self.step_count, depth=depth
+                ),
+                self.done,
+                {"action_name": "WAIT", "truncated": truncated},
+            )
+
+    monkeypatch.setattr(
+        pool_mod,
+        "_get_worker_harness",
+        lambda role, max_steps, benchmark="nethack": _FakeHarness(max_steps),
+    )
+
+    pool = PersistentEvalPool(
+        workers=1,
+        max_steps=5,
+        steps_per_dlvl=6,
+        hard_max_steps=17,
+    )
+    try:
+        runs = pool.evaluate(
+            policy_code=(
+                "from lox.env.actions import Action\n"
+                "class Policy:\n"
+                "    def step(self, s): return Action.WAIT\n"
+            ),
+            seeds=[1, 2],
+            cohort_id="adapt_test",
+        )
+        by_seed = {r.seed: r for r in runs}
+        assert by_seed[1].steps == 5
+        assert by_seed[1].primary_metric == 1.0
+        assert by_seed[1].terminal_reason == "horizon"
+        # Seed 2 reaches depth=3 (+2 progress -> 5 + 2*6 = 17 steps!)
+        assert by_seed[2].steps == 17
+        assert by_seed[2].primary_metric == 3.0
+        assert by_seed[2].terminal_reason == "horizon"
+    finally:
+        pool.close()
+
+    args = parse_args(["--steps-per-dlvl", "3000", "--hard-max-steps", "80000"])
+    assert int(args.steps_per_dlvl) == 3000
+    assert int(args.hard_max_steps) == 80000

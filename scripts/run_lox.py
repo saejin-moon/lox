@@ -191,7 +191,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--plateau-patience", type=int, default=3)
     p.add_argument("--base-seeds", type=int, default=64)
     p.add_argument("--dev-seeds", type=int, default=64)
-    p.add_argument("--max-steps", type=int, default=10_000)
+    p.add_argument(
+        "--max-steps",
+        type=int,
+        default=10_000,
+        help="Base episode step budget at Dlvl 1.",
+    )
+    p.add_argument(
+        "--steps-per-dlvl",
+        type=int,
+        default=2_500,
+        help="Extra steps unlocked per additional depth or dungeon branch reached (0 disables adaptive budget).",
+    )
+    p.add_argument(
+        "--hard-max-steps",
+        type=int,
+        default=100_000,
+        help="Maximum adaptive step budget cap per episode.",
+    )
     p.add_argument(
         "--evalue-gate-method",
         default="gs_t",
@@ -342,6 +359,8 @@ def main(argv: list[str] | None = None) -> int:
         base_seeds_n=int(args.base_seeds),
         dev_seeds_n=int(args.dev_seeds),
         max_steps=int(args.max_steps),
+        steps_per_dlvl=max(0, int(args.steps_per_dlvl)),
+        hard_max_steps=max(int(args.max_steps), int(args.hard_max_steps)),
         evalue_gate_method=args.evalue_gate_method,
         evalue_alpha=float(args.evalue_alpha),
         evalue_beta=float(args.evalue_beta),
@@ -364,10 +383,14 @@ def main(argv: list[str] | None = None) -> int:
     eval_pool = PersistentEvalPool(
         workers=max(1, int(args.workers)),
         role=str(args.role),
+        max_steps=int(args.max_steps),
+        steps_per_dlvl=max(0, int(args.steps_per_dlvl)),
+        hard_max_steps=max(int(args.max_steps), int(args.hard_max_steps)),
     )
     frontier_store = FrontierCheckpointStore(db_path=args.db_path)
     ckpt_adapter = NetHackCheckpointAdapter(
-        role=str(args.role), max_steps=int(args.max_steps)
+        role=str(args.role),
+        max_steps=max(int(args.max_steps), int(args.hard_max_steps)),
     )
     try:
         orch = Orchestrator(

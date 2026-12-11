@@ -89,6 +89,31 @@ def _init_worker(role: str, max_steps: int, benchmark: str = "nethack") -> None:
     _get_worker_harness(role, max_steps, benchmark=benchmark)
 
 
+def compute_adaptive_step_budget(
+    base_max_steps: int,
+    *,
+    max_depth: int,
+    dungeons_visited: int = 1,
+    steps_per_dlvl: int = 0,
+    hard_max_steps: int | None = None,
+) -> int:
+    """
+    Computes an episode's step budget scaled dynamically by dungeon progress.
+    Shallow stalls stay strictly bounded by `base_max_steps`, while reaching
+    deeper levels or new dungeon branches unlocks `steps_per_dlvl` extra steps
+    per milestone up to `hard_max_steps`.
+    """
+    base = max(1, int(base_max_steps))
+    bonus_rate = max(0, int(steps_per_dlvl))
+    if bonus_rate <= 0:
+        return base
+    progress = max(0, int(max_depth) - 1) + max(0, int(dungeons_visited) - 1)
+    budget = base + progress * bonus_rate
+    if hard_max_steps is not None:
+        budget = min(max(base, int(hard_max_steps)), budget)
+    return budget
+
+
 def run_single_episode(task: dict[str, Any]) -> RunRecord:
     """
     Lean episode runner: zero per-tick dict allocation and zero `ticks` table writes.
@@ -99,7 +124,17 @@ def run_single_episode(task: dict[str, Any]) -> RunRecord:
     seed = int(task["seed"])
     run_id = str(task["run_id"])
     role = str(task.get("role", "val-hum-law-fem"))
-    max_steps = int(task.get("max_steps", 10_000))
+    base_max_steps = int(task.get("max_steps", 10_000))
+    steps_per_dlvl = int(task.get("steps_per_dlvl", 0))
+    raw_hard = task.get("hard_max_steps")
+    hard_max_steps = int(raw_hard) if raw_hard is not None else None
+    eff_max_steps = compute_adaptive_step_budget(
+        base_max_steps,
+        max_depth=1,
+        dungeons_visited=1,
+        steps_per_dlvl=steps_per_dlvl,
+        hard_max_steps=hard_max_steps,
+    )
     policy_code = str(task["policy_code"])
     skills: dict[str, str] | None = task.get("skills")
     policy_hash = str(
@@ -109,7 +144,7 @@ def run_single_episode(task: dict[str, Any]) -> RunRecord:
     store_replay_bytes = bool(task.get("store_replay_bytes", True))
 
     adapter = get_adapter(benchmark)
-    harness = _get_worker_harness(role, max_steps, benchmark=benchmark)
+    harness = _get_worker_harness(role, eff_max_steps, benchmark=benchmark)
     if hasattr(harness, "allow_menu_linger"):
         override_ml = task.get("allow_menu_linger")
         # Standardized to True so checkpoints and reference replays share identical menu handling
@@ -208,6 +243,18 @@ def run_single_episode(task: dict[str, Any]) -> RunRecord:
             )
             last_live = snap
             last_live_state = next_state
+            if steps_per_dlvl > 0:
+                next_budget = compute_adaptive_step_budget(
+                    base_max_steps,
+                    max_depth=max_depth,
+                    dungeons_visited=len(visited_dungeons),
+                    steps_per_dlvl=steps_per_dlvl,
+                    hard_max_steps=hard_max_steps,
+                )
+                if next_budget > eff_max_steps:
+                    eff_max_steps = next_budget
+                    if hasattr(harness, "max_steps"):
+                        harness.max_steps = eff_max_steps
         recent_snaps.append(snap)
 
         state = next_state
@@ -223,7 +270,7 @@ def run_single_episode(task: dict[str, Any]) -> RunRecord:
         terminal_reason = "exception"
     elif stalled_zero_turn:
         terminal_reason = "zero_turn_stall"
-    elif truncated or int(harness.step_count) >= max_steps:
+    elif truncated or int(harness.step_count) >= eff_max_steps:
         terminal_reason = "horizon"
     else:
         terminal_reason = "death"
@@ -329,6 +376,8 @@ class PersistentEvalPool:
         role: str = "val-hum-law-fem",
         max_steps: int = 10_000,
         benchmark: str = "nethack",
+        steps_per_dlvl: int = 0,
+        hard_max_steps: int | None = None,
     ) -> None:
         self.workers = (
             max(1, int(workers))
@@ -338,6 +387,12 @@ class PersistentEvalPool:
         self.role = str(role)
         self.max_steps = int(max_steps)
         self.benchmark = str(benchmark)
+        self.steps_per_dlvl = max(0, int(steps_per_dlvl))
+        self.hard_max_steps = (
+            max(self.max_steps, int(hard_max_steps))
+            if hard_max_steps is not None
+            else None
+        )
         self._pool: Any = None
         self._pool_lock = threading.RLock()
         self._pool_cond = threading.Condition(self._pool_lock)
@@ -442,6 +497,8 @@ class PersistentEvalPool:
         cohort_id: str = "cohort",
         store_replay_bytes: bool = True,
         allow_menu_linger: bool | None = None,
+        steps_per_dlvl: int | None = None,
+        hard_max_steps: int | None = None,
     ) -> list[RunRecord]:
         """
         Lean cohort evaluator returning `list[RunRecord]` with zero per-tick dict
@@ -450,6 +507,14 @@ class PersistentEvalPool:
         if not seeds:
             return []
         eff_max_steps = int(max_steps) if max_steps is not None else int(self.max_steps)
+        eff_per_dlvl = (
+            max(0, int(steps_per_dlvl))
+            if steps_per_dlvl is not None
+            else int(self.steps_per_dlvl)
+        )
+        eff_hard_max = (
+            int(hard_max_steps) if hard_max_steps is not None else self.hard_max_steps
+        )
         p_hash = compute_policy_hash(policy_code, skills)
         tasks = [
             {
@@ -457,6 +522,8 @@ class PersistentEvalPool:
                 "seed": int(s),
                 "role": self.role,
                 "max_steps": eff_max_steps,
+                "steps_per_dlvl": eff_per_dlvl,
+                "hard_max_steps": eff_hard_max,
                 "policy_code": policy_code,
                 "skills": skills,
                 "policy_hash": p_hash,
