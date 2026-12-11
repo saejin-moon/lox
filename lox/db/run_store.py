@@ -14,7 +14,11 @@ from typing import Any
 
 import pyarrow as pa
 
-from lox.core.records import RunRecord
+from lox.core.records import (
+    RunRecord,
+    compress_replay_blob,
+    decompress_replay_blob,
+)
 from lox.db.schema import DEFAULT_DB_PATH, connect_db, init_db
 from lox.db.sql_guard import (
     strip_sql_comments_and_literals,
@@ -68,8 +72,8 @@ def _row_to_run_record(row: tuple[Any, ...]) -> RunRecord:
         action_hist={str(k): int(v) for k, v in act_hist.items()},
         fn_call_counts={str(k): int(v) for k, v in fn_counts.items()},
         entropy_collapse_step=None if ent_step is None else int(ent_step),
-        action_bytes=bytes(act_bytes) if act_bytes is not None else b"",
-        step_byte_offsets=bytes(step_offsets) if step_offsets is not None else b"",
+        action_bytes=decompress_replay_blob(act_bytes),
+        step_byte_offsets=decompress_replay_blob(step_offsets),
     )
 
 
@@ -135,10 +139,11 @@ class RunStore:
                 for r in records
             ],
             "action_bytes": [
-                bytes(r.action_bytes) if store_replay_bytes else b"" for r in records
+                compress_replay_blob(r.action_bytes) if store_replay_bytes else b""
+                for r in records
             ],
             "step_byte_offsets": [
-                bytes(r.step_byte_offsets) if store_replay_bytes else b""
+                compress_replay_blob(r.step_byte_offsets) if store_replay_bytes else b""
                 for r in records
             ],
         }
@@ -296,6 +301,11 @@ class RunStore:
         hot_updated: bool,
         verdicts: list[dict[str, Any]],
         usage_summary: dict[str, Any],
+        cold_benchmark_primary: float | None = None,
+        cold_benchmark_p95: float | None = None,
+        gen0_benchmark_primary: float | None = None,
+        gen0_benchmark_p95: float | None = None,
+        cold_vs_gen0_delta: float | None = None,
     ) -> None:
         """Persists O(1) per-generation synthesis telemetry into `generations`."""
         con = connect_db(self.db_path, read_only=False)
@@ -306,8 +316,10 @@ class RunStore:
                     gen_idx, mode, track, parent_hash, baseline_mean_primary,
                     target_cliff_id, strategic_brief, contract_code,
                     inner_iterations, inner_exit_reason, checkpoints_evaluated,
-                    promoted, hot_updated, verdicts_json, usage_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    promoted, hot_updated, verdicts_json, usage_json,
+                    cold_benchmark_primary, cold_benchmark_p95,
+                    gen0_benchmark_primary, gen0_benchmark_p95, cold_vs_gen0_delta
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     int(gen_idx),
@@ -325,6 +337,11 @@ class RunStore:
                     bool(hot_updated),
                     json.dumps(verdicts),
                     json.dumps(usage_summary),
+                    cold_benchmark_primary,
+                    cold_benchmark_p95,
+                    gen0_benchmark_primary,
+                    gen0_benchmark_p95,
+                    cold_vs_gen0_delta,
                 ],
             )
         finally:

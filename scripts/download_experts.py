@@ -74,8 +74,10 @@ def main() -> None:
     )
     con = connect_db(args.db_path, read_only=True)
     try:
-        n_runs = con.execute("SELECT COUNT(*) FROM expert_runs").fetchone()[0]
-        n_ticks = con.execute("SELECT COUNT(*) FROM expert_ticks").fetchone()[0]
+        r_row = con.execute("SELECT COUNT(*) FROM expert_runs").fetchone()
+        t_row = con.execute("SELECT COUNT(*) FROM expert_ticks").fetchone()
+        n_runs = int(r_row[0]) if r_row is not None and r_row[0] is not None else 0
+        n_ticks = int(t_row[0]) if t_row is not None and t_row[0] is not None else 0
     finally:
         con.close()
 

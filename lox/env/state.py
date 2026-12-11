@@ -13,7 +13,12 @@ from typing import Any
 import numpy as np
 from nle import nethack as _nle_nh
 
-from lox.env.grid_utils import astar_next_step, bfs_distance_grid
+from lox.env.grid_utils import (
+    astar_next_step,
+    bfs_distance_grid,
+    multi_source_bfs_distance_grid,
+    weighted_dijkstra_grid,
+)
 from lox.env.memory import FloorMemory, WorldMemory
 from lox.env.types import (
     _ASCII_TRANS_TABLE,
@@ -51,6 +56,7 @@ from lox.env.types import (
     _IS_WARNING_LUT,
     _IS_WATER_GLYPH_LUT,
     _MAX_GLYPH,
+    _MG_DETECT,
     _MG_INVIS,
     _MG_PET,
     _MG_RIDDEN,
@@ -280,6 +286,60 @@ class GameState:
         return bl[11] if len(bl) > 11 else 0
 
     @property
+    def in_mines(self) -> bool:
+        return self.dungeon_num == 2
+
+    @property
+    def in_quest(self) -> bool:
+        return self.dungeon_num == 3
+
+    @property
+    def in_sokoban(self) -> bool:
+        return self.dungeon_num == 4
+
+    @property
+    def in_ludios(self) -> bool:
+        return self.dungeon_num == 5
+
+    @property
+    def in_vlad(self) -> bool:
+        return self.dungeon_num == 6
+
+    @property
+    def in_gehennom(self) -> bool:
+        return self.dungeon_num in (1, 6)
+
+    @property
+    def in_planes(self) -> bool:
+        return self.dungeon_num == 7 or self.depth <= 0
+
+    @property
+    def branch_name(self) -> str:
+        return {
+            0: "doom",
+            1: "gehennom",
+            2: "mines",
+            3: "quest",
+            4: "sokoban",
+            5: "ludios",
+            6: "vlad",
+            7: "planes",
+        }.get(self.dungeon_num, f"dnum_{self.dungeon_num}")
+
+    def screen_description_at(self, y: int, x: int) -> str:
+        """Returns NLE's `screen_descriptions` string at `(y, x)` when `lean_obs=False`, else `""`."""
+        sd = self.screen_descriptions
+        if sd is None or not (0 <= y < 21 and 0 <= x < 79):
+            return ""
+        try:
+            raw = sd[y, x]
+            if isinstance(raw, (bytes, bytearray)):
+                return bytes(raw).split(b"\x00", 1)[0].decode("latin1", errors="ignore")
+            return bytes(raw).split(b"\x00", 1)[0].decode("latin1", errors="ignore")
+        except Exception:
+            return ""
+
+    @property
     def raw(self) -> dict[str, Any]:
         if self._raw_dict is None:
             self._raw_dict = {
@@ -489,7 +549,14 @@ class GameState:
                 sp = desc.find(" ")
                 first_word = desc[:sp] if sp != -1 else desc
                 qty = int(first_word) if first_word.isdigit() else 1
-                o_info = _OBJ_INFO_BY_GLYPH[g] if 0 <= g < _MAX_GLYPH else None
+                by_glyph = _OBJ_INFO_BY_GLYPH[g] if 0 <= g < _MAX_GLYPH else None
+                by_name = lookup_object_info_by_name(desc)
+                if by_name is not None:
+                    o_info = by_name
+                elif by_glyph is not None and not by_glyph.descr:
+                    o_info = by_glyph
+                else:
+                    o_info = None
                 c_mon = _CORPSE_MON_BY_GLYPH[g] if 0 <= g < _MAX_GLYPH else None
                 items.append(
                     InventoryItem(
@@ -969,11 +1036,13 @@ class GameState:
         cached = self._portal_positions_cache
         if cached is not None:
             return cached
-        mask = _IS_PORTAL_GLYPH_LUT[self.glyphs]
+        g = self.glyphs
+        clipped = np.clip(g, 0, _MAX_GLYPH - 1)
+        mask = _IS_PORTAL_GLYPH_LUT[clipped] & (g >= 0) & (g < _MAX_GLYPH)
         if (
             self.mem is not None
             and hasattr(self.mem, "remembered_glyphs")
-            and self.mem.remembered_glyphs.shape == self.glyphs.shape
+            and self.mem.remembered_glyphs.shape == g.shape
         ):
             rg = self.mem.remembered_glyphs
             valid_rg = np.where((rg > 0) & (rg < _MAX_GLYPH), rg, 0)
@@ -1070,6 +1139,27 @@ class GameState:
         return False
 
     @property
+    def in_pager(self) -> bool:
+        """True when NetHack pauses on a single/multi-page popup text window (`#conduct`, `#overview`, etc.)."""
+        if not self.waiting_for_space or self.tty_chars is None:
+            return False
+        lines = self.tty_lines
+        if not lines or "--more--" in lines[0].lower():
+            return False
+        joined = "\n".join(lines[:22]).lower()
+        if "(end)" in joined or bool(re.search(r"\(\d+\s+of\s+\d+\)", joined)):
+            return True
+        for ln in lines[1:21]:
+            if "--more--" in ln.lower() and ln.startswith("  "):
+                return True
+        non_empty = [ln for ln in lines[:20] if ln.strip()]
+        return (
+            len(non_empty) >= 2
+            and lines[0].rstrip().endswith(":")
+            and all(ln.startswith("  ") for ln in non_empty[:8])
+        )
+
+    @property
     def in_menu(self) -> bool:
         """True when NetHack is displaying an interactive selection/pager menu (distinct from `--More--`)."""
         if not self.waiting_for_space or self.tty_chars is None:
@@ -1077,16 +1167,54 @@ class GameState:
         lines = self.tty_lines
         if lines and "--more--" in lines[0].lower():
             return False
-        joined = "\n".join(lines[:24]).lower()
-        return "(end)" in joined or bool(
-            re.search(r"\(\d+\s+of\s+\d+\)", joined)
-            or (
-                lines
-                and any(
-                    k in lines[0].lower()
-                    for k in ("pick up what", "what would you like", "for what")
-                )
-            )
+        if lines and any(
+            k in lines[0].lower()
+            for k in ("pick up what", "what would you like", "for what")
+        ):
+            return True
+        return self.in_pager
+
+    @property
+    def menu_title(self) -> str:
+        """Returns the stripped header title of an active menu/pager overlay, or `""`."""
+        if not (self.in_menu or self.in_pager):
+            return ""
+        for ln in self.tty_lines[:4]:
+            s = ln.strip()
+            if (
+                s
+                and "--more--" not in s.lower()
+                and not re.match(r"^[a-zA-Z]\s+[-+*#]\s+", s)
+            ):
+                return s
+        return ""
+
+    @property
+    def menu_items(self) -> list[tuple[str, str]]:
+        """Parses `(letter, text)` entries from an active NetHack selection menu overlay."""
+        if not (self.in_menu or self.in_pager):
+            return []
+        items: list[tuple[str, str]] = []
+        for ln in self.tty_lines[:22]:
+            m = re.match(r"^\s*([a-zA-Z])\s+[-+*#]\s+(.+?)\s*$", ln)
+            if m is not None:
+                items.append((m.group(1), m.group(2)))
+        return items
+
+    @property
+    def in_count_prompt(self) -> bool:
+        """True when NetHack has an active numeric count/quantity prompt (`[abcd] 1`)."""
+        if (
+            self.is_in_yn
+            or self.is_in_getlin
+            or self.waiting_for_space
+            or not self.is_in_moveloop
+        ):
+            return False
+        msg = self.message.strip().lower()
+        return bool(
+            msg
+            and re.search(r"(?:\[[^\]]+\]\s*\d+|how many[^\n]*|count[:\s]*\d+)$", msg)
         )
 
     @property
@@ -1258,6 +1386,7 @@ class GameState:
                 is_statue = bool(spec & _MG_STATUE)
                 is_ridden = bool(spec & _MG_RIDDEN)
                 is_invis = bool(spec & _MG_INVIS)
+                is_detected = bool(spec & _MG_DETECT)
                 m_info = _MON_INFO_BY_GLYPH[g]
                 name = m_info.name if m_info else ch
                 mons.append(
@@ -1273,6 +1402,7 @@ class GameState:
                         is_invisible=is_invis,
                         name=name,
                         info=m_info,
+                        is_detected=is_detected,
                     )
                 )
             self._monsters_cache = mons
@@ -1305,14 +1435,22 @@ class GameState:
                 is_statue = bool(_IS_STATUE_LUT[g])
                 corpse_mon = _CORPSE_MON_BY_GLYPH[g] if is_corpse else None
                 statue_mon = _STATUE_MON_BY_GLYPH[g] if is_statue else None
-                o_info = _OBJ_INFO_BY_GLYPH[g]
+                raw_o = _OBJ_INFO_BY_GLYPH[g] if 0 <= g < _MAX_GLYPH else None
                 if is_corpse and corpse_mon:
+                    o_info = raw_o
                     name = f"corpse of {corpse_mon.name}"
                 elif is_statue and statue_mon:
+                    o_info = raw_o
                     name = f"statue of {statue_mon.name}"
-                elif o_info and o_info.name:
-                    name = o_info.name
+                elif raw_o is not None and not raw_o.descr:
+                    o_info = raw_o
+                    name = raw_o.name or ch
+                elif raw_o is not None:
+                    # Randomized floor item: do NOT leak unshuffled true name; report appearance descr
+                    o_info = None
+                    name = f"{raw_o.descr} {raw_o.oclass_name}".strip()
                 else:
+                    o_info = None
                     name = ch
                 objs.append(
                     VisibleObject(
@@ -1504,10 +1642,23 @@ class GameState:
 
     @property
     def boulder_positions(self) -> list[tuple[int, int]]:
-        """Returns (y, x) coordinates of all visible boulders on the current floor."""
+        """Returns (y, x) coordinates of all visible or remembered boulders on the current floor."""
         cached = self._boulder_positions_cache
         if cached is None:
-            ys, xs = np.where(_IS_BOULDER_GLYPH_LUT[self.glyphs])
+            g = self.glyphs
+            clipped = np.clip(g, 0, _MAX_GLYPH - 1)
+            mask = _IS_BOULDER_GLYPH_LUT[clipped] & (g >= 0) & (g < _MAX_GLYPH)
+            if (
+                self.mem is not None
+                and hasattr(self.mem, "remembered_obj_glyphs")
+                and self.mem.remembered_obj_glyphs.shape == g.shape
+            ):
+                ro = self.mem.remembered_obj_glyphs
+                ro_clip = np.clip(ro, 0, _MAX_GLYPH - 1)
+                mask = mask | (
+                    _IS_BOULDER_GLYPH_LUT[ro_clip] & (ro > 0) & (ro < _MAX_GLYPH)
+                )
+            ys, xs = np.where(mask)
             cached = list(zip(ys.tolist(), xs.tolist()))
             self._boulder_positions_cache = cached
         return cached
@@ -1581,6 +1732,66 @@ class GameState:
             no_diag=nd,
         )
 
+    def multi_source_bfs_distances(
+        self,
+        passable_mask: np.ndarray,
+        sources: list[tuple[int, int]],
+        allow_diagonal: bool = True,
+        no_diag: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Runs Rust-accelerated multi-source BFS distance calculation from `sources`."""
+        p = (
+            passable_mask
+            if isinstance(passable_mask, np.ndarray) and passable_mask.dtype == np.bool_
+            else np.asarray(passable_mask, dtype=np.bool_)
+        )
+        nd = (
+            None
+            if no_diag is None
+            else (
+                no_diag
+                if isinstance(no_diag, np.ndarray) and no_diag.dtype == np.bool_
+                else np.asarray(no_diag, dtype=np.bool_)
+            )
+        )
+        return multi_source_bfs_distance_grid(
+            p,
+            sources,
+            bool(allow_diagonal),
+            no_diag=nd,
+        )
+
+    def weighted_dijkstra(
+        self,
+        cost_grid: np.ndarray,
+        start: tuple[int, int] | None = None,
+        allow_diagonal: bool = True,
+        no_diag: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Runs Rust-accelerated weighted Dijkstra shortest-path costs from `start`."""
+        sy, sx = start if start is not None else (self.y, self.x)
+        c = (
+            cost_grid
+            if isinstance(cost_grid, np.ndarray) and cost_grid.dtype == np.float32
+            else np.asarray(cost_grid, dtype=np.float32)
+        )
+        nd = (
+            None
+            if no_diag is None
+            else (
+                no_diag
+                if isinstance(no_diag, np.ndarray) and no_diag.dtype == np.bool_
+                else np.asarray(no_diag, dtype=np.bool_)
+            )
+        )
+        return weighted_dijkstra_grid(
+            c,
+            int(sy),
+            int(sx),
+            bool(allow_diagonal),
+            no_diag=nd,
+        )
+
     def path_step(
         self,
         passable_mask: np.ndarray,
@@ -1628,6 +1839,8 @@ __all__ = [
     "WorldMemory",
     "astar_next_step",
     "bfs_distance_grid",
+    "multi_source_bfs_distance_grid",
+    "weighted_dijkstra_grid",
     "lookup_object_info_by_name",
     "lox_core",
     "_ASCII_TRANS_TABLE",

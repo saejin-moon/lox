@@ -67,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
                        total_loc, generation, gens_since_promotion, {psp_expr}, label
                 FROM {arch_tbl}
                 ORDER BY CASE slot_key WHEN 'cold_trunk' THEN 0 WHEN 'hot_replica' THEN 1 ELSE 2 END,
-                         primary_metric DESC
+                         slot_key ASC
                 """
             ).fetchall()
             print("\n[Tempering Archive]")
@@ -110,13 +110,34 @@ def main(argv: list[str] | None = None) -> int:
                         f"max_primary={float(mxp):.2f} | avg_steps={float(ms):.0f} | collapses={int(col)}"
                     )
 
+        cost_rates: list[tuple[str, float, float, float]] = []
+        if "llm_cost_rates" in tables:
+            try:
+                cost_rates = [
+                    (str(r[0]).lower(), float(r[1]), float(r[2]), float(r[3]))
+                    for r in con.execute(
+                        "SELECT model_pattern, input_usd_per_1m, output_usd_per_1m, reasoning_usd_per_1m FROM llm_cost_rates"
+                    ).fetchall()
+                ]
+            except Exception:
+                cost_rates = []
+
         gens_tbl = _pick_table(tables, "generations", "v2_generations")
         if gens_tbl is not None:
+            gen_cols = {
+                str(c[1])
+                for c in con.execute(f"PRAGMA table_info('{gens_tbl}')").fetchall()
+            }
+            bench_sel = (
+                "cold_benchmark_primary, gen0_benchmark_primary, cold_vs_gen0_delta"
+                if "cold_benchmark_primary" in gen_cols
+                else "NULL, NULL, NULL"
+            )
             g_rows = con.execute(
                 f"""
                 SELECT gen_idx, mode, track, ROUND(baseline_mean_primary, 3),
                        inner_iterations, inner_exit_reason, promoted, hot_updated,
-                       usage_json, verdicts_json
+                       usage_json, verdicts_json, {bench_sel}
                 FROM {gens_tbl}
                 ORDER BY gen_idx DESC
                 LIMIT ?
@@ -130,24 +151,83 @@ def main(argv: list[str] | None = None) -> int:
                 import json
 
                 for r in g_rows:
-                    gi, md, trk, bmp, ii, ex, prom, hot, u_j, v_j = r
+                    gi, md, trk, bmp, ii, ex, prom, hot, u_j, v_j, cb_p, g0_p, b_del = r
                     u = json.loads(str(u_j or "{}"))
                     v = json.loads(str(v_j or "[]"))
-                    v_s = (
-                        ", ".join(
-                            f"{x.get('status')}(W={x.get('wealth')},n={x.get('n_pairs')})"
-                            for x in v
+
+                    def _fmt_verdict(x: dict[str, object]) -> str:
+                        meth = str(
+                            x.get("method")
+                            or ("gs_t" if x.get("wins") is not None else "ons")
                         )
-                        or "-"
-                    )
+                        st = x.get("status")
+                        w = x.get("wealth")
+                        n = x.get("n_pairs")
+                        md_v = x.get("mean_delta")
+                        wins = x.get("wins")
+                        losses = x.get("losses")
+                        ties = x.get("ties")
+                        wlt = (
+                            f" {wins}W/{losses}L/{ties}T"
+                            if wins is not None
+                            and losses is not None
+                            and ties is not None
+                            else ""
+                        )
+                        d_s = (
+                            f" d={float(md_v):+.3f}"
+                            if isinstance(md_v, (int, float))
+                            else ""
+                        )
+                        return f"{st}({meth}, W={w}, n={n}{d_s}{wlt})"
+
+                    v_s = ", ".join(_fmt_verdict(x) for x in v) or "-"
                     p_tok = int(u.get("prompt_tokens", 0) or 0)
+                    c_tok = int(u.get("completion_tokens", 0) or 0)
+                    r_tok = int(u.get("reasoning_tokens", 0) or 0)
                     c_hit = float(u.get("cache_hit_rate", 0.0) or 0.0)
                     cost = float(u.get("cost_usd", 0.0) or 0.0)
+                    if cost == 0.0 and cost_rates and (p_tok > 0 or c_tok > 0):
+                        m_name = str(u.get("model") or "").lower()
+                        for pat, in_r, out_r, reas_r in cost_rates:
+                            if pat and pat in m_name:
+                                cost = (
+                                    (p_tok * in_r) + (c_tok * out_r) + (r_tok * reas_r)
+                                ) / 1_000_000.0
+                                break
+                    bench_s = ""
+                    if cb_p is not None and g0_p is not None:
+                        d_b = (
+                            float(b_del)
+                            if b_del is not None
+                            else (float(cb_p) - float(g0_p))
+                        )
+                        bench_s = f" | bench={float(cb_p):.3f} vs g0={float(g0_p):.3f} ({d_b:+.3f})"
                     print(
                         f"  gen={int(gi):3d} | {md:10s} {trk:4s} | base={float(bmp):.3f} | "
                         f"iters={int(ii):2d} ({ex}) | prom={bool(prom)} hot={bool(hot)} | "
-                        f"tok={p_tok} cache={c_hit:.0%} ${cost:.4f} | {v_s}"
+                        f"tok={p_tok} cache={c_hit:.0%} ${cost:.4f}{bench_s} | {v_s}"
                     )
+
+        if runs_tbl is not None:
+            try:
+                dc_rows = con.execute(
+                    f"""
+                    SELECT COALESCE(NULLIF(json_extract_string(penultimate_state_json, '$.death_cause'), ''), terminal_reason) AS cause,
+                           COUNT(*) AS cnt
+                    FROM {runs_tbl}
+                    WHERE terminal_reason != 'win'
+                    GROUP BY cause
+                    ORDER BY cnt DESC
+                    LIMIT 8
+                    """
+                ).fetchall()
+                if dc_rows:
+                    print("\n[Top Death / Terminal Causes]")
+                    for cause, cnt in dc_rows:
+                        print(f"  {int(cnt):5d}x | {str(cause or 'unknown')[:100]}")
+            except Exception:
+                pass
 
         if "frontier_checkpoints" in tables:
             fc_rows = con.execute(

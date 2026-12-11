@@ -37,17 +37,27 @@ _WORKER_HARNESS: EnvHarness | None = None
 _WORKER_ROLE: str = ""
 _WORKER_MAX_STEPS: int = 10_000
 _WORKER_BENCHMARK: str = "nethack"
+_WORKER_LEAN_OBS: bool = True
 _COMPILED_CACHE: dict[tuple[str, tuple[tuple[str, str], ...]], CompiledPolicy] = {}
 
 
 def _get_worker_harness(
-    role: str, max_steps: int, benchmark: str = "nethack"
+    role: str,
+    max_steps: int,
+    benchmark: str = "nethack",
+    lean_obs: bool = True,
 ) -> EnvHarness:
-    global _WORKER_HARNESS, _WORKER_ROLE, _WORKER_MAX_STEPS, _WORKER_BENCHMARK
+    global \
+        _WORKER_HARNESS, \
+        _WORKER_ROLE, \
+        _WORKER_MAX_STEPS, \
+        _WORKER_BENCHMARK, \
+        _WORKER_LEAN_OBS
     if (
         _WORKER_HARNESS is None
         or _WORKER_ROLE != role
         or _WORKER_BENCHMARK != benchmark
+        or _WORKER_LEAN_OBS != lean_obs
     ):
         if _WORKER_HARNESS is not None:
             try:
@@ -56,11 +66,12 @@ def _get_worker_harness(
                 pass
         adapter = get_adapter(benchmark)
         _WORKER_HARNESS = adapter.create_harness(
-            role=role, max_steps=max_steps, allow_menu_linger=True
+            role=role, max_steps=max_steps, lean_obs=lean_obs, allow_menu_linger=True
         )
         _WORKER_ROLE = role
         _WORKER_MAX_STEPS = max_steps
         _WORKER_BENCHMARK = benchmark
+        _WORKER_LEAN_OBS = lean_obs
     else:
         _WORKER_HARNESS.max_steps = max_steps
         _WORKER_MAX_STEPS = max_steps
@@ -81,12 +92,17 @@ def _get_compiled_policy(
     return compiled
 
 
-def _init_worker(role: str, max_steps: int, benchmark: str = "nethack") -> None:
+def _init_worker(
+    role: str,
+    max_steps: int,
+    benchmark: str = "nethack",
+    lean_obs: bool = True,
+) -> None:
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     os.environ.setdefault("MKL_NUM_THREADS", "1")
     prewarm_numpy_internals()
-    _get_worker_harness(role, max_steps, benchmark=benchmark)
+    _get_worker_harness(role, max_steps, benchmark=benchmark, lean_obs=lean_obs)
 
 
 def compute_adaptive_step_budget(
@@ -142,9 +158,20 @@ def run_single_episode(task: dict[str, Any]) -> RunRecord:
     )
     benchmark = str(task.get("benchmark", "nethack"))
     store_replay_bytes = bool(task.get("store_replay_bytes", True))
+    lean_obs = bool(task.get("lean_obs", True))
+    raw_timeout = task.get("episode_timeout_secs")
+    episode_timeout_secs: float | None = (
+        float(raw_timeout) if raw_timeout is not None else 180.0
+    )
 
     adapter = get_adapter(benchmark)
-    harness = _get_worker_harness(role, eff_max_steps, benchmark=benchmark)
+    harness = (
+        _get_worker_harness(role, eff_max_steps, benchmark=benchmark)
+        if lean_obs
+        else _get_worker_harness(
+            role, eff_max_steps, benchmark=benchmark, lean_obs=False
+        )
+    )
     if hasattr(harness, "allow_menu_linger"):
         override_ml = task.get("allow_menu_linger")
         # Standardized to True so checkpoints and reference replays share identical menu handling
@@ -189,11 +216,11 @@ def run_single_episode(task: dict[str, Any]) -> RunRecord:
     visited_dungeons: set[int] = set()
 
     cur_d = int(getattr(state, "depth", 1) or 1)
-    max_depth = cur_d
+    dnum0 = int(getattr(state, "dungeon_num", 0) or 0)
+    max_depth = max(1, cur_d)
     last_live = recent_snaps[-1]
     last_live_state: Any = state
-    if cur_d > 0:
-        dnum0 = int(getattr(state, "dungeon_num", 0) or 0)
+    if cur_d > 0 or dnum0 > 0:
         visited_dungeons.add(dnum0)
         visited_tiles.add(
             (
@@ -208,8 +235,20 @@ def run_single_episode(task: dict[str, Any]) -> RunRecord:
     is_win = False
     stalled_zero_turn = False
     truncated = False
+    wall_timed_out = False
+    how_done_name = ""
+    death_cause = ""
+    t_episode_start = time.monotonic()
 
     while not harness.done:
+        if (
+            episode_timeout_secs is not None
+            and (int(harness.step_count) & 63) == 63
+            and (time.monotonic() - t_episode_start) > episode_timeout_secs
+        ):
+            wall_timed_out = True
+            terminal_reason = "wall_timeout"
+            break
         try:
             action, _active_fn = runner.next_action(state)
         except Exception:
@@ -235,8 +274,9 @@ def run_single_episode(task: dict[str, Any]) -> RunRecord:
                 )
             )
         )
-        if snap["depth"] > 0:
-            max_depth = max(max_depth, snap["depth"])
+        if snap["depth"] > 0 or snap["dungeon_num"] > 0:
+            if snap["depth"] > 0:
+                max_depth = max(max_depth, snap["depth"])
             visited_dungeons.add(snap["dungeon_num"])
             visited_tiles.add(
                 (snap["dungeon_num"], snap["depth"], snap["y"], snap["x"])
@@ -262,10 +302,14 @@ def run_single_episode(task: dict[str, Any]) -> RunRecord:
             is_win = bool(info.get("is_ascended") or info.get("is_solved"))
             stalled_zero_turn = bool(info.get("stalled_zero_turn"))
             truncated = bool(info.get("truncated"))
+            how_done_name = str(info.get("how_done") or "")
+            death_cause = str(info.get("death_cause") or "")
             break
 
     if is_win:
         terminal_reason = "win"
+    elif wall_timed_out:
+        terminal_reason = "wall_timeout"
     elif runner.policy_exceptions > 0:
         terminal_reason = "exception"
     elif stalled_zero_turn:
@@ -277,7 +321,10 @@ def run_single_episode(task: dict[str, Any]) -> RunRecord:
 
     if len(recent_snaps) >= 3:
         cand_pen = recent_snaps[0]
-        penultimate = dict(cand_pen if cand_pen.get("depth", 0) > 0 else last_live)
+        is_cand_live = (
+            cand_pen.get("depth", 0) > 0 or cand_pen.get("dungeon_num", 0) > 0
+        )
+        penultimate = dict(cand_pen if is_cand_live else last_live)
     else:
         penultimate = dict(last_live)
 
@@ -324,6 +371,14 @@ def run_single_episode(task: dict[str, Any]) -> RunRecord:
         term_msg = recent_msgs[-1]
     penultimate["last_messages"] = recent_msgs
     penultimate["terminal_message"] = term_msg
+    if how_done_name:
+        penultimate["how_done"] = how_done_name
+    if death_cause:
+        penultimate["death_cause"] = death_cause
+    elif terminal_reason == "death":
+        penultimate["death_cause"] = term_msg or (
+            recent_msgs[-1] if recent_msgs else "death"
+        )
 
     obs_summary = {
         "depth": last_live["depth"],
@@ -378,6 +433,8 @@ class PersistentEvalPool:
         benchmark: str = "nethack",
         steps_per_dlvl: int = 0,
         hard_max_steps: int | None = None,
+        lean_obs: bool = True,
+        episode_timeout_secs: float | None = 180.0,
     ) -> None:
         self.workers = (
             max(1, int(workers))
@@ -392,6 +449,10 @@ class PersistentEvalPool:
             max(self.max_steps, int(hard_max_steps))
             if hard_max_steps is not None
             else None
+        )
+        self.lean_obs = bool(lean_obs)
+        self.episode_timeout_secs = (
+            float(episode_timeout_secs) if episode_timeout_secs is not None else None
         )
         self._pool: Any = None
         self._pool_lock = threading.RLock()
@@ -408,7 +469,7 @@ class PersistentEvalPool:
                 self._pool = ctx.Pool(
                     processes=self.workers,
                     initializer=_init_worker,
-                    initargs=(self.role, self.max_steps, self.benchmark),
+                    initargs=(self.role, self.max_steps, self.benchmark, self.lean_obs),
                 )
                 self._pool_gen += 1
             return self._pool
@@ -530,6 +591,8 @@ class PersistentEvalPool:
                 "benchmark": self.benchmark,
                 "store_replay_bytes": bool(store_replay_bytes),
                 "allow_menu_linger": allow_menu_linger,
+                "lean_obs": self.lean_obs,
+                "episode_timeout_secs": self.episode_timeout_secs,
             }
             for s in seeds
         ]

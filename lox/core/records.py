@@ -8,9 +8,32 @@ from __future__ import annotations
 import hashlib
 import math
 import struct
+import zlib
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
+
+_REPLAY_ZLIB_MAGIC = b"LOXZ"
+
+
+def compress_replay_blob(raw: bytes | bytearray | memoryview | None) -> bytes:
+    """Compresses raw replay blobs with a 4-byte magic prefix (empty input stays `b""`)."""
+    if not raw:
+        return b""
+    buf = bytes(raw)
+    if buf.startswith(_REPLAY_ZLIB_MAGIC):
+        return buf
+    return _REPLAY_ZLIB_MAGIC + zlib.compress(buf, level=6)
+
+
+def decompress_replay_blob(blob: bytes | bytearray | memoryview | None) -> bytes:
+    """Transparently decompresses `LOXZ`-prefixed replay blobs while staying compatible with legacy raw blobs."""
+    if not blob:
+        return b""
+    buf = bytes(blob)
+    if buf.startswith(_REPLAY_ZLIB_MAGIC):
+        return zlib.decompress(buf[len(_REPLAY_ZLIB_MAGIC) :])
+    return buf
 
 
 def pack_step_offsets(offsets: list[int] | tuple[int, ...]) -> bytes:
@@ -21,10 +44,10 @@ def pack_step_offsets(offsets: list[int] | tuple[int, ...]) -> bytes:
 
 
 def unpack_step_offsets(raw: bytes | bytearray | memoryview | None) -> tuple[int, ...]:
-    """Unpacks little-endian uint32 policy-step byte offsets."""
+    """Unpacks little-endian uint32 policy-step byte offsets (transparently handling compressed blobs)."""
     if not raw:
         return ()
-    buf = bytes(raw)
+    buf = decompress_replay_blob(raw)
     n = len(buf) // 4
     if n <= 0:
         return ()
@@ -148,7 +171,9 @@ class RunRecord:
 
 __all__ = [
     "RunRecord",
+    "compress_replay_blob",
     "compute_policy_hash",
+    "decompress_replay_blob",
     "detect_entropy_collapse",
     "pack_step_offsets",
     "unpack_step_offsets",

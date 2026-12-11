@@ -90,6 +90,13 @@ ASCII_ESC = 27
 ASCII_CR = ord("\r")
 ASCII_N = ord("n")
 
+_RE_COUNT_PROMPT = re.compile(r"(?:\[[^\]]+\]\s*\d+|how many[^\n]*|count[:\s]*\d+)$")
+_RE_DEATH_CAUSE = re.compile(
+    r"\b(?:Killed by|Died of|Poisoned by|Choked|Drowned|Burned|Dissolved|Crushed|"
+    r"Genocided|Tricked|Turned to stone|Fell into|Starved|Suffocated|Petrified|"
+    r"Quit|Escaped|Panicked|Ascended)[^\[\]\n]{0,160}"
+)
+
 
 def policy_handles_menus(
     policy_code: str = "", skills: dict[str, str] | None = None
@@ -220,16 +227,76 @@ class NetHackHarness:
         tty_chars = obs_tuple[tty_idx]
         if tty_chars is None or len(tty_chars) == 0:
             return False
-        row0 = bytes(tty_chars[0]).decode("latin1", errors="ignore").lower()
+        row0_raw = bytes(tty_chars[0]).decode("latin1", errors="ignore")
+        row0 = row0_raw.lower()
         if "--more--" in row0:
             return False
         if any(k in row0 for k in ("pick up what", "what would you like", "for what")):
             return True
-        joined = "\n".join(
-            bytes(tty_chars[r]).decode("latin1", errors="ignore")
-            for r in range(min(24, len(tty_chars)))
-        ).lower()
-        return "(end)" in joined or bool(re.search(r"\(\d+\s+of\s+\d+\)", joined))
+        lines = [
+            bytes(tty_chars[r]).decode("latin1", errors="ignore").rstrip()
+            for r in range(min(22, len(tty_chars)))
+        ]
+        joined = "\n".join(lines).lower()
+        if "(end)" in joined or bool(re.search(r"\(\d+\s+of\s+\d+\)", joined)):
+            return True
+        return self._is_pager_lines(lines)
+
+    def _is_pager_lines(self, lines: list[str]) -> bool:
+        """Detects non-`(end)` single-page status/pager windows like `#conduct` or `#overview`."""
+        if not lines or "--more--" in lines[0].lower():
+            return False
+        # Overlay windows in NetHack TTY are indented popup panes or contain indented `--More--` below row 0.
+        for ln in lines[1:21]:
+            low = ln.lower()
+            if "--more--" in low and ln.startswith("  "):
+                return True
+        non_empty = [ln for ln in lines[:20] if ln.strip()]
+        if (
+            len(non_empty) >= 2
+            and lines[0].rstrip().endswith(":")
+            and all(ln.startswith("  ") for ln in non_empty[:8])
+        ):
+            return True
+        return False
+
+    def _in_count_prompt(self, obs_tuple: tuple[np.ndarray, ...]) -> bool:
+        """True when a count/quantity prefix (`Drop ... [abcd or ?*] 1`) is active mid-sequence."""
+        if (
+            not self._in_moveloop(obs_tuple)
+            or self._in_yn(obs_tuple)
+            or self._in_getlin(obs_tuple)
+            or self._waiting_for_space(obs_tuple)
+        ):
+            return False
+        msg = self._extract_raw_message(obs_tuple).lower()
+        return bool(msg and _RE_COUNT_PROMPT.search(msg))
+
+    def _extract_death_cause(
+        self, obs_tuple: tuple[np.ndarray, ...], messages: list[str], how_done: str
+    ) -> str:
+        """Extracts real NetHack killer/cause line from the end-screen tty or messages."""
+        tty_idx = self._idx_map.get("tty_chars")
+        if tty_idx is not None and tty_idx < len(obs_tuple):
+            tty_chars = obs_tuple[tty_idx]
+            if tty_chars is not None and len(tty_chars) > 0:
+                lines = [
+                    bytes(tty_chars[r]).decode("latin1", errors="ignore").strip()
+                    for r in range(min(14, len(tty_chars)))
+                ]
+                collapsed = " ".join(" ".join(lines[2:12]).split())
+                m = _RE_DEATH_CAUSE.search(collapsed)
+                if m is not None:
+                    cause = m.group(0).strip(" -")
+                    if cause:
+                        return cause[:200]
+                for ln in lines[2:12]:
+                    if "died in" in ln.lower() or "killed by" in ln.lower():
+                        return " ".join(ln.split())[:200]
+        for msg in reversed(messages):
+            if msg and "--more--" not in msg.lower():
+                return msg[:200]
+        return how_done.lower() if how_done else ""
 
     def _settle_prompts(
         self,
@@ -458,6 +525,7 @@ class NetHackHarness:
                 if (
                     not in_extcmd_header
                     and not in_repeat_header
+                    and not self._in_count_prompt(obs_tuple)
                     and turn_before >= 0
                     and turn_after == turn_before
                     and self._in_moveloop(obs_tuple)
@@ -532,11 +600,21 @@ class NetHackHarness:
         self.mem.update(state, action_name=action_name, messages=messages)
 
         is_ascended = False
+        how_done_name = ""
+        death_cause = ""
         if self.done:
             try:
-                is_ascended = bool(self.nh.how_done() == nh.ASCENDED)
+                raw_hd = self.nh.how_done()
+                is_ascended = bool(raw_hd == nh.ASCENDED)
+                how_done_name = (
+                    getattr(raw_hd, "name", str(raw_hd)).split(".")[-1].upper()
+                )
             except Exception:
                 is_ascended = False
+            if not is_ascended and not truncated and not stalled_zero_turn:
+                death_cause = self._extract_death_cause(
+                    obs_tuple, messages, how_done_name
+                )
 
         return (
             state,
@@ -545,6 +623,8 @@ class NetHackHarness:
                 "action_name": action_name,
                 "truncated": truncated,
                 "is_ascended": is_ascended,
+                "how_done": how_done_name,
+                "death_cause": death_cause,
                 "stalled_zero_turn": stalled_zero_turn,
                 "seq_aborted": seq_aborted,
             },
@@ -620,7 +700,7 @@ class NetHackHarness:
             bl = obs_tuple[bl_idx]
             dnum, dlvl, by, bx = int(bl[23]), int(bl[24]), int(bl[1]), int(bl[0])
             floor_changed = False
-            if in_moveloop and dlvl > 0:
+            if in_moveloop and (dlvl > 0 or dnum > 0):
                 self.mem.pos_history.append((dnum, dlvl, by, bx))
                 fl = self.mem.get_floor(dnum, dlvl)
                 if 0 <= by < 21 and 0 <= bx < 79:

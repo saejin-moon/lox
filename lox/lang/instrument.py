@@ -261,8 +261,10 @@ class ExecutionTracer:
                     self.fn_calls[fn] = self.fn_calls.get(fn, 0) + 1
                 else:
                     fn = pref
-        elif leaf and self._is_root_fn(fn):
-            fn = leaf
+        elif (
+            leaf and leaf != fn and leaf not in ("tick", "step", "_step", "run", "act")
+        ):
+            fn = leaf if self._is_root_fn(fn) else f"{fn}.{leaf}"
         self.fn_turns[fn] = self.fn_turns.get(fn, 0) + 1
         self._turn_fn_locked = False
         if self.call_stack:

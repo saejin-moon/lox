@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import itertools
 import logging
+import multiprocessing as mp
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -28,9 +30,16 @@ from lox.core.checkpoints import (
 )
 from lox.core.records import RunRecord, compute_policy_hash, pack_step_offsets
 from lox.db.run_store import RunStore
+from lox.env.actions import ACTION_BY_CHAR
 from lox.env.base import CheckpointAdapter, EnvHarness
 from lox.env.state import GameState
-from lox.lang.compiler import CompiledPolicy, PolicyRunner, reseed_episode_rng
+from lox.lang.compiler import (
+    CompiledPolicy,
+    PolicyRunner,
+    compile_policy_package,
+    prewarm_numpy_internals,
+    reseed_episode_rng,
+)
 from lox.lang.instrument import PolicyLoopError
 
 _LOG = logging.getLogger(__name__)
@@ -174,7 +183,14 @@ def _restore_and_sync_policy(
                 )
                 if step_msgs:
                     state._message_cache = " | ".join(step_msgs)
-                harness.mem.update(state, messages=step_msgs)
+                step_slice = raw_bytes[b0 : min(b1, len(raw_bytes))]
+                if len(step_slice) == 1:
+                    act_nm = ACTION_BY_CHAR.get(int(step_slice[0]), "CHAR")
+                elif step_slice:
+                    act_nm = f"seq({len(step_slice)})"
+                else:
+                    act_nm = ""
+                harness.mem.update(state, action_name=act_nm, messages=step_msgs)
             if obs_err is None and not harness.done:
                 try:
                     runner.observe_only(state)
@@ -307,6 +323,46 @@ def _build_cf_step_offsets(
     return pack_step_offsets(full_offsets)
 
 
+def _cf_pair_worker(
+    task: dict[str, Any],
+) -> tuple[
+    tuple[float, float, int, str, str | None, bytes, list[int]],
+    tuple[float, float, int, str, str | None, bytes, list[int]],
+]:
+    prewarm_numpy_internals()
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    base_pol = compile_policy_package(
+        str(task["base_code"]), "", skills=task.get("base_skills")
+    )
+    cand_pol = compile_policy_package(
+        str(task["cand_code"]), "", skills=task.get("cand_skills")
+    )
+    adapter = task["adapter"]
+    make_h = task["make_harness"]
+    payload = task["payload"]
+    horizon_steps = int(task["horizon_steps"])
+    warm_up_steps = int(task["warm_up_steps"])
+    b_res = _run_branch_continuation(
+        compiled=base_pol,
+        adapter=adapter,
+        harness_factory=make_h,
+        payload=payload,
+        horizon_steps=horizon_steps,
+        warm_up_steps=warm_up_steps,
+    )
+    c_res = _run_branch_continuation(
+        compiled=cand_pol,
+        adapter=adapter,
+        harness_factory=make_h,
+        payload=payload,
+        horizon_steps=horizon_steps,
+        warm_up_steps=warm_up_steps,
+    )
+    return b_res, c_res
+
+
 def run_paired_counterfactuals(
     checkpoints: list[FrontierCheckpoint],
     baseline_policy: CompiledPolicy,
@@ -318,6 +374,9 @@ def run_paired_counterfactuals(
     candidate_policy_hash: str = "",
     horizon_steps: int = 500,
     warm_up_steps: int = 32,
+    workers: int = 1,
+    baseline_skills: dict[str, str] | None = None,
+    candidate_skills: dict[str, str] | None = None,
 ) -> CounterfactualReport:
     """
     Executes paired baseline vs candidate continuations from the EXACT same restored
@@ -336,10 +395,74 @@ def run_paired_counterfactuals(
 
     cand_hash = candidate_policy_hash or compute_policy_hash(
         getattr(candidate_policy, "source_code", ""),
-        None,
+        candidate_skills,
     )
 
-    for ckpt in checkpoints:
+    base_code = getattr(baseline_policy, "source_code", None)
+    cand_code = getattr(candidate_policy, "source_code", None)
+    make_h_fn = getattr(adapter, "make_harness", None)
+    pair_results: list[
+        tuple[
+            tuple[float, float, int, str, str | None, bytes, list[int]],
+            tuple[float, float, int, str, str | None, bytes, list[int]],
+        ]
+    ] = []
+    use_parallel = (
+        int(workers) > 1
+        and len(checkpoints) >= 2
+        and isinstance(base_code, str)
+        and isinstance(cand_code, str)
+        and bool(base_code.strip())
+        and bool(cand_code.strip())
+        and callable(make_h_fn)
+    )
+    if use_parallel:
+        try:
+            ctx = mp.get_context("spawn")
+            n_procs = min(int(workers), len(checkpoints))
+            cf_tasks = [
+                {
+                    "base_code": base_code,
+                    "base_skills": baseline_skills,
+                    "cand_code": cand_code,
+                    "cand_skills": candidate_skills,
+                    "adapter": adapter,
+                    "make_harness": make_h_fn,
+                    "payload": ckpt.payload,
+                    "horizon_steps": int(horizon_steps),
+                    "warm_up_steps": int(warm_up_steps),
+                }
+                for ckpt in checkpoints
+            ]
+            with ctx.Pool(processes=n_procs) as pool:
+                pair_results = list(pool.map(_cf_pair_worker, cf_tasks))
+        except Exception as exc:
+            _LOG.warning(
+                "Parallel counterfactual execution fell back to sequential: %s", exc
+            )
+            pair_results = []
+
+    if not pair_results:
+        for ckpt in checkpoints:
+            b_res = _run_branch_continuation(
+                compiled=baseline_policy,
+                adapter=adapter,
+                harness_factory=harness_factory,
+                payload=ckpt.payload,
+                horizon_steps=horizon_steps,
+                warm_up_steps=warm_up_steps,
+            )
+            c_res = _run_branch_continuation(
+                compiled=candidate_policy,
+                adapter=adapter,
+                harness_factory=harness_factory,
+                payload=ckpt.payload,
+                horizon_steps=horizon_steps,
+                warm_up_steps=warm_up_steps,
+            )
+            pair_results.append((b_res, c_res))
+
+    for ckpt, (b_res, c_res) in zip(checkpoints, pair_results):
         if ckpt.source == "self":
             self_cnt += 1
         else:
@@ -353,15 +476,7 @@ def run_paired_counterfactuals(
             _b_exc,
             _b_bytes,
             _b_offsets,
-        ) = _run_branch_continuation(
-            compiled=baseline_policy,
-            adapter=adapter,
-            harness_factory=harness_factory,
-            payload=ckpt.payload,
-            horizon_steps=horizon_steps,
-            warm_up_steps=warm_up_steps,
-        )
-
+        ) = b_res
         (
             c_start,
             c_max,
@@ -370,14 +485,7 @@ def run_paired_counterfactuals(
             c_exc,
             c_bytes,
             c_offsets,
-        ) = _run_branch_continuation(
-            compiled=candidate_policy,
-            adapter=adapter,
-            harness_factory=harness_factory,
-            payload=ckpt.payload,
-            horizon_steps=horizon_steps,
-            warm_up_steps=warm_up_steps,
-        )
+        ) = c_res
 
         if c_exc is not None:
             cold_errors += 1

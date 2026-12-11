@@ -76,6 +76,11 @@ def dev_seeds(gen_idx: int, n: int = 32) -> list[int]:
     return [base + i for i in range(max(1, int(n)))]
 
 
+def benchmark_seeds(n: int = 128) -> list[int]:
+    """Fixed disjoint frozen Gen-0 benchmark seeds (90M range)."""
+    return [90_000_000 + i for i in range(max(1, int(n)))]
+
+
 def unseen_seeds(gen_idx: int, start_offset: int = 0) -> Iterator[int]:
     """Infinite stream of strictly unseen paired seeds for the outer E-value gate."""
     base = 10_000_000 + int(gen_idx) * 100_000 + int(start_offset)
@@ -99,13 +104,14 @@ def select_top_checkpoints(
     *,
     mode: GateMode = "CAPABILITY",
     incumbent_loc: int | None = None,
+    incumbent_sloc: int | None = None,
     min_purify_loc_reduction: float = 0.20,
 ) -> list[InnerCheckpoint]:
     """
     Selects up to `k` distinct-by-hash peak checkpoints from the inner loop:
     1. Best acceptance-contract checkpoint (`passed`, `contract_score.score`, `mean_primary`)
     2. Highest `mean_primary` checkpoint (`mean_primary`, `contract_score.score`)
-    In `PURIFY` mode, prefers checkpoints meeting the required LOC compression ratio
+    In `PURIFY` mode, prefers checkpoints meeting the required LOC & SLOC compression ratio
     when any exist so outer-gate finalists don't automatically bounce off `REJECT_PURIFY_LOC`.
     Never blindly trusts only the final iteration.
     """
@@ -125,10 +131,16 @@ def select_top_checkpoints(
 
     if mode == "PURIFY" and incumbent_loc is not None and incumbent_loc > 0:
         safe_inc = max(1, int(incumbent_loc))
+        safe_inc_sloc = max(
+            1, int(incumbent_sloc) if incumbent_sloc is not None else safe_inc
+        )
         eligible = [
             c
             for c in pool
-            if (1.0 - (float(c.policy.total_loc) / float(safe_inc)))
+            if min(
+                1.0 - (float(c.policy.total_loc) / float(safe_inc)),
+                1.0 - (float(c.policy.total_sloc) / float(safe_inc_sloc)),
+            )
             >= float(min_purify_loc_reduction)
         ]
         if eligible:
@@ -185,8 +197,11 @@ class OrchestratorConfig:
     evalue_scale_r: float | None = None
     purify_interval: int = 5
     purify_min_loc_reduction: float = 0.20
+    purify_non_inferiority_margin: float = 0.25
     hot_stall_threshold: int = 2
     hot_valley_tolerance: float = 0.50
+    hot_reset_after_stalls: int = 6
+    benchmark_seeds_n: int = 128
     top_checkpoints_k: int = 2
     auditor_min_frac: float = 0.05
     smoke_seed: int = 1
@@ -218,6 +233,9 @@ class GenerationSummary:
     hot_replica_hash: str = ""
     hot_replica_primary: float = 0.0
     gens_since_promotion: int = 0
+    cold_benchmark_primary: float | None = None
+    gen0_benchmark_primary: float | None = None
+    cold_vs_gen0_delta: float | None = None
 
 
 class Orchestrator:
@@ -267,6 +285,123 @@ class Orchestrator:
         self.on_runs_ingested = on_runs_ingested
         self.frontier_summary_fn = frontier_summary_fn
         self.extra_coder_tools_fn = extra_coder_tools_fn
+        self._gen0_bench_stats: tuple[float, float] | None = None
+        self._cold_bench_hash: str = ""
+        self._cold_bench_stats: tuple[float, float] | None = None
+
+    def _run_benchmark_cohort(
+        self,
+        snap: PolicySnapshot,
+        seeds: list[int],
+        *,
+        cohort_id: str,
+        gen_idx: int,
+        max_steps: int,
+    ) -> tuple[float, float]:
+        runs = self.eval_pool.evaluate(
+            policy_code=snap.policy_code,
+            seeds=seeds,
+            skills=snap.skills,
+            max_steps=max_steps,
+            cohort_id=cohort_id,
+            store_replay_bytes=False,
+        )
+        self.run_store.save_cohort(
+            runs,
+            cohort_id=cohort_id,
+            generation=gen_idx,
+            store_replay_bytes=False,
+        )
+        vals = [float(r.primary_metric) for r in runs]
+        if not vals:
+            return 0.0, 0.0
+        return float(np.mean(vals)), float(np.percentile(vals, 95))
+
+    def _update_frozen_benchmark(
+        self,
+        *,
+        gen_idx: int,
+        cfg: OrchestratorConfig,
+        promoted: bool,
+    ) -> tuple[float | None, float | None, float | None, float | None, float | None]:
+        n_bench = int(cfg.benchmark_seeds_n)
+        if n_bench <= 0:
+            return None, None, None, None, None
+        from lox.db.schema import connect_db
+        from lox.lang.starter import build_clean_option_a_starter
+
+        b_seeds = benchmark_seeds(n_bench)
+        # 1. Restore or compute frozen Gen-0 starter benchmark once per DB
+        if self._gen0_bench_stats is None:
+            existing_gen0 = self.run_store.load_cohort(
+                cohort_id="bench_gen0", limit=n_bench
+            )
+            if len(existing_gen0) >= min(n_bench, 8):
+                vals = [float(r.primary_metric) for r in existing_gen0]
+                self._gen0_bench_stats = (
+                    float(np.mean(vals)),
+                    float(np.percentile(vals, 95)),
+                )
+            else:
+                starter_code, starter_skills = build_clean_option_a_starter()
+                gen0_snap = PolicySnapshot(
+                    policy_code=starter_code, skills=starter_skills
+                )
+                self._gen0_bench_stats = self._run_benchmark_cohort(
+                    gen0_snap,
+                    b_seeds,
+                    cohort_id="bench_gen0",
+                    gen_idx=0,
+                    max_steps=cfg.max_steps,
+                )
+
+        # 2. Load cached cold benchmark stats for cold_trunk.policy_hash, or re-evaluate if promoted/missing
+        cold_snap = self.archive.cold_trunk.to_snapshot()
+        cold_hash = self.archive.cold_trunk.policy_hash
+        if (not promoted) and self._cold_bench_hash != cold_hash:
+            # Try hydrating prior DB benchmark row for this exact cold_trunk policy_hash
+            con = connect_db(self.run_store.db_path, read_only=True)
+            try:
+                row = con.execute(
+                    """
+                    SELECT cold_benchmark_primary, cold_benchmark_p95
+                    FROM generations
+                    WHERE cold_benchmark_primary IS NOT NULL
+                      AND (parent_hash = ? OR promoted = TRUE)
+                    ORDER BY gen_idx DESC
+                    LIMIT 1
+                    """,
+                    [cold_hash],
+                ).fetchone()
+                if row is not None and row[0] is not None:
+                    self._cold_bench_stats = (
+                        float(row[0]),
+                        float(row[1]) if row[1] is not None else float(row[0]),
+                    )
+                    self._cold_bench_hash = cold_hash
+            except Exception:
+                pass
+            finally:
+                con.close()
+
+        if (
+            promoted
+            or self._cold_bench_stats is None
+            or self._cold_bench_hash != cold_hash
+        ):
+            self._cold_bench_stats = self._run_benchmark_cohort(
+                cold_snap,
+                b_seeds,
+                cohort_id=f"bench_cold_g{gen_idx}_{cold_hash[:8]}",
+                gen_idx=gen_idx,
+                max_steps=cfg.max_steps,
+            )
+            self._cold_bench_hash = cold_hash
+
+        gen0_mean, gen0_p95 = self._gen0_bench_stats
+        cold_mean, cold_p95 = self._cold_bench_stats
+        delta = cold_mean - gen0_mean
+        return cold_mean, cold_p95, gen0_mean, gen0_p95, delta
 
     def _select_mode_and_track(self, gen_idx: int) -> tuple[GateMode, TrackKind]:
         _ = gen_idx
@@ -450,12 +585,16 @@ class Orchestrator:
                 h_factory = _make_cf_harness
 
             if h_factory is not None:
+                cf_workers = max(
+                    1, min(4, int(getattr(self.eval_pool, "workers", 1) or 1))
+                )
                 f_surface = FrontierToolSurface(
                     store=self.frontier_store,
                     adapter=self.checkpoint_adapter,
                     harness_factory=h_factory,
                     workspace_tools=tools,
                     baseline_policy=parent_policy.to_snapshot(),
+                    workers=cf_workers,
                 )
                 f_specs, f_handlers = f_surface.as_extra_coder_tools()
                 extra_specs.extend(f_specs)
@@ -507,6 +646,7 @@ class Orchestrator:
             max_turns_per_step=cfg.coder_max_turns_per_step,
             recent_history=recent_history,
             archive_summary=archive_summary,
+            frontier_summary=frontier_summary,
             schema_md=schema_md,
         )
 
@@ -826,10 +966,30 @@ class Orchestrator:
                 dev_col_rate > base_col_rate + 0.10
             )
 
-            # Gate ExecutionAuditor LLM calls strictly to contract passes, runtime exceptions,
-            # or entropy-collapse spikes (clean contract misses already receive deterministic
-            # `AuditFinding.from_contract_miss(c_score)` feedback at $0 extra LLM spend).
-            if c_score.passed or dev_exc > 0 or collapse_spike:
+            purify_loc_miss: AuditFinding | None = None
+            if mode == "PURIFY":
+                inc_loc = max(1, int(self.archive.cold_trunk.total_loc))
+                inc_sloc = max(1, self.archive.cold_trunk.to_snapshot().total_sloc)
+                cand_loc = int(cand_snap.total_loc)
+                cand_sloc = int(cand_snap.total_sloc)
+                reduction = min(
+                    1.0 - (float(cand_loc) / float(inc_loc)),
+                    1.0 - (float(cand_sloc) / float(inc_sloc)),
+                )
+                if reduction < float(cfg.purify_min_loc_reduction):
+                    purify_loc_miss = AuditFinding.from_purify_loc_miss(
+                        cand_loc=min(cand_loc, cand_sloc),
+                        inc_loc=inc_loc if cand_loc <= cand_sloc else inc_sloc,
+                        min_reduction=float(cfg.purify_min_loc_reduction),
+                    )
+
+            # Gate ExecutionAuditor LLM calls strictly to contract passes (after PURIFY LOC
+            # cut is met), runtime exceptions, or entropy-collapse spikes.
+            if (
+                (c_score.passed and purify_loc_miss is None)
+                or dev_exc > 0
+                or collapse_spike
+            ):
                 raw_findings = self.auditor.audit(
                     contract=contract,
                     contract_score=c_score,
@@ -844,7 +1004,11 @@ class Orchestrator:
             else:
                 raw_findings = []
                 verified_findings = []
-                aud_raw_text = "(skipped: clean contract miss)"
+                aud_raw_text = (
+                    "(skipped: purify LOC miss)"
+                    if purify_loc_miss is not None
+                    else "(skipped: clean contract miss)"
+                )
             self.run_store.save_iteration_event(
                 gen_idx=gen_idx,
                 iteration=it,
@@ -889,17 +1053,6 @@ class Orchestrator:
 
             # Mechanical exit override: contract passed, zero verified execution witnesses,
             # AND in PURIFY mode the candidate actually meets the outer-gate LOC reduction target.
-            purify_loc_miss: AuditFinding | None = None
-            if mode == "PURIFY":
-                inc_loc = max(1, int(self.archive.cold_trunk.total_loc))
-                cand_loc = int(cand_snap.total_loc)
-                reduction = 1.0 - (float(cand_loc) / float(inc_loc))
-                if reduction < float(cfg.purify_min_loc_reduction):
-                    purify_loc_miss = AuditFinding.from_purify_loc_miss(
-                        cand_loc=cand_loc,
-                        inc_loc=inc_loc,
-                        min_reduction=float(cfg.purify_min_loc_reduction),
-                    )
 
             satisfied = (
                 c_score.passed and not verified_findings and purify_loc_miss is None
@@ -939,11 +1092,16 @@ class Orchestrator:
             audit_feedback = next_feedback
 
         if not checkpoints:
-            self.archive.record_no_change(gen_idx)
+            self.archive.record_no_change(
+                gen_idx, hot_reset_after_stalls=cfg.hot_reset_after_stalls
+            )
             if mode == "PURIFY":
-                self.archive.record_purify_completed()
+                self.archive.record_purify_failed(cfg.purify_interval)
             materialize_policy(
                 self.archive.cold_trunk.to_snapshot(), self.workspace_dir
+            )
+            cb_p, cb_p95, g0_p, g0_p95, b_delta = self._update_frozen_benchmark(
+                gen_idx=gen_idx, cfg=cfg, promoted=False
             )
             self.run_store.save_generation_event(
                 gen_idx=gen_idx,
@@ -961,6 +1119,11 @@ class Orchestrator:
                 hot_updated=False,
                 verdicts=[],
                 usage_summary=ledger.to_dict(),
+                cold_benchmark_primary=cb_p,
+                cold_benchmark_p95=cb_p95,
+                gen0_benchmark_primary=g0_p,
+                gen0_benchmark_p95=g0_p95,
+                cold_vs_gen0_delta=b_delta,
             )
             return self._build_summary(
                 gen_idx=gen_idx,
@@ -975,6 +1138,9 @@ class Orchestrator:
                 promoted=False,
                 hot_updated=False,
                 verdicts=[],
+                cold_benchmark_primary=cb_p,
+                gen0_benchmark_primary=g0_p,
+                cold_vs_gen0_delta=b_delta,
             )
 
         # 5. Select peak inner checkpoints (never blindly trust only the last iteration)
@@ -984,6 +1150,7 @@ class Orchestrator:
             k=cfg.top_checkpoints_k,
             mode=mode,
             incumbent_loc=int(incumbent_entry.total_loc),
+            incumbent_sloc=incumbent_entry.to_snapshot().total_sloc,
             min_purify_loc_reduction=float(cfg.purify_min_loc_reduction),
         )
 
@@ -1013,16 +1180,23 @@ class Orchestrator:
                 scale_r=cfg.evalue_scale_r,
                 midcheck_n=cfg.evalue_midcheck_n,
                 midcheck_min_t=cfg.evalue_midcheck_min_t,
+                non_inferiority_margin=cfg.purify_non_inferiority_margin,
                 use_tiebreaker=cfg.evalue_use_tiebreaker,
                 min_purify_loc_reduction=float(cfg.purify_min_loc_reduction),
             )
             verdict_tags.append(
                 f"{verdict.status}(W={verdict.wealth:.2f},n={verdict.n_pairs},d={verdict.mean_delta:+.3f})"
             )
+            eff_gate_method = (
+                cfg.evalue_gate_method
+                if cfg.evalue_gate_method is not None
+                else ("ons" if cfg.evalue_scale_r is not None else "gs_t")
+            )
             verdict_dicts.append(
                 {
                     "finalist_idx": f_idx,
                     "policy_hash": cand.policy_hash,
+                    "method": eff_gate_method,
                     "status": verdict.status,
                     "wealth": round(verdict.wealth, 4),
                     "reverse_wealth": round(verdict.reverse_wealth, 4),
@@ -1040,6 +1214,13 @@ class Orchestrator:
                 self.run_store.save_cohort(
                     verdict.cand_runs,
                     cohort_id=f"evalue_g{gen_idx}_f{f_idx}_cand",
+                    generation=gen_idx,
+                    store_replay_bytes=False,
+                )
+            if verdict.inc_runs:
+                self.run_store.save_cohort(
+                    verdict.inc_runs,
+                    cohort_id=f"evalue_g{gen_idx}_f{f_idx}_inc",
                     generation=gen_idx,
                     store_replay_bytes=False,
                 )
@@ -1078,9 +1259,15 @@ class Orchestrator:
             hot_updated = True
 
         if not promoted:
-            self.archive.record_no_change(gen_idx)
+            self.archive.record_no_change(
+                gen_idx, hot_reset_after_stalls=cfg.hot_reset_after_stalls
+            )
             if mode == "PURIFY":
-                self.archive.record_purify_completed()
+                self.archive.record_purify_failed(cfg.purify_interval)
+
+        cb_p, cb_p95, g0_p, g0_p95, b_delta = self._update_frozen_benchmark(
+            gen_idx=gen_idx, cfg=cfg, promoted=promoted
+        )
 
         # Keep workspace_dir clean and synchronized with the authoritative cold_trunk
         materialize_policy(self.archive.cold_trunk.to_snapshot(), self.workspace_dir)
@@ -1100,6 +1287,11 @@ class Orchestrator:
             hot_updated=hot_updated,
             verdicts=verdict_dicts,
             usage_summary=ledger.to_dict(),
+            cold_benchmark_primary=cb_p,
+            cold_benchmark_p95=cb_p95,
+            gen0_benchmark_primary=g0_p,
+            gen0_benchmark_p95=g0_p95,
+            cold_vs_gen0_delta=b_delta,
         )
 
         return self._build_summary(
@@ -1115,6 +1307,9 @@ class Orchestrator:
             promoted=promoted,
             hot_updated=hot_updated,
             verdicts=verdict_tags,
+            cold_benchmark_primary=cb_p,
+            gen0_benchmark_primary=g0_p,
+            cold_vs_gen0_delta=b_delta,
         )
 
     def run_campaign(
@@ -1146,6 +1341,9 @@ class Orchestrator:
         promoted: bool,
         hot_updated: bool,
         verdicts: list[str],
+        cold_benchmark_primary: float | None = None,
+        gen0_benchmark_primary: float | None = None,
+        cold_vs_gen0_delta: float | None = None,
     ) -> GenerationSummary:
         return GenerationSummary(
             gen_idx=int(gen_idx),
@@ -1165,6 +1363,9 @@ class Orchestrator:
             hot_replica_hash=self.archive.hot_replica.policy_hash,
             hot_replica_primary=float(self.archive.hot_replica.primary_metric),
             gens_since_promotion=int(self.archive.gens_since_promotion),
+            cold_benchmark_primary=cold_benchmark_primary,
+            gen0_benchmark_primary=gen0_benchmark_primary,
+            cold_vs_gen0_delta=cold_vs_gen0_delta,
         )
 
 
@@ -1172,6 +1373,7 @@ __all__ = [
     "GenerationSummary",
     "Orchestrator",
     "OrchestratorConfig",
+    "benchmark_seeds",
     "dev_seeds",
     "materialize_policy",
     "select_top_checkpoints",

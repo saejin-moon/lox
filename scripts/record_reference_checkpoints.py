@@ -141,9 +141,8 @@ def _iter_dataset_records(
                 )
                 seed_raw = rec.get("seed")
                 seed_val = int(seed_raw) if seed_raw is not None else None
-                step_idx = int(
-                    rec.get("step_idx") if rec.get("step_idx") is not None else 0
-                )
+                raw_step_idx = rec.get("step_idx")
+                step_idx = int(raw_step_idx) if raw_step_idx is not None else 0
                 bo_raw = rec.get("byte_offset")
                 byte_off = int(bo_raw) if bo_raw is not None else len(raw_bytes)
                 wu_raw = rec.get("warmup_byte_offsets") or []

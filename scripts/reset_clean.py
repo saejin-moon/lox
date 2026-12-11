@@ -38,7 +38,13 @@ def reset_clean(
         os.remove(macros_path)
         print(f"Removed {macros_path}")
 
-    for extra_name in ("STATUS.md", "checkpoints", "frontier", "campaign_errors.log"):
+    for extra_name in (
+        "STATUS.md",
+        "checkpoints",
+        "frontier",
+        "campaign_errors.log",
+        "theories.duckdb",
+    ):
         extra_p = workspace_dir / extra_name
         if extra_p.is_dir():
             shutil.rmtree(extra_p)
@@ -46,6 +52,11 @@ def reset_clean(
         elif extra_p.exists():
             os.remove(extra_p)
             print(f"Removed {extra_p}")
+
+    db_parent_theories = Path(db_path).parent / "theories.duckdb"
+    if db_parent_theories.exists():
+        db_parent_theories.unlink()
+        print(f"Removed {db_parent_theories}")
 
     skills_dir = workspace_dir / "skills"
     if skills_dir.exists():
@@ -119,6 +130,11 @@ def reset_clean(
                     else 0
                 )
                 print(f"Preserved {exp_cnt} rows in `expert_runs`")
+            try:
+                con.execute("CHECKPOINT")
+                con.execute("VACUUM")
+            except Exception:
+                pass
         finally:
             con.close()
 

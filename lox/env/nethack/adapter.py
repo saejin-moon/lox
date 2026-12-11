@@ -200,7 +200,12 @@ class NetHackCheckpointAdapter:
         raw_d = getattr(state, "depth", None)
         if raw_d is None:
             return 1.0
-        return float(max(1, int(raw_d)))
+        d = int(raw_d)
+        dnum = int(getattr(state, "dungeon_num", 0) or 0)
+        if d <= 0 and dnum == 7:
+            # Endgame Elemental Planes use non-positive depth (0..-5); preserve progression > 0.
+            return float(max(1, abs(d)))
+        return float(max(1, d))
 
     def _slice_warmup_offsets(
         self, offsets: Sequence[int], step_idx: int

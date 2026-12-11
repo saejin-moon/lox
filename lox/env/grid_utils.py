@@ -288,3 +288,141 @@ def astar_next_step(
         except Exception:
             pass
     return _numba_astar_next_step(passable, sy, sx, ty, tx, allow_diagonal, no_diag)
+
+
+def multi_source_bfs_distance_grid(
+    passable: np.ndarray,
+    sources: list[tuple[int, int]],
+    allow_diagonal: bool = True,
+    no_diag: np.ndarray | None = None,
+) -> np.ndarray:
+    """
+    Computes shortest step distance from ANY tile in `sources` across `passable`.
+    Uses Rust `lox_core` when available, with pure-Python BFS fallback.
+    """
+    if HAS_RUST_CORE and hasattr(lox_core, "fast_multi_source_bfs_distance_grid"):
+        c_passable = (
+            passable
+            if isinstance(passable, np.ndarray)
+            and passable.dtype == np.bool_
+            and passable.flags.c_contiguous
+            else np.ascontiguousarray(passable, dtype=bool)
+        )
+        c_no_diag = (
+            (
+                no_diag
+                if isinstance(no_diag, np.ndarray)
+                and no_diag.dtype == np.bool_
+                and no_diag.flags.c_contiguous
+                else np.ascontiguousarray(no_diag, dtype=bool)
+            )
+            if no_diag is not None
+            else None
+        )
+        src_pairs = [(int(y), int(x)) for y, x in sources]
+        return lox_core.fast_multi_source_bfs_distance_grid(
+            c_passable, src_pairs, bool(allow_diagonal), c_no_diag
+        )
+    h, w = passable.shape
+    dist = np.full((h, w), -1, dtype=np.int32)
+    from collections import deque
+
+    q: deque[tuple[int, int]] = deque()
+    for sy, sx in sources:
+        if 0 <= sy < h and 0 <= sx < w and dist[sy, sx] == -1:
+            dist[sy, sx] = 0
+            q.append((int(sy), int(sx)))
+    dirs = (
+        [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
+        if allow_diagonal
+        else [(-1, 0), (1, 0), (0, -1), (0, 1)]
+    )
+    while q:
+        cy, cx = q.popleft()
+        cd = int(dist[cy, cx]) + 1
+        for i, (dy, dx) in enumerate(dirs):
+            ny, nx = cy + dy, cx + dx
+            if (
+                0 <= ny < h
+                and 0 <= nx < w
+                and dist[ny, nx] == -1
+                and bool(passable[ny, nx])
+            ):
+                if (
+                    i >= 4
+                    and no_diag is not None
+                    and (no_diag[cy, cx] or no_diag[ny, nx])
+                ):
+                    continue
+                dist[ny, nx] = cd
+                q.append((ny, nx))
+    return dist
+
+
+def weighted_dijkstra_grid(
+    cost_grid: np.ndarray,
+    sy: int,
+    sx: int,
+    allow_diagonal: bool = True,
+    no_diag: np.ndarray | None = None,
+) -> np.ndarray:
+    """
+    Computes weighted shortest-path cost from `(sy, sx)` where `cost_grid <= 0`
+    or non-finite marks impassable tiles. Returns `float32` array (`-1.0` unreachable).
+    """
+    if HAS_RUST_CORE and hasattr(lox_core, "fast_weighted_dijkstra_grid"):
+        c_cost = (
+            cost_grid
+            if isinstance(cost_grid, np.ndarray)
+            and cost_grid.dtype == np.float32
+            and cost_grid.flags.c_contiguous
+            else np.ascontiguousarray(cost_grid, dtype=np.float32)
+        )
+        c_no_diag = (
+            (
+                no_diag
+                if isinstance(no_diag, np.ndarray)
+                and no_diag.dtype == np.bool_
+                and no_diag.flags.c_contiguous
+                else np.ascontiguousarray(no_diag, dtype=bool)
+            )
+            if no_diag is not None
+            else None
+        )
+        return lox_core.fast_weighted_dijkstra_grid(
+            c_cost, int(sy), int(sx), bool(allow_diagonal), c_no_diag
+        )
+    import heapq
+
+    h, w = cost_grid.shape
+    dist = np.full((h, w), -1.0, dtype=np.float32)
+    if not (0 <= sy < h and 0 <= sx < w):
+        return dist
+    dist[sy, sx] = 0.0
+    pq: list[tuple[float, int, int]] = [(0.0, int(sy), int(sx))]
+    dirs = (
+        [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
+        if allow_diagonal
+        else [(-1, 0), (1, 0), (0, -1), (0, 1)]
+    )
+    while pq:
+        cd, cy, cx = heapq.heappop(pq)
+        if cd > float(dist[cy, cx]):
+            continue
+        for i, (dy, dx) in enumerate(dirs):
+            ny, nx = cy + dy, cx + dx
+            if 0 <= ny < h and 0 <= nx < w:
+                sc = float(cost_grid[ny, nx])
+                if not np.isfinite(sc) or sc <= 0.0:
+                    continue
+                if (
+                    i >= 4
+                    and no_diag is not None
+                    and (no_diag[cy, cx] or no_diag[ny, nx])
+                ):
+                    continue
+                nd = cd + sc
+                if float(dist[ny, nx]) < 0.0 or nd < float(dist[ny, nx]):
+                    dist[ny, nx] = nd
+                    heapq.heappush(pq, (nd, ny, nx))
+    return dist

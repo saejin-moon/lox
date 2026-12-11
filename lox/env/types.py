@@ -145,6 +145,90 @@ class MonsterInfo:
     def conveys_teleport_control(self) -> bool:
         return bool(self.flags1 & 0x04000000)
 
+    @property
+    def flies(self) -> bool:
+        return bool(self.flags1 & 0x00000001)
+
+    @property
+    def swims(self) -> bool:
+        return bool(self.flags1 & 0x00000002)
+
+    @property
+    def wallwalk(self) -> bool:
+        return bool(self.flags1 & 0x00000008)
+
+    @property
+    def amphibious(self) -> bool:
+        return bool(self.flags1 & 0x00000200)
+
+    @property
+    def breathless(self) -> bool:
+        return bool(self.flags1 & 0x00000400)
+
+    @property
+    def mindless(self) -> bool:
+        return bool(self.flags1 & 0x00010000)
+
+    @property
+    def animal(self) -> bool:
+        return bool(self.flags1 & 0x00040000)
+
+    @property
+    def is_hostile(self) -> bool:
+        return bool(self.flags2 & 0x00100000)
+
+    @property
+    def is_peaceful(self) -> bool:
+        return bool(self.flags2 & 0x00200000)
+
+    @property
+    def is_shopkeep(self) -> bool:
+        return self.name.lower() == "shopkeeper"
+
+    @property
+    def wants_amulet(self) -> bool:
+        return bool(self.flags3 & 0x0001)
+
+    @property
+    def covetous(self) -> bool:
+        return bool(self.flags3 & 0x001F)
+
+    @property
+    def infravision(self) -> bool:
+        return bool(self.flags3 & 0x0200)
+
+    @property
+    def resists_fire(self) -> bool:
+        return bool(self.resistances_mask & 0x01)
+
+    @property
+    def resists_cold(self) -> bool:
+        return bool(self.resistances_mask & 0x02)
+
+    @property
+    def resists_sleep(self) -> bool:
+        return bool(self.resistances_mask & 0x04)
+
+    @property
+    def resists_disint(self) -> bool:
+        return bool(self.resistances_mask & 0x08)
+
+    @property
+    def resists_elec(self) -> bool:
+        return bool(self.resistances_mask & 0x10)
+
+    @property
+    def resists_poison(self) -> bool:
+        return bool(self.resistances_mask & 0x20)
+
+    @property
+    def resists_acid(self) -> bool:
+        return bool(self.resistances_mask & 0x40)
+
+    @property
+    def resists_stone(self) -> bool:
+        return bool(self.resistances_mask & 0x80)
+
 
 # 1-to-1 NetHack object class ASCII character symbols and names
 _OCLASS_TO_CHAR: dict[int, str] = {
@@ -213,6 +297,33 @@ class _CallableList(list):
         return self
 
 
+# NetHack 3.6.6 `prop.h` `oc_oprop` property IDs
+PROP_FIRE_RES = 1
+PROP_COLD_RES = 2
+PROP_SLEEP_RES = 3
+PROP_DISINT_RES = 4
+PROP_SHOCK_RES = 5
+PROP_POISON_RES = 6
+PROP_ACID_RES = 7
+PROP_MAGIC_RESISTANCE = 12
+PROP_INVIS = 39
+PROP_STEALTH = 41
+PROP_AGGRAVATE = 42
+PROP_CONFLICT = 43
+PROP_TELEPORT = 45
+PROP_TELEPORT_CONTROL = 46
+PROP_LEVITATION = 47
+PROP_WATER_WALKING = 49
+PROP_MAGICAL_BREATHING = 51
+PROP_SLOW_DIGESTION = 53
+PROP_REGENERATION = 56
+PROP_PROTECTION = 58
+PROP_SPEED = 63
+PROP_REFLECTION = 64
+PROP_FREE_ACTION = 65
+PROP_SUSTAIN_ABILITY = 66
+PROP_LIFE_SAVING = 67
+
 _RE_BLESSED = re.compile(r"\bblessed\b")
 _RE_UNCURSED = re.compile(r"\buncursed\b")
 _RE_CURSED = re.compile(r"(?<!un)\bcursed\b")
@@ -220,6 +331,9 @@ _RE_ENCHANT = re.compile(r"(?<!\w)([+-]\d+)\b")
 _RE_WIELDED = re.compile(r"\(weapon in (?:hands?|(?:left|right) hand)\)|\(wielded\)")
 _RE_LEAD_ENCHANT = re.compile(r"^[+-]\d+\s+")
 _RE_LEAD_QTY = re.compile(r"^\d+\s+")
+_RE_CHARGES = re.compile(r"\(\d+:(-?\d+)\)")
+_RE_UNPAID_PRICE = re.compile(r"\(unpaid,\s*(\d+)\s*zorkmid")
+_RE_CALLED_NAMED = re.compile(r"\s+(?:called|named)\s+.*$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +436,43 @@ class InventoryItem:
         return "(unpaid" in self.name or "for sale" in self.name
 
     @property
+    def charges(self) -> int | None:
+        m = _RE_CHARGES.search(self.name)
+        if m is not None:
+            return int(m.group(1))
+        if "(no charges)" in self.name:
+            return 0
+        return None
+
+    @property
+    def is_lit(self) -> bool:
+        return "(lit)" in self.name
+
+    @property
+    def is_greased(self) -> bool:
+        return "(greased)" in self.name or "greased " in self.name
+
+    @property
+    def erosion(self) -> int:
+        low = self.name.lower()
+        if not any(w in low for w in ("rusty", "corroded", "burnt", "rotted")):
+            return 0
+        if "thoroughly " in low:
+            return 3
+        if "very " in low:
+            return 2
+        return 1
+
+    @property
+    def is_buc_known(self) -> bool:
+        return self.is_blessed or self.is_uncursed or self.is_cursed
+
+    @property
+    def unpaid_price(self) -> int | None:
+        m = _RE_UNPAID_PRICE.search(self.name)
+        return int(m.group(1)) if m is not None else None
+
+    @property
     def enchantment(self) -> int | None:
         if "+" not in self.name and "-" not in self.name:
             return None
@@ -348,6 +499,7 @@ class VisibleMonster:
     is_invisible: bool
     name: str
     info: MonsterInfo | None
+    is_detected: bool = False
 
     def is_adjacent_to(self, y: int, x: int) -> bool:
         """Returns True if this monster is Chebyshev adjacent (within 1 tile in any of 8 directions) to (y, x)."""
@@ -448,10 +600,12 @@ _MG_PET: int = int(getattr(nh, "MG_PET", 0))
 _MG_RIDDEN: int = int(getattr(nh, "MG_RIDDEN", 0))
 _MG_STATUE: int = int(getattr(nh, "MG_STATUE", 0))
 _MG_INVIS: int = int(getattr(nh, "MG_INVIS", 0))
+_MG_DETECT: int = int(getattr(nh, "MG_DETECT", 0))
 
 _MON_INFO_BY_NAME: dict[str, MonsterInfo] = {}
 _OBJ_INFO_BY_NAME: dict[str, ObjectInfo] = {}
 _OBJ_INFO_BY_QUALIFIED_NAME: dict[str, ObjectInfo] = {}
+_OBJ_DESCR_TO_INFOS: dict[str, list[ObjectInfo]] = {}
 
 _CLASS_OF_PHRASES: dict[int, tuple[str, ...]] = {
     int(getattr(nh, "RING_CLASS", 4)): ("ring of", "rings of"),
@@ -475,12 +629,6 @@ def _make_mon_info(mid: int) -> MonsterInfo | None:
         pm = nh.permonst(mid)
         cs = nh.class_sym.from_mlet(pm.mlet)
         msym = cs.sym if cs and cs.sym else "?"
-        mattk_raw = getattr(pm, "mattk", ())
-        attacks = tuple(
-            (int(a.aatyp), int(a.adtyp), int(a.damn), int(a.damd))
-            for a in mattk_raw
-            if int(getattr(a, "aatyp", 0)) != 0 or int(getattr(a, "adtyp", 0)) != 0
-        )
         info = MonsterInfo(
             mon_id=mid,
             name=pm.mname or "",
@@ -499,7 +647,7 @@ def _make_mon_info(mid: int) -> MonsterInfo | None:
             flags1=int(pm.mflags1),
             flags2=int(pm.mflags2),
             flags3=int(pm.mflags3),
-            attacks=attacks,
+            attacks=(),
             geno=int(getattr(pm, "geno", 0)),
         )
         if info.name:
@@ -549,21 +697,31 @@ def _make_obj_info(oid: int) -> ObjectInfo | None:
                 _OBJ_INFO_BY_QUALIFIED_NAME[f"{phrase} {low_name}"] = info
         if info.descr:
             low_descr = info.descr.lower()
-            _index_bare_obj_name(low_descr, info)
-            _OBJ_INFO_BY_QUALIFIED_NAME[f"{low_descr} {oclass_name}"] = info
+            # Keep unidentified appearances separated from true names because per-seed
+            # appearance shuffling invalidates static C glyph->objclass mappings.
+            _OBJ_DESCR_TO_INFOS.setdefault(low_descr, []).append(info)
+            _OBJ_DESCR_TO_INFOS.setdefault(f"{low_descr} {oclass_name}", []).append(
+                info
+            )
             for phrase in _CLASS_OF_PHRASES.get(oclass, ()):
-                _OBJ_INFO_BY_QUALIFIED_NAME[f"{phrase} {low_descr}"] = info
+                _OBJ_DESCR_TO_INFOS.setdefault(f"{phrase} {low_descr}", []).append(info)
         return info
     except Exception:
         return None
 
 
 def lookup_object_info_by_name(name: str) -> ObjectInfo | None:
-    """O(1) lookup of an object's C `objclass` struct by name, class-prefixed phrase, or description."""
+    """O(1) lookup of an object's C `objclass` struct by true identified name or class-prefixed phrase."""
     if not name:
         return None
     s = name.lower().strip()
-    # Strip leading quantity, articles, BUC status, and enchantment prefixes iteratively
+    # Strip trailing parenthetical annotations like "(weapon in hand)" or "(0:4)"
+    paren_idx = s.find(" (")
+    if paren_idx != -1:
+        s = s[:paren_idx].strip()
+    # Strip NetHack player-assigned labels ("... called foo" / "... named bar")
+    s = _RE_CALLED_NAMED.sub("", s).strip()
+    # Strip leading quantity, articles, BUC status, wear/condition, and enchantment prefixes iteratively
     changed = True
     while changed and s:
         changed = False
@@ -578,6 +736,9 @@ def lookup_object_info_by_name(name: str) -> ObjectInfo | None:
             "blessed ",
             "uncursed ",
             "cursed ",
+            "greased ",
+            "empty ",
+            "broken ",
             "rusty ",
             "corroded ",
             "burnt ",
@@ -586,6 +747,7 @@ def lookup_object_info_by_name(name: str) -> ObjectInfo | None:
             "very ",
             "diluted ",
             "partially used ",
+            "pair of ",
         ):
             if s.startswith(prefix):
                 s = s[len(prefix) :].strip()
@@ -594,10 +756,6 @@ def lookup_object_info_by_name(name: str) -> ObjectInfo | None:
         if m_ench:
             s = s[m_ench.end() :].strip()
             changed = True
-    # Strip trailing parenthetical annotations like "(weapon in hand)" or "(0:4)"
-    paren_idx = s.find(" (")
-    if paren_idx != -1:
-        s = s[:paren_idx].strip()
 
     hit = _OBJ_INFO_BY_QUALIFIED_NAME.get(s)
     if hit is not None:
@@ -684,6 +842,7 @@ _IS_PORTAL_GLYPH_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_ALTAR_GLYPH_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_FOUNTAIN_GLYPH_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_STAIRS_DOWN_GLYPH_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
+_STAIRS_DOWN_GLYPH: int = 0
 _IS_STAIRS_UP_GLYPH_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_PASSABLE_CMAP_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_HAZARD_CMAP_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
@@ -750,6 +909,8 @@ for _g in range(_MAX_GLYPH):
         _IS_FOUNTAIN_GLYPH_LUT[_g] = True
     if _cn in ("staircase down", "ladder down"):
         _IS_STAIRS_DOWN_GLYPH_LUT[_g] = True
+    if _cn == "staircase down":
+        _STAIRS_DOWN_GLYPH = _g
     if _cn in ("staircase up", "ladder up"):
         _IS_STAIRS_UP_GLYPH_LUT[_g] = True
     if _IS_CMAP_LUT[_g]:

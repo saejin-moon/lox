@@ -48,8 +48,8 @@ from lox.env.harness import NetHackHarness
 from lox.lang.bundle import extract_json_payload, strip_think_tags
 from lox.lang.compiler import (
     _SAFE_STDLIB_MODULES,
-    SAFE_BUILTINS,
     compile_policy_package,
+    make_analysis_builtins,
 )
 from lox.lang.instrument import ExecutionTracer, PolicyInstrumentTransformer
 from lox.lang.sandbox import validate_python_code
@@ -121,7 +121,6 @@ _EVIDENCE_TOOLS = frozenset(
         "query_runs_sql",
         "inspect_checkpoint",
         "run_counterfactual",
-        "counterfactual_replay",
     }
 )
 
@@ -394,7 +393,11 @@ def _compile_contract_callable(
     if not src:
         raise ContractValidationError("Empty `contract_code`.")
     try:
-        tree = validate_python_code(src, filename="<contract>")
+        tree = validate_python_code(
+            src,
+            filename="<contract>",
+            extra_allowed_imports=frozenset({"json", "statistics"}),
+        )
     except Exception as exc:
         raise ContractValidationError(
             f"Contract failed AST sandbox validation: {type(exc).__name__}: {exc}"
@@ -406,7 +409,7 @@ def _compile_contract_callable(
 
     tracer = ExecutionTracer(max_loop_ticks=max_loop_ticks)
     ns: dict[str, Any] = {
-        "__builtins__": dict(SAFE_BUILTINS),
+        "__builtins__": make_analysis_builtins(),
         "__name__": "lox_contract",
         "_lox_tracer": tracer.make_proxy(),
         "math": _SAFE_STDLIB_MODULES["math"],
@@ -651,14 +654,24 @@ def _format_cohort_telemetry_summary(runs: list[RunRecord]) -> str:
             )
         lines.append("Aux quantiles: " + " | ".join(q_parts))
 
-    # 4. Top terminal/death messages across runs (domain-agnostic observable text)
+    # 4. Top death causes & terminal messages across runs
+    cause_counts: dict[str, int] = {}
     msg_counts: dict[str, int] = {}
     for r in runs:
         ps = r.penultimate_state or {}
+        d_cause = str(ps.get("death_cause") or "").strip()
+        if d_cause:
+            short_c = d_cause.replace("\n", " ").replace("|", "/")[:75]
+            cause_counts[short_c] = cause_counts.get(short_c, 0) + 1
         t_msg = str(ps.get("terminal_message") or ps.get("message") or "").strip()
         if t_msg:
             short = t_msg.replace("\n", " ").replace("|", "/")[:75]
             msg_counts[short] = msg_counts.get(short, 0) + 1
+    if cause_counts:
+        top_causes = sorted(cause_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+        lines.append(
+            "Top death causes: " + " | ".join(f"{cnt}x {c!r}" for c, cnt in top_causes)
+        )
     if msg_counts:
         top_msgs = sorted(msg_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
         lines.append(
@@ -956,6 +969,13 @@ def _dispatch_read_tool(
             query=str(args.get("query", "")),
             k=max(1, min(10, safe_as_int(args.get("k"), 5))),
         )
+    if name == "read_wiki_article":
+        return tools.read_wiki_article(
+            title=str(args.get("title", "")),
+            section=str(args.get("section", "")),
+            offset=safe_as_int(args.get("offset"), 0),
+            max_chars=safe_as_int(args.get("max_chars"), 8000),
+        )
     if name == "query_real_experts":
         return tools.query_real_experts(
             query=str(args.get("query", "")),
@@ -1234,6 +1254,7 @@ class DiagnosticianCoderSession:
         *,
         recent_history: str = "",
         archive_summary: str = "",
+        frontier_summary: str = "",
         schema_md: str = "",
     ) -> None:
         self.contract = contract
@@ -1254,6 +1275,11 @@ class DiagnosticianCoderSession:
             if archive_summary.strip()
             else ""
         )
+        front_sec = (
+            f"### Frontier Checkpoints\n{frontier_summary}\n\n"
+            if frontier_summary.strip()
+            else ""
+        )
         sch_sec = f"\n{schema_md}\n" if schema_md.strip() else ""
         # Static generation prefix kept identical across resets so provider KV-cache hits!
         self._static_prefix = (
@@ -1261,6 +1287,7 @@ class DiagnosticianCoderSession:
             f"### Strategic Brief\n{contract.strategic_brief}\n\n"
             f"### Target Cliff\n`{contract.target_cliff_id}`\n\n"
             f"{arch_sec}"
+            f"{front_sec}"
             f"{hist_sec}"
             f"### Acceptance Contract\n```python\n{contract.contract_code}\n```"
             f"{sch_sec}"

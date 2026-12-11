@@ -45,6 +45,16 @@ _ONS_ETA: float = 2.0 / (2.0 - math.log(3.0))
 _STD_NORMAL = NormalDist(0.0, 1.0)
 
 
+def _count_sloc(source: str) -> int:
+    """Counts non-blank, non-comment source lines to guard PURIFY against comment-only edits."""
+    cnt = 0
+    for ln in (source or "").splitlines():
+        s = ln.strip()
+        if s and not s.startswith("#"):
+            cnt += 1
+    return cnt
+
+
 @dataclass(frozen=True)
 class PolicySnapshot:
     """Immutable `(policy_code, skills)` bundle evaluated by the outer E-value gate."""
@@ -57,6 +67,13 @@ class PolicySnapshot:
         total = len((self.policy_code or "").splitlines())
         for src in (self.skills or {}).values():
             total += len(str(src or "").splitlines())
+        return total
+
+    @property
+    def total_sloc(self) -> int:
+        total = _count_sloc(self.policy_code)
+        for src in (self.skills or {}).values():
+            total += _count_sloc(str(src or ""))
         return total
 
 
@@ -473,12 +490,16 @@ def run_sequential_evalue_gate(
     cand_pkg = _coerce_policy(candidate)
     inc_pkg = _coerce_policy(incumbent)
 
-    # In PURIFY mode, verify >= 20% LOC compression BEFORE spending any outer rollouts
+    # In PURIFY mode, verify >= 20% LOC & SLOC compression BEFORE spending any outer rollouts
     margin = 0.0
     if mode == "PURIFY":
         inc_loc = max(1, inc_pkg.total_loc)
         cand_loc = cand_pkg.total_loc
-        reduction = 1.0 - (float(cand_loc) / float(inc_loc))
+        loc_reduction = 1.0 - (float(cand_loc) / float(inc_loc))
+        inc_sloc = max(1, inc_pkg.total_sloc)
+        cand_sloc = cand_pkg.total_sloc
+        sloc_reduction = 1.0 - (float(cand_sloc) / float(inc_sloc))
+        reduction = min(loc_reduction, sloc_reduction)
         if reduction < float(min_purify_loc_reduction):
             return EValueVerdict(
                 status="REJECT_PURIFY_LOC",
@@ -494,8 +515,8 @@ def run_sequential_evalue_gate(
                 cand_exceptions=0,
                 inc_exceptions=0,
                 reason=(
-                    f"PURIFY LOC reduction {reduction:.1%} < required "
-                    f"{min_purify_loc_reduction:.0%} ({inc_loc} -> {cand_loc} LOC)."
+                    f"PURIFY LOC/SLOC reduction {reduction:.1%} < required "
+                    f"{min_purify_loc_reduction:.0%} (LOC {inc_loc}->{cand_loc}, SLOC {inc_sloc}->{cand_sloc})."
                 ),
             )
         margin = max(0.0, float(non_inferiority_margin))

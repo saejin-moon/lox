@@ -348,5 +348,59 @@ def pick_step(state):
         exp_out = tools.query_real_experts("Val")
         assert "ttyrec_real_1" in exp_out
         assert "nle_ref_trace_1000" not in exp_out
+
+        # Compressed DuckDB replay blobs shrink on disk and round-trip transparently
+        from lox.lang.instrument import ExecutionTracer
+        from lox.lang.sandbox import PolicyValidationError, validate_python_code
+
+        con = connect_db(db_path, read_only=True)
+        try:
+            raw_row = con.execute(
+                "SELECT action_bytes, step_byte_offsets FROM runs WHERE run_id = ? LIMIT 1",
+                [first_run.run_id],
+            ).fetchone()
+            assert raw_row is not None
+            assert bytes(raw_row[0]).startswith(b"LOXZ")
+            assert bytes(raw_row[1]).startswith(b"LOXZ")
+        finally:
+            con.close()
+
+        # Sandboxed `import json` and `import statistics` work cleanly inside python_slice_logs
+        slice_imp = tools.python_slice_logs(
+            "import json\nimport statistics\n"
+            "print(json.dumps({'n': len(runs), 'mean_p': statistics.mean([r['primary_metric'] for r in runs])}))"
+        )
+        assert '"n": 2' in slice_imp
+
+        # Relative imports are rejected by AST sandbox
+        try:
+            validate_python_code("from . import foo", filename="bad.py")
+            raise AssertionError("Expected PolicyValidationError for relative import")
+        except PolicyValidationError:
+            pass
+
+        # Writing into skills/ auto-manages skills/__init__.py; deleting broken skill fails fast
+        assert (
+            tools.write_file(
+                "skills/combat.py", "def fight_eval(s):\n    return None\n"
+            ).ok
+            is True
+        )
+        assert (ws / "skills" / "__init__.py").is_file()
+        assert tools.delete_file("skills/nav.py").ok is False
+
+        # Tracer leaf attribution preserves helper leaf under non-root `_decide`
+        tracer = ExecutionTracer()
+        fid_s = tracer.enter_fn("step")
+        fid_d = tracer.enter_fn("_decide")
+        fid_e = tracer.enter_fn("_explore")
+        from lox.env.actions import Action
+
+        tracer.on_return("_explore", Action.EAST)
+        tracer.exit_fn(fid_e, "_explore")
+        tracer.on_return("_decide", Action.EAST)
+        tracer.exit_fn(fid_d, "_decide")
+        tracer.exit_fn(fid_s, "step")
+        assert tracer.record_turn_yield(None) == "_decide._explore"
     finally:
         pool.close()

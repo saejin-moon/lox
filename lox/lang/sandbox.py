@@ -76,6 +76,7 @@ SAFE_STDLIB_SUBMODULES: dict[str, tuple[str, ...]] = {
 FORBIDDEN_MODULE_ATTRS: dict[str, frozenset[str]] = {
     "operator": frozenset({"attrgetter", "methodcaller"}),
     "typing": frozenset({"get_type_hints", "ForwardRef", "eval_type_backport"}),
+    "json": frozenset({"load", "dump"}),
     "numpy": frozenset(
         {
             "load",
@@ -351,10 +352,17 @@ _STRICT_FORBIDDEN_ATTRS: frozenset[str] = frozenset(
 class SandboxASTVisitor(ast.NodeVisitor):
     """Validates an AST for sandbox safety while allowing rich Python constructs."""
 
-    def __init__(self) -> None:
+    def __init__(self, extra_allowed_imports: frozenset[str] | None = None) -> None:
         super().__init__()
-        self._imported_modules: set[str] = set(_PRELOADED_MODULE_NAMES)
+        self._extra_allowed_imports: frozenset[str] = frozenset(
+            extra_allowed_imports or ()
+        )
+        self._imported_modules: set[str] = set(_PRELOADED_MODULE_NAMES) | set(
+            self._extra_allowed_imports
+        )
         self._module_roots: dict[str, str] = {m: m for m in _PRELOADED_MODULE_NAMES}
+        for ext_m in self._extra_allowed_imports:
+            self._module_roots.setdefault(ext_m, ext_m)
 
     def _track_module_alias(self, target: ast.expr, value: ast.expr | None) -> None:
         if (
@@ -378,16 +386,24 @@ class SandboxASTVisitor(ast.NodeVisitor):
         for alias in node.names:
             mod_name = str(alias.name or "")
             root_mod = mod_name.split(".")[0]
-            if root_mod == "__future__" or root_mod not in ALLOWED_IMPORT_MODULES:
+            if root_mod == "__future__" or (
+                root_mod not in ALLOWED_IMPORT_MODULES
+                and root_mod not in self._extra_allowed_imports
+            ):
                 raise PolicyValidationError(
                     f"Import of module '{mod_name}' is forbidden in policy sandbox. "
-                    f"Allowed modules: {sorted(ALLOWED_IMPORT_MODULES)}"
+                    f"Allowed modules: {sorted(ALLOWED_IMPORT_MODULES | self._extra_allowed_imports)}"
                 )
             if root_mod == "lox":
                 if mod_name not in ALLOWED_LOX_SUBMODULES:
                     raise PolicyValidationError(
                         f"Import of internal module '{mod_name}' is forbidden in policy sandbox. "
                         f"Allowed lox modules: {sorted(ALLOWED_LOX_SUBMODULES)}"
+                    )
+            elif root_mod in self._extra_allowed_imports:
+                if "." in mod_name:
+                    raise PolicyValidationError(
+                        f"Import of submodule '{mod_name}' is forbidden in policy sandbox."
                     )
             elif root_mod != "skills":
                 _validate_stdlib_submodule(mod_name, root_mod)
@@ -398,12 +414,19 @@ class SandboxASTVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        if getattr(node, "level", 0) != 0:
+            raise PolicyValidationError(
+                "Relative imports (e.g. `from . import ...`) are forbidden in policy sandbox."
+            )
         full_mod = str(node.module or "")
         root_mod = full_mod.split(".")[0]
-        if root_mod not in ALLOWED_IMPORT_MODULES:
+        if (
+            root_mod not in ALLOWED_IMPORT_MODULES
+            and root_mod not in self._extra_allowed_imports
+        ):
             raise PolicyValidationError(
                 f"Import from '{node.module}' is forbidden in policy sandbox. "
-                f"Allowed modules: {sorted(ALLOWED_IMPORT_MODULES)}"
+                f"Allowed modules: {sorted(ALLOWED_IMPORT_MODULES | self._extra_allowed_imports)}"
             )
         if full_mod == "__future__":
             for alias in node.names:
@@ -425,7 +448,13 @@ class SandboxASTVisitor(ast.NodeVisitor):
                         f"Import of private/internal symbol '{nm}' from '{full_mod}' is forbidden in policy sandbox."
                     )
         elif root_mod != "skills":
-            _validate_stdlib_submodule(full_mod, root_mod)
+            if root_mod in self._extra_allowed_imports:
+                if "." in full_mod:
+                    raise PolicyValidationError(
+                        f"Import of submodule '{full_mod}' is forbidden in policy sandbox."
+                    )
+            else:
+                _validate_stdlib_submodule(full_mod, root_mod)
             mod_denied = FORBIDDEN_MODULE_ATTRS.get(root_mod, frozenset())
             for alias in node.names:
                 nm = str(alias.name or "")
@@ -437,6 +466,14 @@ class SandboxASTVisitor(ast.NodeVisitor):
                     raise PolicyValidationError(
                         f"Import of private/re-exported symbol '{nm}' from '{full_mod}' is forbidden in policy sandbox."
                     )
+                if (
+                    nm != "*"
+                    and full_mod == root_mod
+                    and nm in SAFE_STDLIB_SUBMODULES.get(root_mod, ())
+                ):
+                    bound = alias.asname or nm
+                    self._imported_modules.add(bound)
+                    self._module_roots[bound] = root_mod
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
@@ -455,9 +492,16 @@ class SandboxASTVisitor(ast.NodeVisitor):
                 f"Access to dunder attribute '{node.attr}' is forbidden in policy sandbox."
             )
         if node.attr in _STRICT_FORBIDDEN_ATTRS:
-            raise PolicyValidationError(
-                f"Access to internal/system attribute '{node.attr}' is forbidden in policy sandbox."
+            allow_json_dumps = (
+                node.attr == "dumps"
+                and "json" in self._extra_allowed_imports
+                and isinstance(node.value, ast.Name)
+                and self._module_roots.get(node.value.id) == "json"
             )
+            if not allow_json_dumps:
+                raise PolicyValidationError(
+                    f"Access to internal/system attribute '{node.attr}' is forbidden in policy sandbox."
+                )
         if isinstance(node.value, ast.Name) and node.value.id in self._imported_modules:
             root_mod = self._module_roots.get(node.value.id, node.value.id)
             mod_denied = FORBIDDEN_MODULE_ATTRS.get(root_mod, frozenset())
@@ -530,7 +574,11 @@ def format_code_with_line_numbers(
     return "\n".join(out)
 
 
-def validate_python_code(code: str, filename: str = "<policy>") -> ast.Module:
+def validate_python_code(
+    code: str,
+    filename: str = "<policy>",
+    extra_allowed_imports: frozenset[str] | set[str] | None = None,
+) -> ast.Module:
     """Parses and validates Python source code, returning the parsed AST Module."""
     if not code or not code.strip():
         raise PolicyValidationError(f"Empty code submitted for {filename}.")
@@ -547,7 +595,9 @@ def validate_python_code(code: str, filename: str = "<policy>") -> ast.Module:
             f"SyntaxError in {filename} at line {exc.lineno}: {exc.msg}\n\n{snippet}"
         ) from exc
 
-    visitor = SandboxASTVisitor()
+    visitor = SandboxASTVisitor(
+        extra_allowed_imports=frozenset(extra_allowed_imports or ())
+    )
     visitor.visit(tree)
     return tree
 

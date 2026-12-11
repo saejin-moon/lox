@@ -262,10 +262,11 @@ class FrontierCheckpointStore:
             return 0
         fp = adapter.options_fingerprint(None)  # type: ignore[arg-type]
 
-        # Build lookup from run_id -> (cliff_id, onset_step)
+        # Build lookup from run_id -> (cliff_id, onset_step) across all matching cliff runs
         cliff_by_run: dict[str, tuple[str, int]] = {}
         for c in hazard_cliffs or []:
-            for rid, onset in c.onset_steps.items():
+            onset_map = getattr(c, "run_onset_steps", None) or c.onset_steps
+            for rid, onset in onset_map.items():
                 if rid not in cliff_by_run:
                     cliff_by_run[rid] = (c.cluster_id, int(onset))
 

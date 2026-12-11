@@ -21,13 +21,13 @@ Policy API & Runtime Facts (Python 3.11+, sandboxed, zero-heuristic harness):
   - Common `Action` members: `N`/`E`/`S`/`W`/`NE`/`SE`/`SW`/`NW`, `UP`/`DOWN`, `WAIT`, `MORE`, `ESC`, `SEARCH`, `OPEN`, `CLOSE`, `KICK`, `PICKUP`, `DROP`, `EAT`, `QUAFF`, `READ`, `WEAR`, `WIELD`, `TAKEOFF`, `APPLY`, `PRAY`, `LOOT`, `FIGHT`, `FIRE`, `ZAP`, `LOOK`, `PUTON`, `REMOVE`, `THROW`, `ENGRAVE`, `PAY`, `CHAT`, `OFFER`.
 - Harness semantics: `noautopickup` is ON; `--More--` is auto-dismissed (`auto_dismiss_more=True`); interactive prompts (`in_yn_prompt`/`in_getobj_prompt`/`in_getdir_prompt`/`in_text_prompt`/`in_menu`) linger 3 steps (16 for menus) before harness aborts them; 100 consecutive zero-turn steps end the run as `zero_turn_stall`.
 - `state` (`GameState`):
-  - Vitals/status: `.hp`, `.max_hp`, `.ac`, `.xp_level`, `.gold`, `.score`, `.depth`, `.dungeon_num`, `.level_num`, `.turn`, `.step_count`, `.y`, `.x`, `.pos`, `.hunger_state` (`0=Satiated, 1=Not Hungry, 2=Hungry, 3=Weak, 4=Fainting, 5=Fainted, 6=Starved`), `.hunger_name`, `.encumbrance`, `.encumbrance_name`, `.is_blind`, `.is_confused`, `.is_stunned`, `.is_food_poisoned`, `.is_hallucinating`, `.is_levitating`, `.turn_advanced`, `.consecutive_stalls`.
-  - Messages/prompts: `.message`, `.recent_messages` (`list[(turn, dlvl, msg)]`), `.waiting_for_space`, `.in_menu`, `.in_yn_prompt`, `.in_text_prompt`, `.in_getdir_prompt`, `.in_getobj_prompt`, `.tty_lines`, `.tty_text`.
+  - Vitals/status: `.hp`, `.max_hp`, `.ac`, `.xp_level`, `.gold`, `.score`, `.depth`, `.dungeon_num`, `.branch_name`, `.in_mines`, `.in_sokoban`, `.in_quest`, `.in_gehennom`, `.in_planes`, `.level_num`, `.turn`, `.step_count`, `.y`, `.x`, `.pos`, `.hunger_state` (`0=Satiated, 1=Not Hungry, 2=Hungry, 3=Weak, 4=Fainting, 5=Fainted, 6=Starved`), `.hunger_name`, `.encumbrance`, `.encumbrance_name`, `.is_blind`, `.is_confused`, `.is_stunned`, `.is_food_poisoned`, `.is_hallucinating`, `.is_levitating`, `.turn_advanced`, `.consecutive_stalls`.
+  - Messages/prompts: `.message`, `.recent_messages` (`list[(turn, dlvl, msg)]`), `.waiting_for_space`, `.in_menu`, `.in_pager`, `.in_count_prompt`, `.menu_title`, `.menu_items`, `.in_yn_prompt`, `.in_text_prompt`, `.in_getdir_prompt`, `.in_getobj_prompt`, `.tty_lines`, `.tty_text`.
   - Spatial/pathing (C-LUT / Rust accelerated): `.stairs_down_pos`, `.stairs_down_positions`, `.stairs_up_pos`, `.is_on_stairs_down`, `.unexplored_frontier_mask(passable_mask=None, include_doors=True)`, `.adjacent_closed_doors()`, `.is_closed_door(y, x)`, `.is_boulder(y, x)`, `.boulder_positions`, `.trap_mask`, `.terrain_at(y, x)`, `.char_at(y, x)`, `.passable_mask`, `.safe_passable_mask`, `.bfs_distances(mask, start=None, allow_diagonal=True, no_diag=None)`, `.path_step(mask, target, start=None, allow_diagonal=True, no_diag=None)`.
   - Entities & native C symbol tables:
-    - `.visible_monsters(exclude_self=True)` / `.adjacent_monsters(exclude_pets=True)` -> `VisibleMonster(.y, .x, .name, .char, .is_pet, .is_statue, .is_invisible, .info)` where `.info` is `MonsterInfo(.level, .difficulty, .speed, .ac, .mr, .nutrition, .is_poisonous, .is_acidic, .is_undead, .is_domestic, .conveys_fire_res, .conveys_poison_res, ...)`.
+    - `.visible_monsters(exclude_self=True)` / `.adjacent_monsters(exclude_pets=True)` -> `VisibleMonster(.y, .x, .name, .char, .is_pet, .is_statue, .is_invisible, .is_detected, .info)` where `.info` is `MonsterInfo(.level, .difficulty, .speed, .ac, .mr, .nutrition, .is_hostile, .is_peaceful, .is_shopkeep, .flies, .is_poisonous, .is_acidic, .is_undead, .is_domestic, .conveys_fire_res, .conveys_poison_res, ...)`.
     - `.visible_objects()` / `.objects_here()` -> `VisibleObject(.y, .x, .name, .char, .is_corpse, .corpse_monster, .info)` where `.info` is `ObjectInfo(.name, .oclass, .oclass_name, .char, .weight, .cost, .delay, .oprop)`.
-    - `.inventory` -> `InventoryItem(.letter, .name, .char, .oclass, .oclass_name, .quantity, .is_food, .is_corpse, .is_weapon, .is_armor, .is_potion, .is_scroll, .is_wand, .is_ring, .is_tool, .is_worn, .is_wielded, .is_quivered, .is_blessed, .is_uncursed, .is_cursed, .is_for_sale, .enchantment, .info, .corpse_monster)`.
+    - `.inventory` -> `InventoryItem(.letter, .name, .char, .oclass, .oclass_name, .quantity, .charges, .is_lit, .is_greased, .erosion, .unpaid_price, .is_food, .is_corpse, .is_weapon, .is_armor, .is_potion, .is_scroll, .is_wand, .is_ring, .is_tool, .is_worn, .is_wielded, .is_quivered, .is_blessed, .is_uncursed, .is_cursed, .is_for_sale, .enchantment, .info, .corpse_monster)`.
     - Static C lookups: `state.monster_info_by_name(name)`, `state.object_info_by_name(name)`.
 - `state.mem` (`WorldMemory`): `.remembered_chars`, `.remembered_glyphs`, `.passable_mask`, `.safe_passable_mask`, `.door_mask`, `.locked_doors`, `.visited`, `.visit_count`, `.searched_counts`, `.level_exits` (`dict[(dnum, dlvl), dict[(y, x), glyph]]`), `.stair_graph`, `.consecutive_stalls`, `.is_oscillating`, `.last_action_zero_turn`.
 - Sandbox & validation: Allowed stdlib (`math`, `collections`, `heapq`, `itertools`, `functools`, `re`, `enum`, `dataclasses`, `typing`, `random`, `operator`, `bisect`, `copy`) + `numpy`. Broad `except:` / `except Exception:` swallowing is rejected—catch specific exceptions or fix the root cause so bugs fail fast.
@@ -49,7 +49,8 @@ Workflow:
 4. Contract specification (`contract_code` defines `evaluate_contract(cohort, baseline)`):
    - Inputs `cohort`, `baseline`: **seed-paired** `list[dict]` of `RunRecord.to_summary_dict()` with keys:
      `run_id`, `policy_hash`, `seed`, `primary_metric`, `aux_metrics`, `steps`, `terminal_reason`, `penultimate_state`, `action_hist`, `fn_call_counts`, `entropy_collapse_step`, `action_bytes_len`, `step_offsets_count`.
-   - Pre-bound sandbox globals (no imports needed): `math`, `statistics`, `collections`, `itertools`, `functools`, `re`, `json`, `np`.
+   - `penultimate_state` keys: `step`, `turn`, `depth`, `dungeon_num`, `y`, `x`, `hp`, `max_hp`, `ac`, `xp_level`, `score`, `hunger_state`, `gold`, `encumbrance`, `condition_mask`, `inventory`, `last_messages`, `terminal_message`, `how_done`, `death_cause`.
+   - Pre-bound sandbox globals (or safe import): `math`, `statistics`, `collections`, `itertools`, `functools`, `re`, `json`, `np`.
    - Return `{{"passed": bool, "score": float, "details": str}}` with a smooth finite `score` ranking partial progress monotonically.
    - In `CAPABILITY` mode, `evaluate_contract(baseline, baseline)["passed"]` MUST be `False` (never emit a contract that already passes on unchanged baseline).
    - In `PURIFY` mode, `evaluate_contract` tests **non-inferiority + zero exceptions** on `cohort` vs `baseline` (do not read `total_loc` from `RunRecord` dicts).
@@ -67,7 +68,7 @@ Outer Gate & Architecture Freedom:
 
 Workflow:
 1. **Differential Diagnosis (mechanically enforced on initial diagnosis / new failure modes)**: When `record_hypotheses` is required, call `record_hypotheses` (`>= 2` distinct falsifiable hypotheses) and a discriminating evidence tool (`trace_window`, `isolate_minimal_window`, `audit_belief_consistency`, `inspect_checkpoint`, `run_counterfactual`, `python_slice_logs`, or `query_runs_sql`) batched in Turn 1 with your `read_file` call(s). On follow-up refinement attempts after a contract miss, you may apply edits directly.
-2. **Evidence & Knowledge Tools**: Use `trace_window` (includes local ASCII map, inventory, hunger/prompt flags, and `active_fn`), `list_checkpoints` / `inspect_checkpoint` / `run_counterfactual` (for rapid paired tests from deep frontier states), `query_wiki`, and `query_real_experts` whenever mechanics or failure causes are unclear.
+2. **Evidence & Knowledge Tools**: Use `trace_window` (includes local ASCII map, inventory, hunger/prompt flags, and `active_fn`), `list_checkpoints` / `inspect_checkpoint` / `run_counterfactual` (call `run_counterfactual` *after* making candidate edits to test your changes on frontier states), `query_wiki`, `read_wiki_article`, and `query_real_experts` whenever mechanics or failure causes are unclear.
 3. **Clean Batch Edits & Validation**: Batch related `edit_file` / `write_file` / `delete_file` calls together (each runs a fast single-file check), then call `validate_workspace` once all changes are in place so every attempt finishes cleanly within the turn budget.
 4. **Rollback Safety**: If an iteration regresses badly vs. your peak inner checkpoint, call `revert_workspace(target="best")` (or `"parent"`) rather than piling patches onto broken code.
 5. **Mode Discipline & Finish**: Fix root causes using native C state/entity fields rather than brittle text hacks. Once `validate_workspace` passes and your fix is complete, stop calling tools and summarize what you diagnosed and changed in 2-4 sentences.
@@ -223,7 +224,7 @@ _TOOL_QUERY_RUNS_SQL = _fn_spec(
 
 _TOOL_PYTHON_SLICE = _fn_spec(
     "python_slice_logs",
-    "Sandboxed Python over `runs` (list of RunRecord dicts); math/statistics/collections/Counter/defaultdict/json/np pre-bound (no imports); use print(...).",
+    "Sandboxed Python over `runs` (list of RunRecord dicts); math/statistics/collections/Counter/defaultdict/json/np pre-bound or safely importable; use print(...).",
     {"code": {"type": "string", "description": "Python snippet."}},
     ["code"],
 )
@@ -236,6 +237,27 @@ _TOOL_QUERY_WIKI = _fn_spec(
         "k": {"type": "integer", "description": "Top passages (1-10)."},
     },
     ["query"],
+)
+
+_TOOL_READ_WIKI_ARTICLE = _fn_spec(
+    "read_wiki_article",
+    "Read full or paged section of an offline NetHack 3.6.6 Wiki/Guidebook article.",
+    {
+        "title": {"type": "string", "description": "Exact or partial article title."},
+        "section": {
+            "type": "string",
+            "description": "Optional heading/section filter.",
+        },
+        "offset": {
+            "type": "integer",
+            "description": "Character offset for pagination (default 0).",
+        },
+        "max_chars": {
+            "type": "integer",
+            "description": "Max characters per page (default 8000).",
+        },
+    },
+    ["title"],
 )
 
 _TOOL_QUERY_EXPERTS = _fn_spec(
@@ -303,6 +325,7 @@ STRATEGIST_TOOL_SPECS: list[dict[str, Any]] = [
     _TOOL_QUERY_RUNS_SQL,
     _TOOL_PYTHON_SLICE,
     _TOOL_QUERY_WIKI,
+    _TOOL_READ_WIKI_ARTICLE,
     _TOOL_QUERY_EXPERTS,
     _TOOL_SUBMIT_CONTRACT,
 ]
@@ -323,6 +346,7 @@ CODER_TOOL_SPECS: list[dict[str, Any]] = [
     _TOOL_QUERY_RUNS_SQL,
     _TOOL_PYTHON_SLICE,
     _TOOL_QUERY_WIKI,
+    _TOOL_READ_WIKI_ARTICLE,
     _TOOL_QUERY_EXPERTS,
 ]
 

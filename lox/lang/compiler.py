@@ -18,10 +18,12 @@ import heapq
 import importlib
 import inspect
 import itertools
+import json
 import math
 import operator
 import random
 import re
+import statistics
 import sys
 import threading
 import types
@@ -492,6 +494,41 @@ def _make_scoped_import(scoped_modules: dict[str, types.ModuleType] | None = Non
 _safe_import = _make_scoped_import(None)
 SAFE_BUILTINS["__import__"] = _safe_import
 SAFE_BUILTINS["__build_class__"] = __build_class__
+
+_SAFE_ANALYSIS_MODULES: dict[str, types.ModuleType] = {
+    "json": _make_safe_module_proxy("json", json, ()),
+    "statistics": _make_safe_module_proxy("statistics", statistics, ()),
+}
+
+
+def make_analysis_builtins() -> dict[str, Any]:
+    """
+    Returns builtins for sandboxed analysis (`python_slice_logs`, `evaluate_contract`),
+    allowing safe `import json` (without `load`/`dump`) and `import statistics`.
+    """
+    builtins_ns = dict(SAFE_BUILTINS)
+
+    def _analysis_import(
+        name: str, globals_dict=None, locals_dict=None, fromlist=(), level=0
+    ):
+        if level == 0 and name in _SAFE_ANALYSIS_MODULES:
+            root_proxy = _SAFE_ANALYSIS_MODULES[name]
+            mod_denied = FORBIDDEN_MODULE_ATTRS.get(name, frozenset())
+            for item in fromlist or ():
+                s_item = str(item)
+                if (
+                    s_item.startswith("_")
+                    or s_item in FORBIDDEN_IMPORT_NAMES
+                    or s_item in mod_denied
+                ):
+                    raise ImportError(
+                        f"Import of private/re-exported symbol '{item}' from '{name}' is forbidden."
+                    )
+            return root_proxy
+        return _safe_import(name, globals_dict, locals_dict, fromlist, level)
+
+    builtins_ns["__import__"] = _analysis_import
+    return builtins_ns
 
 
 def _build_base_namespace(

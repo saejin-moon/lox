@@ -25,6 +25,7 @@ from lox.env.types import (
     _IS_PASSABLE_CMAP_LUT,
     _IS_TRAP_LUT,
     _MAX_GLYPH,
+    _STAIRS_DOWN_GLYPH,
     lox_core,
 )
 
@@ -407,13 +408,30 @@ class WorldMemory:
                 max(0, sx - 1) : min(floor.visited.shape[1], sx + 2),
             ] += 1
 
-        # Track inter-floor stair graph transitions
+        # Track inter-floor stair graph transitions only for legitimate stair/portal travel
+        # (never link trap door falls, pits, or level teleports as bidirectional stairs).
         if len(self.pos_history) >= 2:
             prev = self.pos_history[-2]
             now = self.pos_history[-1]
             if (prev[0], prev[1]) != (now[0], now[1]):
-                self.stair_graph[prev] = now
-                self.stair_graph[now] = prev
+                msg_join = " ".join(str(m or "").lower() for m in (messages or ()))
+                is_involuntary_drop = any(
+                    k in msg_join
+                    for k in (
+                        "trap door",
+                        "fall through",
+                        "fell through",
+                        "teleport",
+                        "hole",
+                    )
+                )
+                prev_exits = self.level_exits.get((prev[0], prev[1]), {})
+                used_known_exit = (prev[2], prev[3]) in prev_exits
+                if (not is_involuntary_drop) and (
+                    used_known_exit or abs(now[1] - prev[1]) <= 1
+                ):
+                    self.stair_graph[prev] = now
+                    self.stair_graph[now] = prev
 
         turn_now = int(getattr(state, "turn", getattr(state, "step_count", 0)) or 0)
         if messages:
@@ -471,6 +489,7 @@ class WorldMemory:
                     int(sy),
                     int(sx),
                     on_down,
+                    int(_STAIRS_DOWN_GLYPH),
                 )
                 floor._passable_dirty = False
             else:

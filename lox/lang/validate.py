@@ -47,6 +47,8 @@ def _check_api_attributes(source: str, filename: str) -> list[str]:
         return []
 
     action_aliases: set[str] = set()
+    state_names: set[str] = {"state", "st", "game_state"}
+    mem_names: set[str] = {"mem"}
     redefined_action = False
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module == "lox.env.actions":
@@ -56,6 +58,11 @@ def _check_api_attributes(source: str, filename: str) -> list[str]:
         elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.name == "Action":
                 redefined_action = True
+        elif isinstance(node, ast.arg) and isinstance(node.annotation, ast.Name):
+            if node.annotation.id == "GameState":
+                state_names.add(node.arg)
+            elif node.annotation.id == "WorldMemory":
+                mem_names.add(node.arg)
     if not redefined_action and "Action" not in action_aliases:
         action_aliases.add("Action")
 
@@ -81,7 +88,7 @@ def _check_api_attributes(source: str, filename: str) -> list[str]:
                 isinstance(node.value, ast.Attribute)
                 and node.value.attr == "mem"
                 and isinstance(node.value.value, ast.Name)
-                and node.value.value.id in ("state", "st")
+                and node.value.value.id in state_names
                 and node.attr not in _WORLD_MEMORY_PUBLIC_ATTRS
             ):
                 errors.append(
@@ -94,7 +101,7 @@ def _check_api_attributes(source: str, filename: str) -> list[str]:
             # 3. Catch invalid `state.<attr>` / `st.<attr>`
             elif (
                 isinstance(node.value, ast.Name)
-                and node.value.id in ("state", "st")
+                and node.value.id in state_names
                 and node.attr not in _GAME_STATE_PUBLIC_ATTRS
             ):
                 errors.append(
@@ -116,7 +123,7 @@ def _check_api_attributes(source: str, filename: str) -> list[str]:
             attr_name = node.args[1].value
             if (
                 isinstance(target_obj, ast.Name)
-                and target_obj.id in ("state", "st")
+                and target_obj.id in state_names
                 and attr_name not in _GAME_STATE_PUBLIC_ATTRS
             ):
                 errors.append(
@@ -124,12 +131,12 @@ def _check_api_attributes(source: str, filename: str) -> list[str]:
                     f"`getattr({target_obj.id}, {attr_name!r}, ...)`. Use an actual GameState attribute."
                 )
             elif (
-                (isinstance(target_obj, ast.Name) and target_obj.id == "mem")
+                (isinstance(target_obj, ast.Name) and target_obj.id in mem_names)
                 or (
                     isinstance(target_obj, ast.Attribute)
                     and target_obj.attr == "mem"
                     and isinstance(target_obj.value, ast.Name)
-                    and target_obj.value.id in ("state", "st")
+                    and target_obj.value.id in state_names
                 )
             ) and attr_name not in _WORLD_MEMORY_PUBLIC_ATTRS:
                 errors.append(
@@ -232,7 +239,10 @@ def _find_ruff_bin() -> str | None:
 
 
 def _run_ruff_check(
-    workspace_dir: Path, timeout_sec: float = 10.0
+    target_path: Path,
+    timeout_sec: float = 10.0,
+    *,
+    rel_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     ruff_bin = _find_ruff_bin()
     if not ruff_bin:
@@ -248,7 +258,7 @@ def _run_ruff_check(
         "E501",
         "--output-format",
         "json",
-        str(workspace_dir),
+        str(target_path),
     ]
     try:
         proc = subprocess.run(
@@ -260,7 +270,7 @@ def _run_ruff_check(
     except Exception as exc:
         return [
             {
-                "filename": str(workspace_dir),
+                "filename": str(target_path),
                 "code": "RUFF_EXEC",
                 "message": f"Failed to execute ruff: {type(exc).__name__}: {exc}",
                 "location": {"row": 0, "column": 0},
@@ -271,7 +281,7 @@ def _run_ruff_check(
         if proc.returncode not in (0, 1):
             return [
                 {
-                    "filename": str(workspace_dir),
+                    "filename": str(target_path),
                     "code": "RUFF_ERR",
                     "message": (
                         proc.stderr or f"ruff exited with {proc.returncode}"
@@ -285,7 +295,7 @@ def _run_ruff_check(
     except Exception as exc:
         return [
             {
-                "filename": str(workspace_dir),
+                "filename": str(target_path),
                 "code": "RUFF_JSON",
                 "message": f"Could not parse ruff JSON output: {exc}",
                 "location": {"row": 0, "column": 0},
@@ -293,7 +303,7 @@ def _run_ruff_check(
         ]
     if not isinstance(parsed, list):
         return []
-    ws_resolved = workspace_dir.resolve()
+    ws_resolved = (rel_root if rel_root is not None else target_path).resolve()
     cleaned: list[dict[str, Any]] = []
     for item in parsed:
         if not isinstance(item, dict):
@@ -317,8 +327,8 @@ def _run_ruff_check(
 
 def validate_file_fast(workspace_dir: Path | str, rel_path: str) -> ValidationResult:
     """
-    Fast single-file AST check (~2 ms): syntax + sandbox + API attributes + broad-except guard.
-    Used during multi-file edits so cross-module `ruff` and 200-step smoke run once ready.
+    Fast single-file check (~15 ms): syntax + sandbox + API attributes + broad-except guard + single-file ruff.
+    Used during multi-file edits so cross-module ruff and 200-step smoke run once ready.
     """
     ws = Path(workspace_dir).resolve()
     target = (ws / rel_path).resolve()
@@ -335,7 +345,12 @@ def validate_file_fast(workspace_dir: Path | str, rel_path: str) -> ValidationRe
     else:
         errors.extend(_check_api_attributes(src, rel_path))
         errors.extend(_check_broad_except_swallowing(src, rel_path))
-    return ValidationResult(ok=not errors, sandbox_errors=errors)
+    ruff_errs = _run_ruff_check(target, rel_root=ws) if not errors else []
+    return ValidationResult(
+        ok=(not errors and not ruff_errs),
+        ruff_errors=ruff_errs,
+        sandbox_errors=errors,
+    )
 
 
 def validate_workspace(

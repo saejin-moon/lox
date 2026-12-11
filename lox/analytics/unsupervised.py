@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -59,11 +60,23 @@ def _step_bucket(steps: int) -> tuple[int, str]:
     return (7, "10000+")
 
 
+def _normalize_cause_slug(raw_cause: Any) -> str:
+    s = str(raw_cause or "").strip().lower()
+    if not s:
+        return ""
+    s = re.sub(r"\b(?:a|an|the)\b", " ", s)
+    tokens = re.findall(r"[a-z0-9]+", s)[:5]
+    return "_".join(tokens)
+
+
 def _penultimate_cluster_key(run: RunRecord) -> str:
     """Unsupervised coarse feature cluster over generic observable penultimate fields."""
     ps = run.penultimate_state or {}
     p_b = _primary_bucket(run.primary_metric)
     term = str(run.terminal_reason or "unknown")
+    cause_slug = _normalize_cause_slug(ps.get("death_cause"))
+    dnum = int(ps.get("dungeon_num") or 0)
+    cmask = int(ps.get("condition_mask") or 0)
     hp_raw = ps.get("hp")
     max_hp_raw = ps.get("max_hp")
     if hp_raw is not None and max_hp_raw is not None and float(max_hp_raw) > 0:
@@ -79,7 +92,16 @@ def _penultimate_cluster_key(run: RunRecord) -> str:
     stall_tag = (
         "ent_collapse" if run.entropy_collapse_step is not None else "no_collapse"
     )
-    return f"{term}|p={p_b}|{vital_bin}|{stall_tag}"
+    parts = [term]
+    if cause_slug:
+        parts.append(cause_slug)
+    parts.append(f"p={p_b}")
+    if dnum != 0:
+        parts.append(f"d={dnum}")
+    if cmask != 0:
+        parts.append(f"cond={cmask}")
+    parts.extend([vital_bin, stall_tag])
+    return "|".join(parts)
 
 
 def _is_failure_event(run: RunRecord) -> bool:
@@ -110,6 +132,7 @@ class HazardCliff:
     top_active_fns: list[tuple[str, int]] = field(default_factory=list)
     example_run_ids: list[str] = field(default_factory=list)
     onset_steps: dict[str, int] = field(default_factory=dict)
+    run_onset_steps: dict[str, int] = field(default_factory=dict)
 
     def format_summary(self) -> str:
         fns = ", ".join(f"{fn}({cnt})" for fn, cnt in self.top_active_fns[:3]) or "-"
@@ -153,6 +176,7 @@ def _summarize_bucket(
     )[:6]
     example_ids = [r.run_id for r in sorted_examples]
     onset_steps = {r.run_id: _estimate_onset_step(r) for r in sorted_examples}
+    all_onsets = {r.run_id: _estimate_onset_step(r) for r in event_runs}
 
     return HazardCliff(
         cluster_id=_stable_id("cliff", f"{axis}:{bucket_label}"),
@@ -168,6 +192,7 @@ def _summarize_bucket(
         top_active_fns=fn_counts.most_common(5),
         example_run_ids=example_ids,
         onset_steps=onset_steps,
+        run_onset_steps=all_onsets,
     )
 
 
@@ -407,14 +432,20 @@ def build_transition_dag(runs: list[RunRecord]) -> TransitionDAG:
     for r in runs:
         p_max = _primary_bucket(r.primary_metric)
         d_raw = r.penultimate_state.get("dungeon_num")
-        d_tag = f":b{int(d_raw)}" if d_raw is not None and int(d_raw) != 0 else ""
+        depth_raw = r.penultimate_state.get("depth")
+        dnum = int(d_raw) if d_raw is not None else 0
+        final_d = _primary_bucket(float(depth_raw)) if depth_raw is not None else p_max
+        d_tag = f":b{dnum}" if dnum != 0 else ""
 
-        # Construct observed progression chain up to realized primary_metric bucket
+        # Trace main progression to realized max depth, then actual branch/depth at end if divergent
         p_start = min(1, p_max)
         path: list[str] = ["START"]
-        for p in range(p_start, p_max + 1):
-            suffix = d_tag if p == p_max else ""
-            path.append(f"P{p}{suffix}")
+        for p in range(p_start, max(p_start, p_max) + 1):
+            path.append(f"P{p}")
+        if dnum != 0 or final_d != p_max:
+            branch_node = f"P{final_d}{d_tag}"
+            if branch_node != path[-1]:
+                path.append(branch_node)
         term_node = f"TERM:{str(r.terminal_reason or 'unknown')}"
         if r.entropy_collapse_step is not None and r.terminal_reason != "win":
             term_node = f"{term_node}:collapse"

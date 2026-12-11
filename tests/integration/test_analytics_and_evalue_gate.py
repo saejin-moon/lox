@@ -656,3 +656,103 @@ def test_bounded_branch_survival_tiebreaker() -> None:
         use_tiebreaker=False,
     )
     assert v_off.status == "REJECT_MAX_N"
+
+
+def test_stratified_hazard_cliffs_purify_sloc_and_frozen_benchmark(tmp_path) -> None:
+    """Verifies death_cause HazardCliff stratification, SLOC PURIFY guard, and frozen Gen-0 benchmark persistence."""
+    from lox.author.roles import (
+        ExecutionAuditor,
+        ProactiveStrategist,
+    )
+    from lox.db.run_store import RunStore
+    from lox.engine.archive import TemperingArchive
+    from lox.engine.orchestrator import Orchestrator, OrchestratorConfig
+
+    # 1. Stratified HazardCliffs separate different death_causes on same primary_metric=1.0
+    runs = []
+    for i in range(6):
+        r1 = _make_run(f"k_{i}", seed=i, primary=1.0, terminal="death")
+        r1.penultimate_state["death_cause"] = "Killed by a gnome king."
+        runs.append(r1)
+        r2 = _make_run(f"s_{i}", seed=100 + i, primary=1.0, terminal="death")
+        r2.penultimate_state["death_cause"] = "Died of starvation."
+        runs.append(r2)
+    cliffs = compute_hazard_cliffs(runs, top_k=6, min_events=2)
+    labels = [c.bucket_label for c in cliffs]
+    assert any("killed_by_gnome_king" in lb for lb in labels)
+    assert any("died_of_starvation" in lb for lb in labels)
+    assert all(c.run_onset_steps for c in cliffs)
+
+    # 2. PURIFY rejects comment/blank-line-only deletion that keeps SLOC above compression cut
+    inc_code = "\n".join(["# comment"] * 20 + [f"x_{i} = {i}" for i in range(20)])
+    cand_comment_strip = "\n".join([f"x_{i} = {i}" for i in range(20)])
+
+    class _BenchPool:
+        def evaluate(
+            self,
+            policy_code: str,
+            seeds: list[int],
+            skills: dict[str, str] | None = None,
+            max_steps: int = 10_000,
+            cohort_id: str = "cohort",
+            store_replay_bytes: bool = False,
+            allow_menu_linger: bool | None = None,
+        ) -> list[RunRecord]:
+            return [_make_run(f"{cohort_id}_{s}", seed=s, primary=2.0) for s in seeds]
+
+    b_pool = _BenchPool()
+    v_sloc = run_sequential_evalue_gate(
+        PolicySnapshot(cand_comment_strip),
+        PolicySnapshot(inc_code),
+        b_pool,  # type: ignore[arg-type]
+        range(1, 32),
+        mode="PURIFY",
+        min_purify_loc_reduction=0.20,
+    )
+    assert v_sloc.status == "REJECT_PURIFY_LOC"
+
+    # 3. Frozen 16-seed benchmark tracks cold_trunk vs Gen-0 across generations cleanly
+    db_path = str(tmp_path / "bench.duckdb")
+    ws_dir = tmp_path / "ws"
+    store = RunStore(db_path=db_path)
+    init_pol = PolicySnapshot(
+        "from lox.env.actions import Action\nclass Policy:\n    def step(self, s): return Action.WAIT\n"
+    )
+    arch = TemperingArchive(init_pol, db_path=db_path, load_existing=False)
+
+    def _strat_llm(*_a):
+        return {
+            "tool_calls": [
+                {
+                    "id": "sc",
+                    "name": "submit_contract",
+                    "arguments": {
+                        "strategic_brief": "no-op",
+                        "target_cliff_id": "",
+                        "contract_code": "def evaluate_contract(c, b): return {'passed': False, 'score': 0.0, 'details': 'noop'}",
+                    },
+                }
+            ]
+        }
+
+    orch = Orchestrator(
+        archive=arch,
+        run_store=store,
+        eval_pool=b_pool,  # type: ignore[arg-type]
+        strategist=ProactiveStrategist(_strat_llm),
+        auditor=ExecutionAuditor(lambda *a: {"content": '{"findings": []}'}),
+        coder_llm_fn=lambda *a: {"content": "no change"},
+        workspace_dir=ws_dir,
+        config=OrchestratorConfig(
+            max_inner_iters=1,
+            base_seeds_n=4,
+            dev_seeds_n=4,
+            benchmark_seeds_n=16,
+            smoke_steps=10,
+        ),
+    )
+    summary = orch.run_generation(1)
+    assert summary.gen0_benchmark_primary == 2.0
+    assert summary.cold_benchmark_primary == 2.0
+    assert summary.cold_vs_gen0_delta == 0.0
+    assert len(store.load_cohort(cohort_id="bench_gen0", limit=32)) == 16

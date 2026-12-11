@@ -36,13 +36,15 @@ from lox.env.state import GameState
 from lox.lang.bundle import load_skills_dir
 from lox.lang.compiler import (
     _SAFE_STDLIB_MODULES,
-    SAFE_BUILTINS,
     compile_policy_package,
+    make_analysis_builtins,
 )
+from lox.lang.contracts_check import validate_cross_module_contracts
 from lox.lang.instrument import ExecutionTracer, PolicyInstrumentTransformer
 from lox.lang.sandbox import validate_python_code
 from lox.lang.validate import (
     ValidationResult,
+    _run_ruff_check,
     validate_file_fast,
     validate_workspace,
 )
@@ -412,7 +414,11 @@ def run_sandboxed_slice_code(
     if not src:
         return "Error: empty `code`."
     try:
-        tree = validate_python_code(src, filename="<slice>")
+        tree = validate_python_code(
+            src,
+            filename="<slice>",
+            extra_allowed_imports=frozenset({"json", "statistics"}),
+        )
     except Exception as exc:
         return f"Sandbox Validation Error: {type(exc).__name__}: {exc}"
 
@@ -427,7 +433,7 @@ def run_sandboxed_slice_code(
         end = str(kwargs.get("end", "\n"))
         buf.write(sep.join(str(a) for a in args) + end)
 
-    builtins_ns = dict(SAFE_BUILTINS)
+    builtins_ns = make_analysis_builtins()
     builtins_ns["print"] = _safe_print
     tracer = ExecutionTracer(max_loop_ticks=max_loop_ticks)
     ns: dict[str, Any] = {
@@ -648,8 +654,30 @@ class WorkspaceTools:
     def _maybe_validate(self, rel_path: str | None = None) -> ValidationResult:
         self.register_current_workspace_policy()
         if self.fast_edit_check:
-            if rel_path and (self.workspace_dir / rel_path).is_file():
-                return validate_file_fast(self.workspace_dir, rel_path)
+            if (
+                rel_path
+                and rel_path != "__deleted__"
+                and (self.workspace_dir / rel_path).is_file()
+            ):
+                res = validate_file_fast(self.workspace_dir, rel_path)
+                if not res.ok:
+                    return res
+                pol_code, skills = self.snapshot_workspace()
+                try:
+                    validate_cross_module_contracts(pol_code, skills)
+                except Exception as exc:
+                    return ValidationResult(ok=False, sandbox_errors=[str(exc)])
+                return res
+            if rel_path == "__deleted__":
+                pol_code, skills = self.snapshot_workspace()
+                try:
+                    validate_cross_module_contracts(pol_code, skills)
+                except Exception as exc:
+                    return ValidationResult(ok=False, sandbox_errors=[str(exc)])
+                ruff_errs = _run_ruff_check(
+                    self.workspace_dir, rel_root=self.workspace_dir
+                )
+                return ValidationResult(ok=not ruff_errs, ruff_errors=ruff_errs)
             return ValidationResult(ok=True)
         if not self.auto_validate:
             return ValidationResult(ok=True)
@@ -716,6 +744,14 @@ class WorkspaceTools:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(str(content), encoding="utf-8")
         rel = str(target.relative_to(self.workspace_dir)).replace("\\", "/")
+        if rel.startswith("skills/"):
+            skills_root_init = self.workspace_dir / "skills" / "__init__.py"
+            if not skills_root_init.exists():
+                skills_root_init.write_text("# Auto-managed by LOX\n", encoding="utf-8")
+            if target.parent != (self.workspace_dir / "skills"):
+                sub_init = target.parent / "__init__.py"
+                if not sub_init.exists():
+                    sub_init.write_text("# Auto-managed by LOX\n", encoding="utf-8")
         return self._maybe_validate(rel)
 
     def delete_file(self, path: str) -> ValidationResult:
@@ -738,7 +774,7 @@ class WorkspaceTools:
                 ok=False, sandbox_errors=[f"File `{path}` does not exist."]
             )
         target.unlink()
-        return self._maybe_validate(None)
+        return self._maybe_validate("__deleted__")
 
     def grep_code(self, pattern: str, max_hits: int = 50) -> list[str]:
         pat_str = str(pattern or "")
@@ -810,6 +846,23 @@ class WorkspaceTools:
         if self._wiki is None:
             self._wiki = WikiEngine(db_path=self._wiki_db_path)
         return self._wiki.query(query, top_k=max(1, int(k)))
+
+    def read_wiki_article(
+        self,
+        title: str,
+        section: str = "",
+        offset: int = 0,
+        max_chars: int = 8000,
+    ) -> str:
+        if self._wiki is None:
+            self._wiki = WikiEngine(db_path=self._wiki_db_path)
+        lim = max(500, min(20_000, int(max_chars if max_chars else 8000)))
+        return self._wiki.read_article(
+            title=str(title or ""),
+            section=str(section or ""),
+            offset=max(0, int(offset or 0)),
+            max_chars=lim,
+        )
 
     def query_real_experts(self, query: str, limit: int = 10) -> str:
         """

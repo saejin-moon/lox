@@ -162,6 +162,11 @@ CREATE TABLE IF NOT EXISTS generations (
     hot_updated BOOLEAN DEFAULT FALSE,
     verdicts_json TEXT DEFAULT '[]',
     usage_json TEXT DEFAULT '{}',
+    cold_benchmark_primary DOUBLE,
+    cold_benchmark_p95 DOUBLE,
+    gen0_benchmark_primary DOUBLE,
+    gen0_benchmark_p95 DOUBLE,
+    cold_vs_gen0_delta DOUBLE,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -273,8 +278,18 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> duckdb.DuckDBPyConnection:
             con.execute(
                 "ALTER TABLE archive ADD COLUMN IF NOT EXISTS promotions_since_purify INTEGER DEFAULT 0"
             )
+            for gen_col in (
+                "cold_benchmark_primary DOUBLE",
+                "cold_benchmark_p95 DOUBLE",
+                "gen0_benchmark_primary DOUBLE",
+                "gen0_benchmark_p95 DOUBLE",
+                "cold_vs_gen0_delta DOUBLE",
+            ):
+                con.execute(
+                    f"ALTER TABLE generations ADD COLUMN IF NOT EXISTS {gen_col}"
+                )
         except Exception as exc:
-            _LOG.warning("archive migration warning: %s", exc)
+            _LOG.warning("schema migration warning: %s", exc)
         sig = _db_file_sig(abs_path)
         if sig is not None:
             _INITIALIZED_DBS[abs_path] = sig

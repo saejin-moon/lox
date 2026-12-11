@@ -159,6 +159,7 @@ class FrontierToolSurface:
         workspace_tools: WorkspaceTools,
         baseline_policy: PolicySnapshot,
         warm_up_steps: int = 32,
+        workers: int = 1,
     ) -> None:
         self.store = store
         self.adapter = adapter
@@ -166,7 +167,13 @@ class FrontierToolSurface:
         self.workspace_tools = workspace_tools
         self.baseline_policy = baseline_policy
         self.warm_up_steps = max(0, int(warm_up_steps))
+        self.workers = max(1, int(workers))
         self._options_fp = self.adapter.options_fingerprint(None)  # type: ignore[arg-type]
+        self._sample_seq: int = 0
+        self._cached_base_hash: str = ""
+        self._cached_base_compiled: Any = None
+        self._cached_cand_hash: str = ""
+        self._cached_cand_compiled: Any = None
 
     def list_checkpoints(
         self,
@@ -177,6 +184,7 @@ class FrontierToolSurface:
         limit: int = 20,
     ) -> str:
         lim = max(1, min(40, int(limit)))
+        self._sample_seq += 1
         summary = self.store.format_summary(
             self.adapter.env_id, self._options_fp, limit=lim
         )
@@ -189,7 +197,7 @@ class FrontierToolSurface:
             min_samples=lim,
             max_samples=lim,
             allow_reference_fallback=bool(include_reference),
-            seed=0,
+            seed=self._sample_seq,
         )
         sampled = self.store.sample(q)
         if not sampled.checkpoints:
@@ -292,6 +300,7 @@ class FrontierToolSurface:
             if not chosen:
                 return "Error: none of the requested `ckpt_ids` were found or verified."
         else:
+            self._sample_seq += 1
             q = CheckpointQuery(
                 env_id=self.adapter.env_id,
                 options_fingerprint=self._options_fp,
@@ -301,7 +310,7 @@ class FrontierToolSurface:
                 min_samples=n_lim,
                 max_samples=n_lim,
                 allow_reference_fallback=bool(allow_reference_fallback),
-                seed=0,
+                seed=self._sample_seq,
             )
             sampled = self.store.sample(q)
             chosen = sampled.checkpoints
@@ -313,12 +322,31 @@ class FrontierToolSurface:
         cand_code, cand_skills = self.workspace_tools.snapshot_workspace()
         cand_hash = compute_policy_hash(cand_code, cand_skills)
         self.workspace_tools.register_policy_source(cand_code, cand_skills)
+        base_hash = compute_policy_hash(
+            self.baseline_policy.policy_code, self.baseline_policy.skills
+        )
 
         try:
-            base_compiled = compile_policy_package(
-                self.baseline_policy.policy_code, "", skills=self.baseline_policy.skills
-            )
-            cand_compiled = compile_policy_package(cand_code, "", skills=cand_skills)
+            if (
+                self._cached_base_compiled is None
+                or self._cached_base_hash != base_hash
+            ):
+                self._cached_base_compiled = compile_policy_package(
+                    self.baseline_policy.policy_code,
+                    "",
+                    skills=self.baseline_policy.skills,
+                )
+                self._cached_base_hash = base_hash
+            if (
+                self._cached_cand_compiled is None
+                or self._cached_cand_hash != cand_hash
+            ):
+                self._cached_cand_compiled = compile_policy_package(
+                    cand_code, "", skills=cand_skills
+                )
+                self._cached_cand_hash = cand_hash
+            base_compiled = self._cached_base_compiled
+            cand_compiled = self._cached_cand_compiled
         except Exception as exc:
             return f"Error compiling policy for counterfactual: {type(exc).__name__}: {exc}"
 
@@ -332,6 +360,9 @@ class FrontierToolSurface:
             candidate_policy_hash=cand_hash,
             horizon_steps=h_lim,
             warm_up_steps=self.warm_up_steps,
+            workers=self.workers,
+            baseline_skills=self.baseline_policy.skills,
+            candidate_skills=cand_skills,
         )
         return report.format_summary(max_rows=n_lim)
 

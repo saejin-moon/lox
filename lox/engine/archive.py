@@ -244,8 +244,14 @@ class TemperingArchive:
         return promoted
 
     def record_purify_completed(self) -> None:
-        """Resets promotion cadence counter after a PURIFY generation finishes."""
+        """Resets promotion cadence counter after a successful PURIFY generation."""
         self.promotions_since_purify = 0
+        self.persist()
+
+    def record_purify_failed(self, interval: int = 5) -> None:
+        """Backs off one promotion slot instead of wiping PURIFY debt to 0 on non-promoted PURIFY."""
+        eff_int = max(1, int(interval))
+        self.promotions_since_purify = max(0, eff_int - 1)
         self.persist()
 
     def update_hot_replica(
@@ -268,9 +274,29 @@ class TemperingArchive:
         self.persist()
         return updated
 
-    def record_no_change(self, generation: int = 0) -> None:
-        _ = generation
+    def record_no_change(
+        self, generation: int = 0, *, hot_reset_after_stalls: int = 6
+    ) -> None:
         self.gens_since_promotion += 1
+        stalled_deeply = self.gens_since_promotion >= max(
+            2, int(hot_reset_after_stalls)
+        )
+        poisoned_hot = (
+            self.gens_since_promotion >= 3
+            and self.hot_replica.primary_metric
+            < 0.40 * max(1.0, float(self.cold_trunk.primary_metric))
+        )
+        if (stalled_deeply or poisoned_hot) and (
+            self.hot_replica.policy_hash != self.cold_trunk.policy_hash
+        ):
+            self.hot_replica = ArchivedPolicy.from_snapshot(
+                self.cold_trunk.to_snapshot(),
+                primary_metric=self.cold_trunk.primary_metric,
+                p95_primary=self.cold_trunk.p95_primary,
+                generation=generation,
+                track="HOT",
+                label=f"hot_reset_g{generation}",
+            )
         self.persist()
 
     def _insert_frontier_entry(self, entry: ArchivedPolicy) -> bool:

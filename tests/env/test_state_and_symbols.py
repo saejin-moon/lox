@@ -336,3 +336,84 @@ def test_gamestate_hotpath_caches_and_trap_mask_parity():
         assert st.stairs_down_positions is sd1
     finally:
         h.close()
+
+
+def test_randomized_item_identity_monster_flags_and_rust_paths():
+    """Verifies true vs randomized ObjectInfo lookup, extended Item/Monster fields, branch helpers, and Rust multi-BFS/Dijkstra."""
+    from lox.env.types import (
+        PROP_MAGIC_RESISTANCE,
+        PROP_WATER_WALKING,
+        InventoryItem,
+        lookup_object_info_by_name,
+    )
+
+    # Unidentified randomized appearances must NOT resolve to false static objclass entries
+    assert lookup_object_info_by_name("a tattered cape") is None
+    assert lookup_object_info_by_name("an uncursed emerald ring") is None
+    assert lookup_object_info_by_name("a bubbly potion") is None
+
+    # Identified names (with BUC, enchantment, grease, called/named labels) resolve accurately
+    cloak_mr = lookup_object_info_by_name(
+        "a blessed +1 cloak of magic resistance called lucky (being worn)"
+    )
+    assert cloak_mr is not None
+    assert cloak_mr.name == "cloak of magic resistance"
+    assert cloak_mr.oprop == PROP_MAGIC_RESISTANCE
+
+    ww_boots = lookup_object_info_by_name(
+        "a +2 greased pair of water walking boots (being worn)"
+    )
+    assert ww_boots is not None
+    assert ww_boots.name == "water walking boots"
+    assert ww_boots.oprop == PROP_WATER_WALKING
+
+    wand = InventoryItem(
+        letter="f",
+        name="a thoroughly rusty wand of fire (0:4) (unpaid, 150 zorkmids)",
+        glyph=0,
+        oclass=11,
+        char="/",
+        quantity=1,
+    )
+    assert wand.charges == 4
+    assert wand.erosion == 3
+    assert wand.unpaid_price == 150
+    assert wand.is_buc_known is False
+
+    lamp = InventoryItem(
+        letter="g",
+        name="an uncursed greased brass lantern (lit)",
+        glyph=0,
+        oclass=6,
+        char="(",
+        quantity=1,
+    )
+    assert lamp.is_lit is True
+    assert lamp.is_greased is True
+    assert lamp.is_buc_known is True
+
+    h = NetHackHarness(role="wiz-elf-cha-mal", max_steps=20)
+    try:
+        st = h.reset(seed=9)
+        assert st.branch_name == "doom"
+        assert st.in_mines is False
+        assert st.in_planes is False
+        eye = st.monster_info_by_name("floating eye")
+        assert eye is not None and eye.is_hostile and not eye.is_shopkeep
+        bat = st.monster_info_by_name("vampire bat")
+        assert bat is not None and bat.flies and bat.resists_poison
+        shopkeep = st.monster_info_by_name("shopkeeper")
+        assert shopkeep is not None and shopkeep.is_shopkeep and shopkeep.is_peaceful
+
+        passable = np.ones((21, 79), dtype=np.bool_)
+        mb = st.multi_source_bfs_distances(
+            passable, [(0, 0), (0, 4)], allow_diagonal=False
+        )
+        assert int(mb[0, 2]) == 2
+        costs = np.ones((21, 79), dtype=np.float32)
+        costs[0, 1] = 10.0
+        wd = st.weighted_dijkstra(costs, start=(0, 0), allow_diagonal=False)
+        assert float(wd[0, 1]) == 10.0
+        assert float(wd[0, 2]) < 10.0  # detours around high-cost tile cleanly
+    finally:
+        h.close()

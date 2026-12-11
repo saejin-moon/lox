@@ -16,6 +16,7 @@ fn is_passable_byte(rc: u8) -> bool {
 
 /// Fast zero-allocation in-place floor memory update for (H, W) grids.
 #[pyfunction]
+#[pyo3(signature = (glyphs, chars, colors, flags_lut, remembered_chars, remembered_glyphs, remembered_colors, door_mask, remembered_obj_glyphs, remembered_trap_glyphs, passable_mask, safe_passable_mask, sy, sx, is_on_stairs_down, stairs_down_glyph = None))]
 #[allow(clippy::too_many_arguments)]
 pub fn fast_update_floor_memory(
     glyphs: PyReadonlyArray2<i16>,
@@ -33,6 +34,7 @@ pub fn fast_update_floor_memory(
     sy: i32,
     sx: i32,
     is_on_stairs_down: bool,
+    stairs_down_glyph: Option<i16>,
 ) -> PyResult<()> {
     let shape = glyphs.shape();
     let h = shape[0];
@@ -120,8 +122,14 @@ pub fn fast_update_floor_memory(
     if is_on_stairs_down {
         if let Some(hi) = hero_idx {
             rc_sl[hi] = b'>';
+            if let Some(sdg) = stairs_down_glyph {
+                if sdg > 0 {
+                    rg_sl[hi] = sdg;
+                }
+            }
+            dm_sl[hi] = false;
             pm_sl[hi] = true;
-            spm_sl[hi] = true;
+            spm_sl[hi] = rt_sl[hi] == 0;
         }
     }
 
@@ -190,7 +198,7 @@ pub fn fast_trap_mask<'py>(
 
 fn unexplored_frontier_inner(
     out: &mut [bool],
-    vis: &[bool],
+    _vis: &[bool],
     pass: &[bool],
     rchars: &[u8],
     closed_door: Option<&[bool]>,
@@ -199,7 +207,6 @@ fn unexplored_frontier_inner(
     include_doors: bool,
 ) {
     out.fill(false);
-    let _ = vis;
     let dys: [isize; 8] = [-1, 1, 0, 0, -1, -1, 1, 1];
     let dxs: [isize; 8] = [0, 0, -1, 1, -1, 1, -1, 1];
     for y in 0..h {

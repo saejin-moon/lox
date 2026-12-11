@@ -431,3 +431,37 @@ def test_world_memory_inv_sig_cache_and_terrain_sentinel_caches():
         _ = st0.boulder_positions
     finally:
         h.close()
+
+
+def test_count_prompt_pager_and_death_cause_extraction():
+    """Verifies multi-key drop counts (`seq('d','1','a')`), `#conduct` pager detection, and death_cause extraction."""
+    h = NetHackHarness(max_steps=40, allow_menu_linger=True)
+    try:
+        h.reset(seed=42)
+        # 1. `#conduct` single-page status overlay without `(end)` must linger as in_pager/in_menu
+        st_c, done_c, _ = h.step(extcmd("conduct"))
+        assert not done_c
+        assert st_c.in_pager is True
+        assert st_c.in_menu is True
+        assert "voluntary challenges" in st_c.menu_title.lower()
+        h.step(Action.ESC)
+
+        # 2. Count prompt during `seq(Action.DROP, "1", "a")` must not abort mid-command
+        st_d, _done_d, info_d = h.step(seq(Action.DROP, "1", "a"))
+        assert info_d["seq_aborted"] is False
+        assert "drop" in st_d.message.lower() or st_d.turn >= 1
+
+        # 3. Pray-anger death extracts exact how_done + killer `death_cause`
+        for _ in range(20):
+            st_dead, done_dead, info_dead = h.step(
+                seq("#", "p", "r", "a", "y", "\r", "y")
+            )
+            if done_dead:
+                assert info_dead["how_done"] == "DIED"
+                assert "tyr" in info_dead["death_cause"].lower()
+                assert st_dead.hp <= 0 or h.done
+                break
+        else:
+            raise AssertionError("Expected fatal pray outcome")
+    finally:
+        h.close()

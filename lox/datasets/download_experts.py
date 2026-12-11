@@ -110,6 +110,10 @@ def parse_dumplog_to_expert_run(
     gold_m = _GOLD_RE.search(dumplog_text)
     if gold_m:
         gold = int(gold_m.group(1))
+    else:
+        gold_pieces_m = re.search(r"(\d+)\s+gold pieces?", dumplog_text, re.IGNORECASE)
+        if gold_pieces_m:
+            gold = int(gold_pieces_m.group(1))
     hp_m = _HP_RE.search(dumplog_text)
     if hp_m:
         hp = int(hp_m.group(1))
@@ -126,26 +130,33 @@ def parse_dumplog_to_expert_run(
     for raw_line in dumplog_text.splitlines():
         s = raw_line.strip()
         low = s.lower()
-        if low.startswith("latest messages"):
+        if low.startswith(("latest messages", "messages:", "final messages")):
             current_sec = "messages"
             continue
-        elif low.startswith("your inventory"):
+        elif low.startswith(("your inventory", "inventory:", "final equipment")):
             current_sec = "inventory"
             continue
-        elif (
-            low.startswith("intrinsics")
-            or low.startswith("your attributes")
-            or low.startswith("latest attributes")
+        elif low.startswith(
+            (
+                "intrinsics",
+                "your attributes",
+                "latest attributes",
+                "final attributes",
+                "attributes:",
+                "final status",
+            )
         ):
             current_sec = "intrinsics"
             continue
-        elif low.startswith("fighting skills") or low.startswith("weapon skills"):
+        elif low.startswith(("fighting skills", "weapon skills", "skills:")):
             current_sec = "skills"
             continue
         elif low.startswith("vanquished creatures"):
             current_sec = "vanquished"
             continue
-        elif low.startswith("voluntary challenges") or low.startswith("goodbye"):
+        elif low.startswith(
+            ("voluntary challenges", "conduct:", "goodbye", "spells known")
+        ):
             current_sec = None
             continue
         elif (
@@ -648,20 +659,43 @@ def _ingest_with_conn(
                 "max_hp": [int(t["max_hp"]) for t in tick_rows],
                 "ac": [int(t["ac"]) for t in tick_rows],
                 "xp_level": [int(t["xp_level"]) for t in tick_rows],
+                "score": [int(t.get("score", 0) or 0) for t in tick_rows],
+                "gold": [int(t.get("gold", 0) or 0) for t in tick_rows],
                 "hunger_state": [int(t["hunger_state"]) for t in tick_rows],
-                "y": [int(t["y"]) for t in tick_rows],
                 "x": [int(t["x"]) for t in tick_rows],
-                "action_name": [str(t["action_name"]) for t in tick_rows],
-                "raw_key": [int(t["raw_key"]) for t in tick_rows],
-                "message": [str(t["message"]) for t in tick_rows],
-                "screen_ascii": [str(t["screen_ascii"]) for t in tick_rows],
+                "y": [int(t["y"]) for t in tick_rows],
+                "action": [
+                    str(t.get("action") or t.get("action_name") or "")
+                    for t in tick_rows
+                ],
+                "message": [str(t.get("message") or "") for t in tick_rows],
+                "inventory_summary": [
+                    str(t.get("inventory_summary") or "") for t in tick_rows
+                ],
+                "event_flags": [
+                    str(t.get("event_flags") or t.get("active_function") or "")
+                    for t in tick_rows
+                ],
             }
             tick_tbl = pa.Table.from_pydict(tick_cols)
             con.register("_temp_expert_ticks", tick_tbl)
             con.execute(
                 "DELETE FROM expert_ticks WHERE run_id IN (SELECT DISTINCT run_id FROM _temp_expert_ticks)"
             )
-            con.execute("INSERT INTO expert_ticks SELECT * FROM _temp_expert_ticks")
+            con.execute(
+                """
+                INSERT INTO expert_ticks (
+                    run_id, turn, step_idx, depth, dungeon_num, hp, max_hp, ac,
+                    xp_level, score, gold, hunger_state, x, y, action, message,
+                    inventory_summary, event_flags
+                )
+                SELECT
+                    run_id, turn, step_idx, depth, dungeon_num, hp, max_hp, ac,
+                    xp_level, score, gold, hunger_state, x, y, action, message,
+                    inventory_summary, event_flags
+                FROM _temp_expert_ticks
+                """
+            )
             con.unregister("_temp_expert_ticks")
 
         con.execute("COMMIT")
