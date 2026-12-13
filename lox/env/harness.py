@@ -280,17 +280,34 @@ class NetHackHarness:
         if tty_idx is not None and tty_idx < len(obs_tuple):
             tty_chars = obs_tuple[tty_idx]
             if tty_chars is not None and len(tty_chars) > 0:
-                lines = [
-                    bytes(tty_chars[r]).decode("latin1", errors="ignore").strip()
+                raw_lines = [
+                    bytes(tty_chars[r]).decode("latin1", errors="ignore").rstrip()
                     for r in range(min(14, len(tty_chars)))
                 ]
-                collapsed = " ".join(" ".join(lines[2:12]).split())
+                joined_parts: list[str] = []
+                for idx_l in range(2, min(12, len(raw_lines))):
+                    s_l = raw_lines[idx_l].strip()
+                    if not s_l:
+                        continue
+                    if (
+                        joined_parts
+                        and idx_l > 2
+                        and len(raw_lines[idx_l - 1]) >= 75
+                        and raw_lines[idx_l - 1][-1:].isalpha()
+                        and s_l[:1].isalpha()
+                    ):
+                        joined_parts[-1] = joined_parts[-1] + s_l
+                    else:
+                        joined_parts.append(s_l)
+                collapsed = re.sub(
+                    r"\s+([,.;:!?])", r"\1", " ".join(" ".join(joined_parts).split())
+                )
                 m = _RE_DEATH_CAUSE.search(collapsed)
                 if m is not None:
                     cause = m.group(0).strip(" -")
                     if cause:
                         return cause[:200]
-                for ln in lines[2:12]:
+                for ln in joined_parts:
                     if "died in" in ln.lower() or "killed by" in ln.lower():
                         return " ".join(ln.split())[:200]
         for msg in reversed(messages):

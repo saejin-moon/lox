@@ -396,7 +396,13 @@ def render_trace_window(
         if end_map != start_map:
             rows_out.extend(["```text", end_map, "```"])
 
-        return "\n".join(rows_out)
+        out_trace = "\n".join(rows_out)
+        if len(out_trace) > 14_000:
+            out_trace = (
+                out_trace[:13_850]
+                + f"\n... [trace_window capped at 14000 chars ({len(out_trace)} total); request fewer steps]"
+            )
+        return out_trace
     finally:
         harness.close()
 
@@ -630,9 +636,20 @@ class WorkspaceTools:
         req_end = int(end_line)
         if req_end < s_i:
             req_end = s_i + 599
-        # Cap a single read_file slice at 800 lines to keep tool outputs bounded cleanly
+        # Cap a single read_file slice at 800 lines and 24k chars cleanly
         e_i = min(total, min(s_i + 799, req_end))
-        body = "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(s_i, e_i + 1))
+        kept_lines: list[str] = []
+        char_acc = 0
+        actual_end = s_i - 1
+        for ln in range(s_i, e_i + 1):
+            row_line = f"{ln}: {lines[ln - 1]}"
+            if kept_lines and char_acc + len(row_line) + 1 > 24_000:
+                break
+            kept_lines.append(row_line)
+            char_acc += len(row_line) + 1
+            actual_end = ln
+        e_i = max(s_i, actual_end)
+        body = "\n".join(kept_lines)
         rel = str(target.relative_to(self.workspace_dir)).replace("\\", "/")
         tail = (
             f"\n... ({total - e_i} more lines; pass start_line={e_i + 1}, end_line={min(total, e_i + 600)})"
@@ -852,11 +869,11 @@ class WorkspaceTools:
         title: str,
         section: str = "",
         offset: int = 0,
-        max_chars: int = 8000,
+        max_chars: int = 6000,
     ) -> str:
         if self._wiki is None:
             self._wiki = WikiEngine(db_path=self._wiki_db_path)
-        lim = max(500, min(20_000, int(max_chars if max_chars else 8000)))
+        lim = max(500, min(12_000, int(max_chars if max_chars else 6000)))
         return self._wiki.read_article(
             title=str(title or ""),
             section=str(section or ""),

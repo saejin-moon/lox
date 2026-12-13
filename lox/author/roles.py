@@ -1901,11 +1901,15 @@ class ExecutionAuditor:
             {"role": "user", "content": user_prompt},
         ]
 
+        prev_compact = 0
         for turn in range(self.max_turns):
             # Keep tools enabled on all turns so submit_audit() is always callable!
             allow_tools = True
+            msg_view, prev_compact = compact_messages_blockwise(
+                messages, prev_compact_asst_idx=prev_compact
+            )
             resp = self.llm_fn(
-                messages, AUDITOR_TOOL_SPECS, allow_tools, "execution_auditor"
+                msg_view, AUDITOR_TOOL_SPECS, allow_tools, "execution_auditor"
             )
             content = str(resp.get("content") or "")
             self.last_raw_text = content

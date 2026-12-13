@@ -392,44 +392,199 @@ def compact_tool_messages(
     )
 
 
+def _message_char_len(messages: list[dict[str, Any]]) -> int:
+    """Fast character count across content, reasoning, and tool_calls payloads."""
+    total = 0
+    for m in messages:
+        total += len(str(m.get("content") or ""))
+        rc = m.get("reasoning_content")
+        if rc:
+            total += len(str(rc))
+        rd = m.get("reasoning_details")
+        if rd:
+            total += len(str(rd))
+        tcs = m.get("tool_calls")
+        if tcs:
+            for tc in tcs:
+                if isinstance(tc, dict):
+                    fn = tc.get("function") or {}
+                    if isinstance(fn, dict):
+                        total += len(str(fn.get("name") or "")) + len(
+                            str(fn.get("arguments") or "")
+                        )
+    return total
+
+
+def _truncate_text_middle(text: str, keep_chars: int, label: str = "output") -> str:
+    s = str(text or "")
+    if len(s) <= keep_chars:
+        return s
+    head = max(200, int(keep_chars * 0.7))
+    tail = max(80, keep_chars - head)
+    return (
+        f"{s[:head]}\n... [{len(s) - head - tail} chars of {label} trimmed for context budget] ...\n"
+        f"{s[-tail:]}"
+    )
+
+
+def shrink_messages_to_char_budget(
+    messages: list[dict[str, Any]],
+    *,
+    max_chars: int = 240_000,
+) -> list[dict[str, Any]]:
+    """
+    Compacts `messages` cleanly under `max_chars` without altering `max_tokens` or
+    breaking `assistant.tool_calls` <-> `tool` pairing:
+    1. Strips `reasoning_content` / `reasoning_details` from earlier assistant turns.
+    2. Aggressively compacts older tool outputs and giant tool-call arguments.
+    3. Progressively caps oversized tool messages in remaining turns.
+    4. As a last resort, drops oldest complete middle turn groups while preserving
+       `messages[0..1]` (system + initial task prompt) and the latest exchange.
+    """
+    budget = max(12_000, int(max_chars))
+    cur = [dict(m) for m in messages]
+    if _message_char_len(cur) <= budget:
+        return cur
+
+    asst_indices = [i for i, m in enumerate(cur) if m.get("role") == "assistant"]
+    # Stage 1: Compact everything strictly before the latest 2 assistant turns
+    if len(asst_indices) > 2:
+        cur = _compact_before_cutoff(
+            cur,
+            cutoff_idx=asst_indices[-2],
+            max_old_chars=1000,
+            head_chars=500,
+            max_old_tool_arg_chars=800,
+        )
+    if _message_char_len(cur) <= budget:
+        return cur
+
+    # Stage 2: Compact everything strictly before the latest assistant turn
+    asst_indices = [i for i, m in enumerate(cur) if m.get("role") == "assistant"]
+    if len(asst_indices) > 1:
+        cur = _compact_before_cutoff(
+            cur,
+            cutoff_idx=asst_indices[-1],
+            max_old_chars=600,
+            head_chars=300,
+            max_old_tool_arg_chars=400,
+        )
+    if _message_char_len(cur) <= budget:
+        return cur
+
+    # Stage 3: Strip reasoning fields on all turns except the last assistant turn & cap tool results
+    last_asst = asst_indices[-1] if asst_indices else -1
+    tool_indices = [i for i, m in enumerate(cur) if m.get("role") == "tool"]
+    for i, m in enumerate(cur):
+        if m.get("role") == "assistant" and i != last_asst:
+            m.pop("reasoning_content", None)
+            m.pop("reasoning_details", None)
+    # Trim tool outputs progressively down until within budget
+    for per_tool_cap in (6000, 3000, 1500, 700):
+        if _message_char_len(cur) <= budget:
+            return cur
+        for ti in tool_indices:
+            txt = str(cur[ti].get("content") or "")
+            if len(txt) > per_tool_cap:
+                t_nm = str(cur[ti].get("name") or "tool")
+                cur[ti] = {
+                    **cur[ti],
+                    "content": _truncate_text_middle(txt, per_tool_cap, label=t_nm),
+                }
+
+    # Stage 4: Drop oldest complete middle turn slices between static prefix [0..1] and latest turn
+    while _message_char_len(cur) > budget and len(cur) > 4:
+        asst_idxs = [
+            i for i, m in enumerate(cur) if m.get("role") == "assistant" and i >= 2
+        ]
+        if len(asst_idxs) < 2:
+            break
+        start_drop = asst_idxs[0]
+        end_drop = asst_idxs[1]
+        cur = cur[:start_drop] + cur[end_drop:]
+
+    # Stage 5: If initial task prompt [0..1] + latest exchange still exceeds budget, trim user task middle
+    if _message_char_len(cur) > budget:
+        for i in range(min(2, len(cur))):
+            c_txt = str(cur[i].get("content") or "")
+            cap_i = int(budget * 0.45) if i == 1 else int(budget * 0.25)
+            if len(c_txt) > cap_i:
+                cur[i] = {
+                    **cur[i],
+                    "content": _truncate_text_middle(
+                        c_txt, cap_i, label=f"prompt[{i}]"
+                    ),
+                }
+    return cur
+
+
 # Backwards-compatible exports + KV-cache-safe block compaction
 def compact_messages_blockwise(
     messages: list[dict[str, Any]],
     *,
-    block_turns: int = 10,
-    keep_recent_turns: int = 4,
+    block_turns: int = 4,
+    keep_recent_turns: int = 3,
     max_old_chars: int = 2400,
     head_chars: int = 1200,
     max_old_tool_arg_chars: int = 2400,
     prev_compact_asst_idx: int = 0,
+    max_prompt_chars: int = 240_000,
 ) -> tuple[list[dict[str, Any]], int]:
     """
     Freezes the compacted prompt prefix byte-for-byte between compaction blocks (`block_turns`)
-    so provider KV caches stay warm across turns instead of thrashing every turn.
+    so provider KV caches stay warm across turns instead of thrashing every turn, while
+    enforcing a hard `max_prompt_chars` ceiling so huge batched tool outputs never overflow
+    local context windows (e.g. 128k/131k).
     Returns `(messages_for_llm, updated_prev_compact_asst_idx)`.
     """
     asst_indices = [i for i, m in enumerate(messages) if m.get("role") == "assistant"]
     if (len(asst_indices) - prev_compact_asst_idx) < max(1, int(block_turns)):
         if prev_compact_asst_idx <= 0 or prev_compact_asst_idx >= len(asst_indices):
-            return messages, prev_compact_asst_idx
-        # Keep the previously compacted prefix frozen byte-for-byte instead of reverting!
-        frozen = _compact_before_cutoff(
+            out = messages
+            next_anchor = prev_compact_asst_idx
+        else:
+            # Keep the previously compacted prefix frozen byte-for-byte instead of reverting!
+            out = _compact_before_cutoff(
+                messages,
+                cutoff_idx=asst_indices[prev_compact_asst_idx],
+                max_old_chars=max_old_chars,
+                head_chars=head_chars,
+                max_old_tool_arg_chars=max_old_tool_arg_chars,
+            )
+            next_anchor = prev_compact_asst_idx
+    else:
+        out = compact_tool_messages(
             messages,
-            cutoff_idx=asst_indices[prev_compact_asst_idx],
+            keep_recent_turns=keep_recent_turns,
             max_old_chars=max_old_chars,
             head_chars=head_chars,
             max_old_tool_arg_chars=max_old_tool_arg_chars,
         )
-        return frozen, prev_compact_asst_idx
-    compacted = compact_tool_messages(
-        messages,
-        keep_recent_turns=keep_recent_turns,
-        max_old_chars=max_old_chars,
-        head_chars=head_chars,
-        max_old_tool_arg_chars=max_old_tool_arg_chars,
+        next_anchor = max(0, len(asst_indices) - max(1, int(keep_recent_turns)))
+
+    if max_prompt_chars > 0 and _message_char_len(out) > int(max_prompt_chars):
+        out = shrink_messages_to_char_budget(out, max_chars=int(max_prompt_chars))
+        new_asst_count = sum(1 for m in out if m.get("role") == "assistant")
+        next_anchor = min(next_anchor, max(0, new_asst_count - 1))
+    return out, next_anchor
+
+
+def _is_context_length_error_response(resp: httpx.Response) -> bool:
+    if resp.status_code not in (400, 422):
+        return False
+    low = (resp.text or "").lower()
+    return any(
+        k in low
+        for k in (
+            "exceeds the context window",
+            "context window",
+            "context_length",
+            "context length",
+            "maximum context",
+            "too many tokens",
+            "prompt is too long",
+        )
     )
-    next_anchor = max(0, len(asst_indices) - max(1, int(keep_recent_turns)))
-    return compacted, next_anchor
 
 
 def _raise_if_auth_error(resp: httpx.Response) -> None:
@@ -621,6 +776,21 @@ def call_llm_api(
             with httpx.Client(timeout=req_timeout) as client:
                 resp = client.post(url, headers=headers, json=payload)
                 _raise_if_auth_error(resp)
+                if _is_context_length_error_response(resp):
+                    cur_chars = _message_char_len(payload.get("messages") or [])
+                    target_chars = min(180_000, max(24_000, int(cur_chars * 0.55)))
+                    shrunk = shrink_messages_to_char_budget(
+                        payload.get("messages") or [], max_chars=target_chars
+                    )
+                    new_chars = _message_char_len(shrunk)
+                    if new_chars < cur_chars:
+                        ui.warn(
+                            f"[{agent_role}] Prompt exceeded context window "
+                            f"({cur_chars:,} chars); compacted to {new_chars:,} chars and retrying..."
+                        )
+                        payload["messages"] = shrunk
+                        continue
+                    resp.raise_for_status()
                 # Step down oversized max_tokens if an individual OpenRouter provider caps at 32768
                 if (
                     resp.status_code in (400, 422)

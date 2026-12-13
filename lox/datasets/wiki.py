@@ -427,8 +427,8 @@ class WikiEngine:
                 lines.append(f"> {h['snippet']}")
             raw_body = h.get("text") or h.get("preview") or ""
             cleaned = _clean_wiki_markup(raw_body)
-            # Bound exact/#1 hits (e.g. 200k-char Guidebook) cleanly so single lookups cannot bloat prompt history.
-            char_cap = 8000 if (h.get("is_exact") or idx == 1) else 2500
+            # Bound exact/#1 hits cleanly so multi-hit wiki queries cannot bloat prompt history.
+            char_cap = 4500 if (h.get("is_exact") or idx == 1) else 1500
             if len(cleaned) <= char_cap:
                 lines.append(f"```text\n{cleaned}\n```")
             else:
@@ -436,4 +436,7 @@ class WikiEngine:
                     f"```text\n{cleaned[:char_cap]}\n... [Showing {char_cap}/{len(cleaned)} chars; call read_wiki_article('{h['title']}', section='...', offset={char_cap}) for more]\n```"
                 )
 
-        return "\n".join(lines)
+        out_w = "\n".join(lines)
+        if len(out_w) > 14_000:
+            out_w = out_w[:13_850] + "\n... [wiki results capped at 14000 chars]"
+        return out_w

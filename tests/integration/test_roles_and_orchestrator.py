@@ -2786,6 +2786,148 @@ def test_polystrata_think_tag_stripping_and_reasoning_effort_stepdown(
     assert len(out["_retry_usages"]) == 1
 
 
+def test_context_window_compaction_and_polystrata_400_recovery(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Verifies max_prompt_chars budget enforcement, SQL char cap, and context-400 message shrinkage without altering max_tokens."""
+    import httpx
+
+    from lox.author.llm_client import call_llm_api, compact_messages_blockwise
+
+    # 1. compact_messages_blockwise enforces max_prompt_chars even inside <10 turns
+    msgs: list[dict[str, Any]] = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "TASK"},
+    ]
+    for i in range(4):
+        tc_id = f"tc_{i}"
+        msgs.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "R" * 20_000,
+                "tool_calls": [
+                    {
+                        "id": tc_id,
+                        "type": "function",
+                        "function": {"name": "query_wiki", "arguments": "{}"},
+                    }
+                ],
+            }
+        )
+        msgs.append(
+            {
+                "role": "tool",
+                "tool_call_id": tc_id,
+                "name": "query_wiki",
+                "content": f"WIKI_{i}_" + ("X" * 30_000),
+            }
+        )
+    comp, _anchor = compact_messages_blockwise(msgs, max_prompt_chars=40_000)
+    total_chars = sum(
+        len(str(m.get("content") or "")) + len(str(m.get("reasoning_content") or ""))
+        for m in comp
+    )
+    assert total_chars <= 40_000
+    assert comp[0]["content"] == "SYS"
+    assert comp[1]["content"] == "TASK"
+
+    # 2. call_llm_api recovers from PolyStrata 400 context overflow by compacting messages ONLY (max_tokens unchanged)
+    sent_payloads: list[dict[str, Any]] = []
+    responses = [
+        (
+            400,
+            {
+                "error": {
+                    "message": "request exceeds the context window: the prompt (130575 tokens) leaves 489 of the 131072-token context"
+                }
+            },
+        ),
+        (
+            200,
+            {
+                "choices": [{"message": {"role": "assistant", "content": "fixed"}}],
+                "usage": {"prompt_tokens": 2000, "completion_tokens": 10},
+            },
+        ),
+    ]
+
+    class _FakeResp:
+        def __init__(self, code: int, body: dict[str, Any]) -> None:
+            self.status_code = code
+            self._body = body
+            self.text = json.dumps(body)
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError(
+                    f"HTTP {self.status_code}",
+                    request=httpx.Request(
+                        "POST", "http://127.0.0.1:8080/v1/chat/completions"
+                    ),
+                    response=self,  # type: ignore[arg-type]
+                )
+
+    class _FakeClient:
+        def __init__(self, timeout: Any = None) -> None:
+            _ = timeout
+
+        def __enter__(self) -> _FakeClient:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def post(
+            self, url: str, headers: Any = None, json: dict[str, Any] = {}
+        ) -> _FakeResp:  # noqa: B006
+            _ = url, headers
+            sent_payloads.append(dict(json))
+            code, body = responses.pop(0)
+            return _FakeResp(code, body)
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    out = call_llm_api(
+        provider="polystrata",
+        model="Qwen4-35B-A3B",
+        api_key="",
+        base_url=None,
+        max_tokens=32768,
+        reasoning_effort="medium",
+        routing="",
+        agent_role="diagnostician_coder_it4",
+        messages=msgs,
+        allow_tools=True,
+    )
+    assert out["content"] == "fixed"
+    assert len(sent_payloads) == 2
+    # max_tokens MUST remain untouched across context-overflow recovery
+    assert sent_payloads[0]["max_tokens"] == 32768
+    assert sent_payloads[1]["max_tokens"] == 32768
+    assert len(json.dumps(sent_payloads[1]["messages"])) < len(
+        json.dumps(sent_payloads[0]["messages"])
+    )
+
+    # 3. RunStore.query_sql bounds oversized result sets cleanly
+    db_path = str(tmp_path / "sqlcap.duckdb")
+    store = RunStore(db_path=db_path)
+    big_runs = [
+        _make_run(run_id=f"r_{i}", seed=i, primary_metric=2.0) for i in range(40)
+    ]
+    for r in big_runs:
+        r.penultimate_state["huge"] = "Z" * 1000
+    store.save_cohort(big_runs, cohort_id="c", generation=1)
+    sql_res = store.query_sql(
+        "SELECT run_id, penultimate_state_json FROM runs ORDER BY seed LIMIT 40",
+        max_rows=50,
+    )
+    assert len(sql_res) <= 13_000
+    assert "capped at 12000 chars" in sql_res or "truncated" in sql_res
+
+
 def test_run_lox_parse_args_hybrid_provider_overrides() -> None:
     from scripts.run_lox import build_role_llm_configs, parse_args
 

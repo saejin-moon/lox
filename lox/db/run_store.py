@@ -267,16 +267,32 @@ class RunStore:
                 return "(no columns returned)"
             lines = [" | ".join(cols)]
             lines.append(" | ".join("---" for _ in cols))
-            for r in rows:
+            total_chars = sum(len(x) + 1 for x in lines)
+            max_sql_chars = 12_000
+            cell_cap = 1600 if (len(cols) == 1 and len(rows) == 1) else 320
+            truncated_rows = 0
+            for idx_r, r in enumerate(rows):
                 vals: list[str] = []
                 for v in r:
                     if isinstance(v, (bytes, bytearray, memoryview)):
                         vals.append(f"<bytes:{len(v)}>")
                     else:
-                        vals.append(str(v))
-                lines.append(" | ".join(vals))
+                        s_v = str(v)
+                        if len(s_v) > cell_cap:
+                            s_v = s_v[: cell_cap - 15] + "...[truncated]"
+                        vals.append(s_v)
+                row_s = " | ".join(vals)
+                if total_chars + len(row_s) + 1 > max_sql_chars and idx_r > 0:
+                    truncated_rows = len(rows) - idx_r
+                    break
+                lines.append(row_s)
+                total_chars += len(row_s) + 1
             if not rows:
                 lines.append("(0 rows)")
+            elif truncated_rows > 0:
+                lines.append(
+                    f"... [SQL output capped at {max_sql_chars} chars ({truncated_rows} more rows omitted); narrow columns/LIMIT]"
+                )
             return "\n".join(lines)
         except Exception as exc:
             return f"SQL Error: {type(exc).__name__}: {exc}"
