@@ -54,7 +54,9 @@ class PolicySnapshot:
         return tot
 
 
-def _coerce_snapshot(obj: PolicySnapshot | tuple[str, dict[str, str]] | Any) -> PolicySnapshot:
+def _coerce_snapshot(
+    obj: PolicySnapshot | tuple[str, dict[str, str]] | Any,
+) -> PolicySnapshot:
     if isinstance(obj, PolicySnapshot):
         return obj
     if isinstance(obj, tuple) and len(obj) == 2:
@@ -191,7 +193,11 @@ def _wallace_one_sided_p(t_stat: float, df: int) -> float:
 def _default_gs_looks(max_n: int, midcheck_n: int | None) -> list[int]:
     base = [32, 64, 128, 256, 384, 512]
     looks = [x for x in base if x <= max_n]
-    if midcheck_n is not None and 16 <= int(midcheck_n) <= max_n and int(midcheck_n) not in looks:
+    if (
+        midcheck_n is not None
+        and 16 <= int(midcheck_n) <= max_n
+        and int(midcheck_n) not in looks
+    ):
         looks.append(int(midcheck_n))
     if max_n > 0 and max_n not in looks:
         looks.append(max_n)
@@ -342,6 +348,61 @@ def _call_legacy_evaluate(
     if "trace_calls" in sig_params:
         kwargs["trace_calls"] = trace_calls
     return list(pool.evaluate(**kwargs))
+
+
+def evaluate_permissive_guard(
+    cand_runs: Sequence[RunRecord],
+    inc_runs: Sequence[RunRecord],
+    *,
+    excess_keep_ratio: float = 0.50,
+    max_drop_below_one: float = 0.25,
+    max_stall_increase: float = 0.20,
+) -> tuple[bool, str]:
+    """
+    Fast non-catastrophic guard for `gate_method="permissive"`.
+    Allows neutral or modest stepping-stone valleys while blocking:
+    - Any candidate runtime exception
+    - Catastrophic depth drop relative to progress above Dlvl 1 (`1.0`)
+    - Large spikes in `zero_turn_stall` terminal rate
+    """
+    n = len(cand_runs)
+    if n == 0 or len(inc_runs) == 0:
+        return False, "no paired runs"
+
+    cand_exc = sum(1 for r in cand_runs if _run_has_exception(r))
+    if cand_exc > 0:
+        return False, f"candidate raised {cand_exc} exception(s)"
+
+    cand_mean = sum(float(r.primary_metric) for r in cand_runs) / float(n)
+    inc_mean = sum(float(r.primary_metric) for r in inc_runs) / float(len(inc_runs))
+    ratio = max(0.0, min(1.0, float(excess_keep_ratio)))
+    if inc_mean > 1.0:
+        floor = 1.0 + ratio * (inc_mean - 1.0)
+    else:
+        floor = inc_mean - max(0.0, float(max_drop_below_one))
+
+    if cand_mean < floor - 1e-9:
+        return (
+            False,
+            f"catastrophic drop ({cand_mean:.3f} < floor {floor:.3f} vs inc {inc_mean:.3f})",
+        )
+
+    cand_stall = sum(
+        1 for r in cand_runs if r.terminal_reason == "zero_turn_stall"
+    ) / float(n)
+    inc_stall = sum(
+        1 for r in inc_runs if r.terminal_reason == "zero_turn_stall"
+    ) / float(len(inc_runs))
+    if cand_stall > inc_stall + float(max_stall_increase) + 1e-9:
+        return (
+            False,
+            f"stall spike ({cand_stall:.1%} vs inc {inc_stall:.1%}, max +{max_stall_increase:.0%})",
+        )
+
+    return (
+        True,
+        f"ok (cand={cand_mean:.3f}, inc={inc_mean:.3f}, floor={floor:.3f}, stall={cand_stall:.1%}/{inc_stall:.1%})",
+    )
 
 
 def run_sequential_evalue_gate(
@@ -545,7 +606,9 @@ def run_sequential_evalue_gate(
 
         n_cur = len(cand_runs)
         mean_raw = sum(raw_deltas) / float(max(1, n_cur))
-        cand_mean = sum(float(r.primary_metric) for r in cand_runs) / float(max(1, n_cur))
+        cand_mean = sum(float(r.primary_metric) for r in cand_runs) / float(
+            max(1, n_cur)
+        )
         inc_mean = sum(float(r.primary_metric) for r in inc_runs) / float(max(1, n_cur))
 
         if cand_exc_total > 0:
@@ -567,7 +630,9 @@ def run_sequential_evalue_gate(
                 inc_runs=inc_runs,
             )
 
-        if eff_method == "ons":
+        if eff_method == "permissive":
+            pass
+        elif eff_method == "ons":
             st, w, rw, n_used = evaluate_eprocess_deltas(
                 eff_deltas,
                 alpha=alpha,
@@ -641,6 +706,28 @@ def run_sequential_evalue_gate(
     mean_raw = sum(raw_deltas) / float(max(1, n_final))
     cand_mean = sum(float(r.primary_metric) for r in cand_runs) / float(max(1, n_final))
     inc_mean = sum(float(r.primary_metric) for r in inc_runs) / float(max(1, n_final))
+    if eff_method == "permissive":
+        ok_perm, perm_msg = evaluate_permissive_guard(cand_runs, inc_runs)
+        st = "PROMOTE" if ok_perm else "REJECT_FUTILITY"
+        w = 1.0 if ok_perm else 0.0
+        rw = 1.0 if ok_perm else 1.0
+        return EValueVerdict(
+            status=st,
+            wealth=w,
+            reverse_wealth=rw,
+            n_pairs=n_final,
+            wins=wins,
+            losses=losses,
+            ties=ties,
+            mean_delta=mean_raw,
+            cand_mean_primary=cand_mean,
+            inc_mean_primary=inc_mean,
+            cand_exceptions=cand_exc_total,
+            inc_exceptions=inc_exc_total,
+            reason=f"PERMISSIVE {st} at n={n_final}: {perm_msg}",
+            cand_runs=cand_runs,
+            inc_runs=inc_runs,
+        )
     if eff_method == "ons":
         st, w, rw, _ = evaluate_eprocess_deltas(
             eff_deltas,
@@ -697,6 +784,7 @@ __all__ = [
     "bounded_branch_survival_score",
     "evaluate_eprocess_deltas",
     "evaluate_group_sequential_t",
+    "evaluate_permissive_guard",
     "paired_progress_delta",
     "run_sequential_evalue_gate",
 ]

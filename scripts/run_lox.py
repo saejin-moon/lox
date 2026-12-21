@@ -213,11 +213,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--evalue-gate-method",
         default="gs_t",
-        choices=["gs_t", "ons"],
-        help="Outer promotion test: scale-invariant group-sequential paired t ('gs_t') or bounded ONS ('ons').",
+        choices=["gs_t", "ons", "permissive"],
+        help="Outer promotion test: 'gs_t', 'ons', or fast non-catastrophic 'permissive'.",
     )
     p.add_argument("--evalue-batch-size", type=int, default=16)
-    p.add_argument("--evalue-max-n", type=int, default=512)
+    p.add_argument(
+        "--evalue-max-n",
+        type=int,
+        default=None,
+        help="Max outer-gate paired seeds (defaults to 48 for permissive, 512 for gs_t/ons).",
+    )
     p.add_argument("--evalue-midcheck-n", type=int, default=128)
     p.add_argument("--evalue-alpha", type=float, default=0.10)
     p.add_argument("--evalue-beta", type=float, default=0.10)
@@ -391,6 +396,11 @@ def main(argv: list[str] | None = None) -> int:
     coder_cfg, strat_cfg, aud_cfg = build_role_llm_configs(args)
     _probe_local_endpoints((coder_cfg, strat_cfg, aud_cfg))
 
+    eff_evalue_max_n = (
+        int(args.evalue_max_n)
+        if args.evalue_max_n is not None
+        else (48 if args.evalue_gate_method == "permissive" else 512)
+    )
     cfg = OrchestratorConfig(
         max_inner_iters=int(args.max_inner_iters),
         coder_max_turns_per_step=int(args.coder_turns),
@@ -404,7 +414,7 @@ def main(argv: list[str] | None = None) -> int:
         evalue_alpha=float(args.evalue_alpha),
         evalue_beta=float(args.evalue_beta),
         evalue_batch_size=int(args.evalue_batch_size),
-        evalue_max_n=int(args.evalue_max_n),
+        evalue_max_n=eff_evalue_max_n,
         evalue_midcheck_n=int(args.evalue_midcheck_n)
         if int(args.evalue_midcheck_n) > 0
         else None,

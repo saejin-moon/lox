@@ -3302,3 +3302,50 @@ def test_strategist_turn_budget_nudge_and_hot_excess_floor(tmp_path: Path) -> No
     assert _hot_survives_valley(_verdict(1.0), 1.42, 0.50) is False
     assert _hot_survives_valley(_verdict(1.25), 1.42, 0.50) is True
     assert _hot_survives_valley(_verdict(2.8), 4.0, 0.50) is True
+
+
+def test_permissive_gate_allows_stepping_stones_and_blocks_catastrophic_drops() -> None:
+    from lox.engine.evalue_gate import evaluate_permissive_guard
+
+    def _cohort(prim: float, n: int = 32, stalls: int = 0) -> list[RunRecord]:
+        return [
+            _make_run(
+                run_id=f"r_{i}",
+                seed=i + 1,
+                primary_metric=prim,
+                steps=50,
+                terminal_reason="zero_turn_stall" if i < stalls else "death",
+            )
+            for i in range(n)
+        ]
+
+    # Neutral or modest valley passes
+    ok, _ = evaluate_permissive_guard(_cohort(1.30), _cohort(1.40))
+    assert ok is True
+    ok, _ = evaluate_permissive_guard(_cohort(1.40), _cohort(1.40))
+    assert ok is True
+
+    # Catastrophic collapse below excess-depth floor (1.0 + 0.5 * 0.4 = 1.2) fails
+    ok, msg = evaluate_permissive_guard(_cohort(1.00), _cohort(1.40))
+    assert ok is False
+    assert "catastrophic drop" in msg
+
+    # Big zero_turn_stall spike (> +20%) fails even if depth holds
+    ok, msg = evaluate_permissive_guard(
+        _cohort(1.40, n=20, stalls=8), _cohort(1.40, n=20, stalls=2)
+    )
+    assert ok is False
+    assert "stall spike" in msg
+
+    # Any exception fails
+    bad_exc = _cohort(2.00, n=10)
+    bad_exc[0] = _make_run(
+        run_id="exc_0",
+        seed=99,
+        primary_metric=2.0,
+        steps=10,
+        terminal_reason="exception",
+    )
+    ok, msg = evaluate_permissive_guard(bad_exc, _cohort(1.40, n=10))
+    assert ok is False
+    assert "exception" in msg

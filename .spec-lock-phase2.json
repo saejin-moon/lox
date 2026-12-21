@@ -14,6 +14,13 @@
       "path": "tests/pbt_gate_phase2.py",
       "reason": "Human-approved test-generator fixes: exact tail_sloc=7 in _build_sloc_policy and use Action in _make_n_sloc_module skill body to avoid ruff F401",
       "timestamp": "2026-12-17T21:13:43Z"
+    },
+    {
+      "path": "lox/engine/phase2_contracts.py",
+      "old_sha256": "c8e960e6f2d94ef7d58790910d0dabd720e6d5c6c1daf1e5c3e5982feb0b39d1",
+      "new_sha256": "0e917942f4f155c1d912c3b1a3035bffa8cfd2508dd2ccb950c631ccc1ce7177",
+      "reason": "User-requested additive GateMethod option: add \"permissive\" alongside \"gs_t\" and \"ons\"",
+      "timestamp": "2026-12-21T22:45:06Z"
     }
   ],
   "files": {
@@ -44,8 +51,9 @@
     "lox/engine/phase2_contracts.py": {
       "label": "stage-0",
       "locked_at": "2026-12-17T20:49:47Z",
-      "sha256": "c8e960e6f2d94ef7d58790910d0dabd720e6d5c6c1daf1e5c3e5982feb0b39d1",
-      "size": 7325
+      "sha256": "0e917942f4f155c1d912c3b1a3035bffa8cfd2508dd2ccb950c631ccc1ce7177",
+      "size": 7339,
+      "amended_at": "2026-12-21T22:45:06Z"
     },
     "lox/lang/compiler.pyi": {
       "label": "stage-0",
@@ -87,6 +95,6 @@
     }
   },
   "locked_at": "2026-12-17T20:49:47Z",
-  "updated_at": "2026-12-17T21:23:08Z",
+  "updated_at": "2026-12-21T22:45:06Z",
   "version": 1
 }

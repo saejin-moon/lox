@@ -38,7 +38,7 @@ DEFAULT_BLIND_NON_INFERIORITY_TOL: float = 0.05
 # ---------------------------------------------------------------------------
 
 GateMode = Literal["CAPABILITY", "PURIFY"]
-GateMethod = Literal["gs_t", "ons"]
+GateMethod = Literal["gs_t", "ons", "permissive"]
 GateStatus = Literal[
     "PROMOTE",
     "REJECT_FUTILITY",
