@@ -415,5 +415,17 @@ def test_randomized_item_identity_monster_flags_and_rust_paths():
         wd = st.weighted_dijkstra(costs, start=(0, 0), allow_diagonal=False)
         assert float(wd[0, 1]) == 10.0
         assert float(wd[0, 2]) < 10.0  # detours around high-cost tile cleanly
+
+        # Passive shop tile & state helpers (zero hardcoded item names)
+        assert st.in_shop is False
+        assert st.near_shopkeep is False
+        assert len(st.mem.shop_tiles) == 0
+        st.mem.update(st, messages=["Welcome to Izchak's lighting store!"])
+        assert (st.y, st.x) in st.mem.shop_tiles
+        st._message_cache = ""
+        assert st.in_shop is True
+        st.mem.reset()
+        assert len(st.mem.shop_tiles) == 0
+        assert st.in_shop is False
     finally:
         h.close()

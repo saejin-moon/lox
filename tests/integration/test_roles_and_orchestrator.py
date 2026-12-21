@@ -3197,3 +3197,108 @@ def evaluate_contract(cohort, baseline):
     assert summary.hot_updated is True
     # Best HOT finalist (pol_ok, d=-0.10) wins over contract-score winner (pol_bad, d=-1.00)
     assert arch.hot_replica.policy_hash == compute_policy_hash(pol_ok)
+
+
+def test_strategist_turn_budget_nudge_and_hot_excess_floor(tmp_path: Path) -> None:
+    from lox.analytics.unsupervised import build_transition_dag, compute_hazard_cliffs
+    from lox.author.roles import DEFAULT_CAPABILITY_CONTRACT_CODE, ProactiveStrategist
+    from lox.db.run_store import RunStore
+    from lox.engine.archive import ArchivedPolicy
+    from lox.engine.evalue_gate import EValueVerdict
+    from lox.engine.orchestrator import _hot_survives_valley
+
+    ws_dir = tmp_path / "ws_strat_nudge"
+    materialize_policy(PolicySnapshot(policy_code=POLICY_BASE), ws_dir)
+    store = RunStore(db_path=str(tmp_path / "strat_nudge.duckdb"))
+    base_runs = [_make_run(run_id="r1", seed=7, primary_metric=1.5, steps=80)]
+    tools = WorkspaceTools(
+        workspace_dir=ws_dir,
+        run_store=store,
+        cohort_runs=base_runs,
+        auto_validate=False,
+    )
+
+    seen_turn_tools: list[list[str]] = []
+    seen_notices: list[str] = []
+
+    def strat_llm(
+        messages: list[dict[str, Any]],
+        tool_specs: list[dict[str, Any]],
+        _allow_tools: bool,
+        _agent_role: str,
+    ) -> dict[str, Any]:
+        for i in range(1, len(messages)):
+            assert not (
+                messages[i - 1].get("role") == "user"
+                and messages[i].get("role") == "user"
+            )
+        t_names = [str((s.get("function") or {}).get("name") or "") for s in tool_specs]
+        seen_turn_tools.append(t_names)
+        last_content = str(messages[-1].get("content") or "")
+        if "Final turn:" in last_content or "Budget notice:" in last_content:
+            seen_notices.append(last_content)
+        turn_idx = len(seen_turn_tools)
+        if turn_idx < 4:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"lf_{turn_idx}",
+                        "function": {"name": "list_files", "arguments": "{}"},
+                    }
+                ],
+            }
+        return {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "sc_final",
+                    "function": {
+                        "name": "submit_contract",
+                        "arguments": json.dumps(
+                            {
+                                "strategic_brief": "Target door opening.",
+                                "target_cliff_id": "",
+                                "contract_code": DEFAULT_CAPABILITY_CONTRACT_CODE,
+                            }
+                        ),
+                    },
+                }
+            ],
+        }
+
+    arch_pol = ArchivedPolicy.from_snapshot(PolicySnapshot(policy_code=POLICY_BASE))
+    contract = ProactiveStrategist(strat_llm, max_turns=4).plan(
+        mode="CAPABILITY",
+        parent_policy=arch_pol,
+        hazard_cliffs=compute_hazard_cliffs(base_runs),
+        transition_dag=build_transition_dag(base_runs),
+        tools=tools,
+        base_runs=base_runs,
+    )
+    assert contract.strategic_brief == "Target door opening."
+    assert len(seen_turn_tools) == 4
+    assert seen_turn_tools[-1] == ["submit_contract"]
+    assert any("Budget notice:" in n for n in seen_notices)
+    assert any("Final turn:" in n for n in seen_notices)
+
+    def _verdict(cand_p: float) -> EValueVerdict:
+        return EValueVerdict(
+            status="REJECT_FUTILITY",
+            wealth=1.0,
+            reverse_wealth=10.0,
+            n_pairs=32,
+            wins=0,
+            losses=5,
+            ties=27,
+            mean_delta=cand_p - 1.42,
+            cand_mean_primary=cand_p,
+            inc_mean_primary=1.42,
+            cand_exceptions=0,
+            inc_exceptions=0,
+            reason="test",
+        )
+
+    assert _hot_survives_valley(_verdict(1.0), 1.42, 0.50) is False
+    assert _hot_survives_valley(_verdict(1.25), 1.42, 0.50) is True
+    assert _hot_survives_valley(_verdict(2.8), 4.0, 0.50) is True

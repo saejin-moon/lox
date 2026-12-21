@@ -1,244 +1,250 @@
-"""
-Zero-Heuristic Deterministic Spatial & Episodic Memory (`FloorMemory`, `WorldMemory`).
-Maintained by `NetHackHarness` across steps and replays.
-"""
+"""Per-floor and multi-floor spatial/episodic memory for NetHack (`WorldMemory`)."""
 
 from __future__ import annotations
 
 import collections
-import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 
+from lox.env._passability import (
+    RE_SHOP_MSG,
+    clear_stale_occupied_glyphs,
+    compute_passability_masks,
+    extract_exits_python,
+    flood_fill_shop_tiles,
+    get_mem_aux,
+    update_floor_memory_python,
+)
+from lox.env.contracts import (
+    CANONICAL_GRID_HEIGHT,
+    CANONICAL_GRID_WIDTH,
+    INVOLUNTARY_DROP_KEYWORDS,
+    OSCILLATION_MAX_UNIQUE_TILES,
+    OSCILLATION_WINDOW,
+    POS_HISTORY_MAXLEN,
+    RECENT_MESSAGES_MAXLEN,
+    Coord,
+    FloorCoord,
+    FloorKey,
+    GridShapeError,
+    MemoryUpdateError,
+)
 from lox.env.types import (
     _FLOOR_GLYPH_FLAGS_LUT,
     _HAS_RUST_FLOOR_MEM,
-    _IS_CLOSED_DOOR_GLYPH_LUT,
-    _IS_CMAP_LUT,
-    _IS_DOORWAY_GLYPH_LUT,
     _IS_EXIT_CMAP_LUT,
-    _IS_HAZARD_CMAP_LUT,
-    _IS_MONSTER_LUT,
     _IS_OBJECT_LUT,
-    _IS_PASSABLE_CMAP_LUT,
-    _IS_TRAP_LUT,
     _MAX_GLYPH,
     _STAIRS_DOWN_GLYPH,
     lox_core,
 )
 
-if TYPE_CHECKING:
-    from lox.env.state import GameState
+_EMPTY_ROOM_CLEAR_PHRASES = (
+    "nothing here to pick up",
+    "there is nothing here",
+    "nothing to pick up",
+    "you see no objects here",
+    "you pick up",
+)
 
-# Matches NetHack inventory-pickup confirmations like "e - a morning star." or "a - 3 food rations."
-_RE_PICKUP_MSG = re.compile(r"(?:^|\|\s*)[a-zA-Z]\s*-\s+")
+
+def _alloc_grid(h: int, w: int, dtype: Any) -> np.ndarray:
+    return np.zeros((h, w), dtype=dtype)
+
+
+def _readonly_view(arr: np.ndarray) -> np.ndarray:
+    view = arr.view()
+    view.flags.writeable = False
+    return view
+
+
+def _require_int_attr(state: Any, name: str) -> int:
+    val = getattr(state, name, None)
+    if val is None or isinstance(val, bool):
+        raise MemoryUpdateError(
+            f"WorldMemory.update() requires integer state.{name}, got {val!r}"
+        )
+    try:
+        return int(val)
+    except (TypeError, ValueError) as exc:
+        raise MemoryUpdateError(
+            f"WorldMemory.update() invalid integer state.{name}={val!r}: {exc}"
+        ) from exc
 
 
 @dataclass
 class FloorMemory:
-    """Zero-heuristic spatial bookkeeping for a single (dungeon_num, level_num) floor."""
+    """Per-floor persistent spatial memory across visits and occlusion."""
 
     visited: np.ndarray = field(
-        default_factory=lambda: np.zeros((21, 79), dtype=np.bool_)
+        default_factory=lambda: _alloc_grid(
+            CANONICAL_GRID_HEIGHT, CANONICAL_GRID_WIDTH, np.bool_
+        )
     )
     visit_count: np.ndarray = field(
-        default_factory=lambda: np.zeros((21, 79), dtype=np.int32)
+        default_factory=lambda: _alloc_grid(
+            CANONICAL_GRID_HEIGHT, CANONICAL_GRID_WIDTH, np.int32
+        )
     )
     remembered_chars: np.ndarray = field(
-        default_factory=lambda: np.zeros((21, 79), dtype=np.uint8)
+        default_factory=lambda: _alloc_grid(
+            CANONICAL_GRID_HEIGHT, CANONICAL_GRID_WIDTH, np.uint8
+        )
     )
     remembered_glyphs: np.ndarray = field(
-        default_factory=lambda: np.zeros((21, 79), dtype=np.int16)
+        default_factory=lambda: _alloc_grid(
+            CANONICAL_GRID_HEIGHT, CANONICAL_GRID_WIDTH, np.int16
+        )
     )
     remembered_colors: np.ndarray = field(
-        default_factory=lambda: np.zeros((21, 79), dtype=np.uint8)
+        default_factory=lambda: _alloc_grid(
+            CANONICAL_GRID_HEIGHT, CANONICAL_GRID_WIDTH, np.uint8
+        )
     )
     searched_counts: np.ndarray = field(
-        default_factory=lambda: np.zeros((21, 79), dtype=np.int16)
+        default_factory=lambda: _alloc_grid(
+            CANONICAL_GRID_HEIGHT, CANONICAL_GRID_WIDTH, np.int32
+        )
     )
     door_mask: np.ndarray = field(
-        default_factory=lambda: np.zeros((21, 79), dtype=np.bool_)
+        default_factory=lambda: _alloc_grid(
+            CANONICAL_GRID_HEIGHT, CANONICAL_GRID_WIDTH, np.bool_
+        )
     )
     remembered_obj_glyphs: np.ndarray = field(
-        default_factory=lambda: np.zeros((21, 79), dtype=np.int32)
+        default_factory=lambda: _alloc_grid(
+            CANONICAL_GRID_HEIGHT, CANONICAL_GRID_WIDTH, np.int32
+        )
     )
     remembered_trap_glyphs: np.ndarray = field(
-        default_factory=lambda: np.zeros((21, 79), dtype=np.int32)
+        default_factory=lambda: _alloc_grid(
+            CANONICAL_GRID_HEIGHT, CANONICAL_GRID_WIDTH, np.int32
+        )
     )
+    locked_doors: set[Coord] = field(default_factory=set)
+    shop_tiles: set[Coord] = field(default_factory=set)
     _passable_mask: np.ndarray = field(
-        default_factory=lambda: np.zeros((21, 79), dtype=np.bool_), repr=False
+        default_factory=lambda: _alloc_grid(
+            CANONICAL_GRID_HEIGHT, CANONICAL_GRID_WIDTH, np.bool_
+        )
     )
     _safe_passable_mask: np.ndarray = field(
-        default_factory=lambda: np.zeros((21, 79), dtype=np.bool_), repr=False
+        default_factory=lambda: _alloc_grid(
+            CANONICAL_GRID_HEIGHT, CANONICAL_GRID_WIDTH, np.bool_
+        )
     )
     _passable_dirty: bool = True
-    locked_doors: set[tuple[int, int]] = field(default_factory=set)
 
     def _recompute_passability(self) -> None:
-        c = self.remembered_chars
-        rg = self.remembered_glyphs
-        char_pass = (
-            (c == ord("."))
-            | (c == ord("#"))
-            | (c == ord(">"))
-            | (c == ord("<"))
-            | (c == ord("_"))
-            | (c == ord("{"))
-            | (c == ord("\\"))
-            | (c == ord("^"))
-        )
-        if rg.shape == c.shape:
-            # Align strictly with Rust `fast_update_floor_memory`:
-            # treat unseen stone glyph 2359 (`S_stone`) as unset when a passable char is known.
-            has_rg = (rg > 0) & (rg != 2359)
-            valid_rg = np.where(has_rg & (rg < _MAX_GLYPH), rg, 0)
-            glyph_pass = _IS_PASSABLE_CMAP_LUT[valid_rg]
-            glyph_haz = _IS_HAZARD_CMAP_LUT[valid_rg]
-            self._passable_mask = np.where(has_rg, glyph_pass, char_pass)
-            self._safe_passable_mask = (
-                self._passable_mask
-                & (~(has_rg & glyph_haz))
-                & (self.remembered_trap_glyphs == 0)
+        if self._passable_dirty:
+            pm, spm = compute_passability_masks(
+                self.remembered_chars,
+                self.remembered_glyphs,
+                self.remembered_trap_glyphs,
             )
-        else:
-            self._passable_mask = char_pass
-            self._safe_passable_mask = char_pass & (self.remembered_trap_glyphs == 0)
-        self._passable_dirty = False
+            self._passable_mask[...] = pm
+            self._safe_passable_mask[...] = spm
+            self._passable_dirty = False
 
     @property
     def passable_mask(self) -> np.ndarray:
-        """Returns read-only view of known walkable tiles (use `copy_passable_mask()` to mutate)."""
-        if (
-            self._passable_dirty
-            or self._passable_mask.shape != self.remembered_chars.shape
-        ):
-            self._recompute_passability()
-        v = self._passable_mask.view()
-        v.setflags(write=False)
-        return v
+        self._recompute_passability()
+        return _readonly_view(self._passable_mask)
 
     def copy_passable_mask(self) -> np.ndarray:
-        """Returns a mutable copy of `passable_mask`."""
         return self.passable_mask.copy()
 
     @property
     def safe_passable_mask(self) -> np.ndarray:
-        """Returns read-only view of known walkable tiles excluding remembered traps and terrain hazards."""
-        if (
-            self._passable_dirty
-            or self._safe_passable_mask.shape != self.remembered_chars.shape
-        ):
-            self._recompute_passability()
-        v = self._safe_passable_mask.view()
-        v.setflags(write=False)
-        return v
+        self._recompute_passability()
+        return _readonly_view(self._safe_passable_mask)
 
     def copy_safe_passable_mask(self) -> np.ndarray:
-        """Returns a mutable copy of `safe_passable_mask`."""
         return self.safe_passable_mask.copy()
 
     def ensure_shape(self, min_h: int, min_w: int) -> None:
-        """Dynamically resizes spatial grids if coordinates exceed initial bounds."""
+        if min_h <= 0 or min_w <= 0:
+            return
         cur_h, cur_w = self.visited.shape
-        if cur_h < min_h or cur_w < min_w:
-            new_h = max(cur_h, min_h)
-            new_w = max(cur_w, min_w)
+        if cur_h >= min_h and cur_w >= min_w:
+            return
+        new_h = max(cur_h, int(min_h))
+        new_w = max(cur_w, int(min_w))
+        for attr in (
+            "visited",
+            "visit_count",
+            "remembered_chars",
+            "remembered_glyphs",
+            "remembered_colors",
+            "searched_counts",
+            "door_mask",
+            "remembered_obj_glyphs",
+            "remembered_trap_glyphs",
+            "_passable_mask",
+            "_safe_passable_mask",
+        ):
+            old = getattr(self, attr)
+            new_arr = np.zeros((new_h, new_w), dtype=old.dtype)
+            new_arr[:cur_h, :cur_w] = old
+            setattr(self, attr, new_arr)
+        self._passable_dirty = True
 
-            new_visited = np.zeros((new_h, new_w), dtype=np.bool_)
-            new_visited[:cur_h, :cur_w] = self.visited
-            self.visited = new_visited
 
-            new_visit_count = np.zeros((new_h, new_w), dtype=np.int32)
-            new_visit_count[:cur_h, :cur_w] = self.visit_count
-            self.visit_count = new_visit_count
-
-            new_remembered = np.zeros((new_h, new_w), dtype=np.uint8)
-            new_remembered[:cur_h, :cur_w] = self.remembered_chars
-            self.remembered_chars = new_remembered
-
-            new_rem_glyphs = np.zeros((new_h, new_w), dtype=np.int16)
-            rem_gh, rem_gw = self.remembered_glyphs.shape
-            new_rem_glyphs[: min(rem_gh, new_h), : min(rem_gw, new_w)] = (
-                self.remembered_glyphs[: min(rem_gh, new_h), : min(rem_gw, new_w)]
-            )
-            self.remembered_glyphs = new_rem_glyphs
-
-            new_rem_colors = np.zeros((new_h, new_w), dtype=np.uint8)
-            rem_ch, rem_cw = self.remembered_colors.shape
-            new_rem_colors[: min(rem_ch, new_h), : min(rem_cw, new_w)] = (
-                self.remembered_colors[: min(rem_ch, new_h), : min(rem_cw, new_w)]
-            )
-            self.remembered_colors = new_rem_colors
-
-            new_searched = np.zeros((new_h, new_w), dtype=np.int16)
-            new_searched[:cur_h, :cur_w] = self.searched_counts
-            self.searched_counts = new_searched
-
-            new_door_mask = np.zeros((new_h, new_w), dtype=np.bool_)
-            new_door_mask[:cur_h, :cur_w] = self.door_mask
-            self.door_mask = new_door_mask
-
-            new_obj_glyphs = np.zeros((new_h, new_w), dtype=np.int32)
-            new_obj_glyphs[:cur_h, :cur_w] = self.remembered_obj_glyphs
-            self.remembered_obj_glyphs = new_obj_glyphs
-
-            new_trap_glyphs = np.zeros((new_h, new_w), dtype=np.int32)
-            new_trap_glyphs[:cur_h, :cur_w] = self.remembered_trap_glyphs
-            self.remembered_trap_glyphs = new_trap_glyphs
-
-            self._passable_mask = np.zeros((new_h, new_w), dtype=np.bool_)
-            self._safe_passable_mask = np.zeros((new_h, new_w), dtype=np.bool_)
-            self._passable_dirty = True
+def _make_floor_with_shape(h: int, w: int) -> FloorMemory:
+    if h == CANONICAL_GRID_HEIGHT and w == CANONICAL_GRID_WIDTH:
+        return FloorMemory()
+    if h <= 0 or w <= 0:
+        return FloorMemory()
+    return FloorMemory(
+        visited=_alloc_grid(h, w, np.bool_),
+        visit_count=_alloc_grid(h, w, np.int32),
+        remembered_chars=_alloc_grid(h, w, np.uint8),
+        remembered_glyphs=_alloc_grid(h, w, np.int16),
+        remembered_colors=_alloc_grid(h, w, np.uint8),
+        searched_counts=_alloc_grid(h, w, np.int32),
+        door_mask=_alloc_grid(h, w, np.bool_),
+        remembered_obj_glyphs=_alloc_grid(h, w, np.int32),
+        remembered_trap_glyphs=_alloc_grid(h, w, np.int32),
+        _passable_mask=_alloc_grid(h, w, np.bool_),
+        _safe_passable_mask=_alloc_grid(h, w, np.bool_),
+    )
 
 
 class WorldMemory:
-    """
-    Zero-heuristic, deterministic spatial and episodic memory.
-    Maintained by NetHackHarness across steps and replays.
-    Tracks per-floor exploration grids, remembered static tiles,
-    locked door coordinates, position history, and inter-floor stair graph.
-    """
+    """Multi-floor spatial and episodic memory tracker across an episode."""
 
-    __slots__ = (
-        "floors",
-        "pos_history",
-        "current_floor_key",
-        "_cached_floor_key",
-        "_cached_floor",
-        "stair_graph",
-        "level_exits",
-        "kv",
-        "recent_messages",
-        "prev_turn",
-        "consecutive_stalls",
-        "last_action_zero_turn",
-        "_inv_sig",
-        "_inv_items_cache",
-    )
+    floors: dict[FloorKey, FloorMemory]
+    pos_history: collections.deque[FloorCoord]
+    current_floor_key: FloorKey
+    _cached_floor_key: FloorKey | None
+    _cached_floor: FloorMemory | None
+    stair_graph: dict[FloorCoord, FloorCoord]
+    level_exits: dict[FloorKey, dict[Coord, int]]
+    kv: dict[str, Any]
+    recent_messages: collections.deque[tuple[int, int, str]]
+    prev_turn: int
+    consecutive_stalls: int
+    last_action_zero_turn: bool
+    _inv_sig: tuple[bytes, bytes, bytes, bytes] | None
+    _inv_items_cache: tuple[Any, ...] | None
 
     def __init__(self) -> None:
-        self.floors: dict[tuple[int, int], FloorMemory] = {}
-        self.pos_history: collections.deque[tuple[int, int, int, int]] = (
-            collections.deque(maxlen=32)
-        )
-        self.current_floor_key: tuple[int, int] = (0, 1)
-        self._cached_floor_key: tuple[int, int] | None = None
-        self._cached_floor: FloorMemory | None = None
-        self.stair_graph: dict[
-            tuple[int, int, int, int], tuple[int, int, int, int]
-        ] = {}
-        self.level_exits: dict[tuple[int, int], dict[tuple[int, int], int]] = {}
-        self.kv: dict[str, Any] = {}
-        self.recent_messages: collections.deque[tuple[int, int, str]] = (
-            collections.deque(maxlen=25)
-        )
-        self.prev_turn: int = -1
-        self.consecutive_stalls: int = 0
-        self.last_action_zero_turn: bool = False
-        self._inv_sig: tuple[bytes, bytes, bytes, bytes] | None = None
-        self._inv_items_cache: tuple[Any, ...] | None = None
+        self.floors = {}
+        self.pos_history = collections.deque(maxlen=POS_HISTORY_MAXLEN)
+        self.current_floor_key = (0, 1)
+        self._cached_floor_key = None
+        self._cached_floor = None
+        self.stair_graph = {}
+        self.level_exits = {}
+        self.kv = {}
+        self.recent_messages = collections.deque(maxlen=RECENT_MESSAGES_MAXLEN)
+        self.prev_turn = -1
+        self.consecutive_stalls = 0
+        self.last_action_zero_turn = False
+        self._inv_sig = None
+        self._inv_items_cache = None
 
     def reset(self) -> None:
         self.floors.clear()
@@ -255,37 +261,32 @@ class WorldMemory:
         self.last_action_zero_turn = False
         self._inv_sig = None
         self._inv_items_cache = None
+        get_mem_aux(self).reset()
 
     def get_floor(
-        self, dnum: int, dlvl: int, shape: tuple[int, int] = (21, 79)
+        self,
+        dnum: int,
+        dlvl: int,
+        shape: tuple[int, int] = (CANONICAL_GRID_HEIGHT, CANONICAL_GRID_WIDTH),
     ) -> FloorMemory:
         key = (int(dnum), int(dlvl))
         floor = self.floors.get(key)
         if floor is None:
-            floor = FloorMemory(
-                visited=np.zeros(shape, dtype=np.bool_),
-                visit_count=np.zeros(shape, dtype=np.int32),
-                remembered_chars=np.zeros(shape, dtype=np.uint8),
-                remembered_glyphs=np.zeros(shape, dtype=np.int16),
-                remembered_colors=np.zeros(shape, dtype=np.uint8),
-                searched_counts=np.zeros(shape, dtype=np.int16),
-                door_mask=np.zeros(shape, dtype=np.bool_),
-                remembered_obj_glyphs=np.zeros(shape, dtype=np.int32),
-                remembered_trap_glyphs=np.zeros(shape, dtype=np.int32),
-            )
+            floor = _make_floor_with_shape(int(shape[0]), int(shape[1]))
             self.floors[key] = floor
         return floor
 
     @property
     def current_floor(self) -> FloorMemory:
-        cfk = self.current_floor_key
-        cf = self._cached_floor
-        if cf is not None and self._cached_floor_key == cfk:
-            return cf
-        cf = self.get_floor(cfk[0], cfk[1])
-        self._cached_floor_key = cfk
-        self._cached_floor = cf
-        return cf
+        if (
+            self._cached_floor is not None
+            and self._cached_floor_key == self.current_floor_key
+        ):
+            return self._cached_floor
+        floor = self.get_floor(*self.current_floor_key)
+        self._cached_floor_key = self.current_floor_key
+        self._cached_floor = floor
+        return floor
 
     @property
     def visited(self) -> np.ndarray:
@@ -326,8 +327,12 @@ class WorldMemory:
         return self.current_floor.copy_safe_passable_mask()
 
     @property
-    def locked_doors(self) -> set[tuple[int, int]]:
+    def locked_doors(self) -> set[Coord]:
         return self.current_floor.locked_doors
+
+    @property
+    def shop_tiles(self) -> set[Coord]:
+        return self.current_floor.shop_tiles
 
     @property
     def searched_counts(self) -> np.ndarray:
@@ -343,140 +348,36 @@ class WorldMemory:
 
     @property
     def is_oscillating(self) -> bool:
-        if len(self.pos_history) < 12:
+        if len(self.pos_history) < OSCILLATION_WINDOW:
             return False
-        recent = list(self.pos_history)[-12:]
-        f0 = (recent[0][0], recent[0][1])
-        if any((p[0], p[1]) != f0 for p in recent):
+        tail = list(self.pos_history)[-OSCILLATION_WINDOW:]
+        first_floor = (tail[0][0], tail[0][1])
+        if any((fc[0], fc[1]) != first_floor for fc in tail):
             return False
-        unique_tiles = {(p[2], p[3]) for p in recent}
-        return len(unique_tiles) <= 3
+        unique_tiles = {(fc[2], fc[3]) for fc in tail}
+        return len(unique_tiles) <= OSCILLATION_MAX_UNIQUE_TILES
 
-    def update(
+    def _update_grid_on_floor(
         self,
-        state: GameState,
-        action_name: str = "",
-        messages: list[str] | None = None,
+        floor: FloorMemory,
+        g_arr: np.ndarray,
+        c_arr: np.ndarray,
+        col_arr: np.ndarray,
+        sy: int,
+        sx: int,
+        is_on_down: bool,
+        use_rust: bool,
     ) -> None:
-        try:
-            dnum = int(state.dungeon_num)
-            dlvl = int(state.level_num)
-            sy = int(state.y)
-            sx = int(state.x)
-        except Exception:
-            return
+        gh, gw = g_arr.shape
+        fh, fw = floor.visited.shape
+        sdg = int(_STAIRS_DOWN_GLYPH) if _STAIRS_DOWN_GLYPH > 0 else None
 
-        # Track in-game turn advancement (zero-turn action awareness)
-        try:
-            curr_turn = int(state.turn)
-            step_cnt = state.step_count
-            if self.prev_turn >= 0 and curr_turn == self.prev_turn and step_cnt > 0:
-                self.consecutive_stalls += 1
-                self.last_action_zero_turn = True
-            else:
-                self.consecutive_stalls = 0
-                self.last_action_zero_turn = False
-            self.prev_turn = curr_turn
-        except Exception:
-            pass
-
-        gh, gw = 21, 79
-        if hasattr(state, "chars") and hasattr(state.chars, "shape"):
-            gh, gw = state.chars.shape
-        else:
-            st_map = getattr(state, "map", None)
-            if st_map is not None and hasattr(st_map, "shape"):
-                gh, gw = st_map.shape
-            else:
-                gh, gw = max(21, sy + 1), max(79, sx + 1)
-
-        self.current_floor_key = (dnum, dlvl)
-        floor = self.get_floor(dnum, dlvl, shape=(gh, gw))
-        self._cached_floor_key = self.current_floor_key
-        self._cached_floor = floor
-        floor.ensure_shape(gh, gw)
-
-        if 0 <= sy < floor.visited.shape[0] and 0 <= sx < floor.visited.shape[1]:
-            floor.visited[sy, sx] = True
-            floor.visit_count[sy, sx] += 1
-            self.pos_history.append((dnum, dlvl, sy, sx))
-
-        # Update searched counts if SEARCH was executed
-        if action_name and "search" in action_name.lower():
-            floor.searched_counts[
-                max(0, sy - 1) : min(floor.visited.shape[0], sy + 2),
-                max(0, sx - 1) : min(floor.visited.shape[1], sx + 2),
-            ] += 1
-
-        # Track inter-floor stair graph transitions only for legitimate stair/portal travel
-        # (never link trap door falls, pits, or level teleports as bidirectional stairs).
-        if len(self.pos_history) >= 2:
-            prev = self.pos_history[-2]
-            now = self.pos_history[-1]
-            if (prev[0], prev[1]) != (now[0], now[1]):
-                msg_join = " ".join(str(m or "").lower() for m in (messages or ()))
-                is_involuntary_drop = any(
-                    k in msg_join
-                    for k in (
-                        "trap door",
-                        "fall through",
-                        "fell through",
-                        "teleport",
-                        "hole",
-                    )
-                )
-                prev_exits = self.level_exits.get((prev[0], prev[1]), {})
-                used_known_exit = (prev[2], prev[3]) in prev_exits
-                if (not is_involuntary_drop) and (
-                    used_known_exit or abs(now[1] - prev[1]) <= 1
-                ):
-                    self.stair_graph[prev] = now
-                    self.stair_graph[now] = prev
-
-        turn_now = int(getattr(state, "turn", getattr(state, "step_count", 0)) or 0)
-        if messages:
-            for m in messages:
-                m_str = str(m or "").strip()
-                if m_str and (
-                    not self.recent_messages or self.recent_messages[-1][2] != m_str
-                ):
-                    self.recent_messages.append((turn_now, int(dlvl), m_str))
-        elif hasattr(state, "message") and state.message:
-            msg_str = str(state.message).strip()
-            if msg_str:
-                self.recent_messages.append((turn_now, int(dlvl), msg_str))
-
-        # Update remembered terrain chars, glyphs, colors, doorway mask, objects, traps, and passability
-        try:
-            glyphs = state.glyphs
-            chars = state.chars
-            colors = getattr(state, "colors", None)
-            if not isinstance(colors, np.ndarray) or colors.shape != glyphs.shape:
-                colors = np.zeros(glyphs.shape, dtype=np.uint8)
-            elif colors.dtype != np.uint8 or not colors.flags.c_contiguous:
-                colors = np.ascontiguousarray(colors, dtype=np.uint8)
-            on_down = bool(getattr(state, "is_on_stairs_down", False))
-            if (
-                _HAS_RUST_FLOOR_MEM
-                and isinstance(glyphs, np.ndarray)
-                and isinstance(chars, np.ndarray)
-                and glyphs.dtype == np.int16
-                and chars.dtype == np.uint8
-                and glyphs.flags.c_contiguous
-                and chars.flags.c_contiguous
-            ):
-                if floor._passable_mask.shape != floor.remembered_chars.shape:
-                    floor._passable_mask = np.zeros_like(
-                        floor.remembered_chars, dtype=np.bool_
-                    )
-                if floor._safe_passable_mask.shape != floor.remembered_chars.shape:
-                    floor._safe_passable_mask = np.zeros_like(
-                        floor.remembered_chars, dtype=np.bool_
-                    )
+        if fh == gh and fw == gw:
+            if use_rust and lox_core is not None:
                 lox_core.fast_update_floor_memory(
-                    glyphs,
-                    chars,
-                    colors,
+                    g_arr,
+                    c_arr,
+                    col_arr,
                     _FLOOR_GLYPH_FLAGS_LUT,
                     floor.remembered_chars,
                     floor.remembered_glyphs,
@@ -486,137 +387,306 @@ class WorldMemory:
                     floor.remembered_trap_glyphs,
                     floor._passable_mask,
                     floor._safe_passable_mask,
-                    int(sy),
-                    int(sx),
-                    on_down,
-                    int(_STAIRS_DOWN_GLYPH),
+                    sy,
+                    sx,
+                    is_on_down,
+                    sdg,
                 )
-                floor._passable_dirty = False
             else:
-                is_cmap = _IS_CMAP_LUT[glyphs]
-
-                # 1. Update lossless remembered_chars, remembered_glyphs, and remembered_colors for cmap terrain
-                mask = is_cmap & (chars != 0) & (chars != ord(" "))
-                floor.remembered_chars[mask] = chars[mask]
-                if floor.remembered_glyphs.shape == glyphs.shape:
-                    floor.remembered_glyphs[is_cmap] = glyphs[is_cmap]
-                    floor.remembered_colors[is_cmap] = colors[is_cmap]
-
-                # 2. Update door_mask
-                doorway_mask = is_cmap & _IS_DOORWAY_GLYPH_LUT[glyphs]
-                floor.door_mask[doorway_mask] = True
-                floor.door_mask[is_cmap & (~_IS_DOORWAY_GLYPH_LUT[glyphs])] = False
-
-                # 3. For tiles with visible objects, monsters, or hero where remembered_chars == 0 or '+', mark as floor '.'
-                #    and clear stale closed-door or unseen stone glyphs so passability stays consistent with Rust.
-                h_curr, w_curr = floor.remembered_chars.shape
-                non_cmap_floor = _IS_OBJECT_LUT[glyphs] | _IS_MONSTER_LUT[glyphs]
-                uninit_or_closed = non_cmap_floor & (
-                    (floor.remembered_chars == 0) | (floor.remembered_chars == ord("+"))
+                update_floor_memory_python(
+                    g_arr,
+                    c_arr,
+                    col_arr,
+                    floor.remembered_chars,
+                    floor.remembered_glyphs,
+                    floor.remembered_colors,
+                    floor.door_mask,
+                    floor.remembered_obj_glyphs,
+                    floor.remembered_trap_glyphs,
+                    floor._passable_mask,
+                    floor._safe_passable_mask,
+                    sy,
+                    sx,
+                    is_on_down,
+                    sdg,
                 )
-                floor.remembered_chars[uninit_or_closed] = ord(".")
-                if floor.remembered_glyphs.shape == glyphs.shape:
-                    rg = floor.remembered_glyphs
-                    valid_rg = np.where((rg > 0) & (rg < _MAX_GLYPH), rg, 0)
-                    stale_rg = non_cmap_floor & (
-                        (rg == 2359) | _IS_CLOSED_DOOR_GLYPH_LUT[valid_rg]
-                    )
-                    rg[stale_rg] = 0
-                if 0 <= sy < h_curr and 0 <= sx < w_curr:
-                    if floor.remembered_chars[sy, sx] in (0, ord("+")):
-                        floor.remembered_chars[sy, sx] = ord(".")
-                    if floor.remembered_glyphs.shape == glyphs.shape:
-                        cur_rg = int(floor.remembered_glyphs[sy, sx])
-                        if cur_rg == 2359 or (
-                            0 <= cur_rg < _MAX_GLYPH
-                            and bool(_IS_CLOSED_DOOR_GLYPH_LUT[cur_rg])
-                        ):
-                            floor.remembered_glyphs[sy, sx] = 0
-                    if on_down:
-                        floor.remembered_chars[sy, sx] = ord(">")
-
-                # 4. Update remembered_obj_glyphs & remembered_trap_glyphs
-                floor.remembered_obj_glyphs[is_cmap] = 0
-                obj_mask = _IS_OBJECT_LUT[glyphs]
-                floor.remembered_obj_glyphs[obj_mask] = glyphs[obj_mask]
-
-                floor.remembered_trap_glyphs[is_cmap & (~_IS_TRAP_LUT[glyphs])] = 0
-                trap_mask = _IS_TRAP_LUT[glyphs]
-                floor.remembered_trap_glyphs[trap_mask] = glyphs[trap_mask]
-                floor._passable_dirty = True
-
-            # Record remembered exits (stairs/ladders/portals) for unvisited branch graph
-            if isinstance(glyphs, np.ndarray) and glyphs.ndim == 2:
-                if (
-                    _HAS_RUST_FLOOR_MEM
-                    and glyphs.dtype == np.int16
-                    and glyphs.flags.c_contiguous
-                ):
-                    exits_list = lox_core.fast_extract_exits(glyphs, _IS_EXIT_CMAP_LUT)
-                    if exits_list:
-                        f_exits = self.level_exits.setdefault((dnum, dlvl), {})
-                        for ey, ex, eg in exits_list:
-                            f_exits[(ey, ex)] = int(eg)
-                else:
-                    exit_ys, exit_xs = np.where(_IS_EXIT_CMAP_LUT[glyphs])
-                    if len(exit_ys) > 0:
-                        f_exits = self.level_exits.setdefault((dnum, dlvl), {})
-                        for ey, ex in zip(exit_ys.tolist(), exit_xs.tolist()):
-                            f_exits[(ey, ex)] = int(glyphs[ey, ex])
-                if on_down and 0 <= sy < glyphs.shape[0] and 0 <= sx < glyphs.shape[1]:
-                    f_exits = self.level_exits.setdefault((dnum, dlvl), {})
-                    f_exits.setdefault((sy, sx), int(glyphs[sy, sx]))
-        except Exception:
-            pass
-
-        # Update locked doors: prune opened/destroyed doors from memory if recorded by policy
-        try:
-            for dy_door, dx_door in list(floor.locked_doors):
-                if 0 <= dy_door < 21 and 0 <= dx_door < 79:
-                    c = state.chars[dy_door, dx_door]
-                    if c != 0 and c != ord(" ") and c != ord("+"):
-                        floor.locked_doors.discard((dy_door, dx_door))
-        except Exception:
-            pass
-
-        # Clear under-hero remembered object glyph when NLE reports tile cleared, eaten, or picked up
-        try:
-            msg_candidates = list(messages or ()) or (
-                [state.message] if getattr(state, "message", "") else []
+            clear_stale_occupied_glyphs(
+                g_arr,
+                floor.remembered_chars,
+                floor.remembered_glyphs,
+                floor.door_mask,
+                floor.remembered_trap_glyphs,
+                floor._passable_mask,
+                floor._safe_passable_mask,
+                sy,
+                sx,
+                is_on_down,
             )
-            if (
-                0 <= sy < floor.remembered_obj_glyphs.shape[0]
-                and 0 <= sx < floor.remembered_obj_glyphs.shape[1]
-                and floor.remembered_obj_glyphs[sy, sx] > 0
-                and msg_candidates
+            floor._passable_dirty = False
+            return
+
+        # Sub-buffer sync when floor already had larger dimensions in one/both axes
+        rc = np.ascontiguousarray(floor.remembered_chars[:gh, :gw], dtype=np.uint8)
+        rg = np.ascontiguousarray(floor.remembered_glyphs[:gh, :gw], dtype=np.int16)
+        rcol = np.ascontiguousarray(floor.remembered_colors[:gh, :gw], dtype=np.uint8)
+        dm = np.ascontiguousarray(floor.door_mask[:gh, :gw], dtype=np.bool_)
+        ro = np.ascontiguousarray(floor.remembered_obj_glyphs[:gh, :gw], dtype=np.int32)
+        rt = np.ascontiguousarray(
+            floor.remembered_trap_glyphs[:gh, :gw], dtype=np.int32
+        )
+        pm = np.ascontiguousarray(floor._passable_mask[:gh, :gw], dtype=np.bool_)
+        spm = np.ascontiguousarray(floor._safe_passable_mask[:gh, :gw], dtype=np.bool_)
+
+        if use_rust and lox_core is not None:
+            lox_core.fast_update_floor_memory(
+                g_arr,
+                c_arr,
+                col_arr,
+                _FLOOR_GLYPH_FLAGS_LUT,
+                rc,
+                rg,
+                rcol,
+                dm,
+                ro,
+                rt,
+                pm,
+                spm,
+                sy,
+                sx,
+                is_on_down,
+                sdg,
+            )
+        else:
+            update_floor_memory_python(
+                g_arr,
+                c_arr,
+                col_arr,
+                rc,
+                rg,
+                rcol,
+                dm,
+                ro,
+                rt,
+                pm,
+                spm,
+                sy,
+                sx,
+                is_on_down,
+                sdg,
+            )
+        clear_stale_occupied_glyphs(g_arr, rc, rg, dm, rt, pm, spm, sy, sx, is_on_down)
+        floor.remembered_chars[:gh, :gw] = rc
+        floor.remembered_glyphs[:gh, :gw] = rg
+        floor.remembered_colors[:gh, :gw] = rcol
+        floor.door_mask[:gh, :gw] = dm
+        floor.remembered_obj_glyphs[:gh, :gw] = ro
+        floor.remembered_trap_glyphs[:gh, :gw] = rt
+        floor._passable_mask[:gh, :gw] = pm
+        floor._safe_passable_mask[:gh, :gw] = spm
+        floor._passable_dirty = True
+
+    def update(
+        self,
+        state: Any,
+        action_name: str = "",
+        messages: list[str] | None = None,
+    ) -> None:
+        aux = get_mem_aux(self)
+        is_followup = aux.last_auto_state is state
+        aux.last_auto_state = None
+
+        dnum = _require_int_attr(state, "dungeon_num")
+        dlvl = _require_int_attr(state, "level_num")
+        sy = _require_int_attr(state, "y")
+        sx = _require_int_attr(state, "x")
+
+        chars_raw = getattr(state, "chars", None)
+        glyphs_raw = getattr(state, "glyphs", None)
+        colors_raw = getattr(state, "colors", None)
+
+        has_grids = chars_raw is not None and glyphs_raw is not None
+        g_arr: np.ndarray | None = None
+        c_arr: np.ndarray | None = None
+        col_arr: np.ndarray | None = None
+        if has_grids:
+            c_np = np.asarray(chars_raw)
+            g_np = np.asarray(glyphs_raw)
+            if c_np.ndim != 2 or g_np.ndim != 2 or c_np.shape != g_np.shape:
+                raise GridShapeError(
+                    f"WorldMemory.update() grid shape mismatch: chars={c_np.shape}, glyphs={g_np.shape}"
+                )
+            gh, gw = int(c_np.shape[0]), int(c_np.shape[1])
+            g_arr = np.ascontiguousarray(g_np, dtype=np.int16)
+            c_arr = np.ascontiguousarray(c_np, dtype=np.uint8)
+            if colors_raw is not None:
+                col_np = np.asarray(colors_raw)
+                if col_np.ndim != 2 or col_np.shape != (gh, gw):
+                    raise GridShapeError(
+                        f"WorldMemory.update() colors shape mismatch: {col_np.shape} != {(gh, gw)}"
+                    )
+                col_arr = np.ascontiguousarray(col_np, dtype=np.uint8)
+            else:
+                col_arr = np.zeros((gh, gw), dtype=np.uint8)
+        else:
+            gh, gw = 0, 0
+
+        fkey: FloorKey = (dnum, dlvl)
+        prev_pos = self.pos_history[-1] if self.pos_history else None
+        floor_shape = (
+            (gh, gw)
+            if (gh > 0 and gw > 0)
+            else (
+                CANONICAL_GRID_HEIGHT,
+                CANONICAL_GRID_WIDTH,
+            )
+        )
+        floor = self.get_floor(dnum, dlvl, shape=floor_shape)
+        self.current_floor_key = fkey
+        self._cached_floor_key = fkey
+        self._cached_floor = floor
+        if gh > 0 and gw > 0:
+            floor.ensure_shape(gh, gw)
+
+        raw_turn = getattr(state, "turn", None)
+        if raw_turn is not None and not isinstance(raw_turn, bool):
+            curr_turn = int(raw_turn)
+        else:
+            curr_turn = self.prev_turn
+
+        if not is_followup:
+            if self.prev_turn >= 0 and curr_turn >= 0:
+                aux.last_turn_delta = curr_turn - self.prev_turn
+                if curr_turn == self.prev_turn:
+                    self.last_action_zero_turn = True
+                    self.consecutive_stalls += 1
+                else:
+                    self.last_action_zero_turn = False
+                    self.consecutive_stalls = 0
+            else:
+                aux.last_turn_delta = 0
+                self.last_action_zero_turn = False
+                self.consecutive_stalls = 0
+            self.prev_turn = curr_turn
+
+        if messages is not None:
+            if is_followup and aux.auto_msgs_added > 0:
+                for _ in range(min(aux.auto_msgs_added, len(self.recent_messages))):
+                    self.recent_messages.pop()
+                aux.auto_msgs_added = 0
+            msg_list = [str(m) for m in messages if str(m)]
+        elif not is_followup:
+            raw_msg = getattr(state, "message", None)
+            msg_s = str(raw_msg) if raw_msg is not None else ""
+            msg_list = [msg_s] if msg_s else []
+        else:
+            raw_msg = getattr(state, "message", None)
+            msg_s = str(raw_msg) if raw_msg is not None else ""
+            msg_list = [msg_s] if msg_s else []
+
+        if not is_followup or messages is not None:
+            for m in msg_list:
+                self.recent_messages.append((curr_turn, dlvl, m))
+
+        joined_msgs = " | ".join(msg_list).lower()
+
+        # Stair graph linking with involuntary-drop protection
+        is_involuntary = any(kw in joined_msgs for kw in INVOLUNTARY_DROP_KEYWORDS)
+        if is_followup:
+            if is_involuntary and aux.auto_stair_edge is not None:
+                src_fc, dst_fc = aux.auto_stair_edge
+                if self.stair_graph.get(src_fc) == dst_fc:
+                    del self.stair_graph[src_fc]
+                if self.stair_graph.get(dst_fc) == src_fc:
+                    del self.stair_graph[dst_fc]
+                aux.auto_stair_edge = None
+        elif prev_pos is not None and (prev_pos[0], prev_pos[1]) != fkey:
+            prev_dnum, prev_dlvl, prev_y, prev_x = prev_pos
+            prev_exits = self.level_exits.get((prev_dnum, prev_dlvl), {})
+            valid_transition = (not is_involuntary) and (
+                ((prev_y, prev_x) in prev_exits) or (abs(dlvl - prev_dlvl) <= 1)
+            )
+            if valid_transition:
+                src_fc = (prev_dnum, prev_dlvl, prev_y, prev_x)
+                dst_fc = (dnum, dlvl, sy, sx)
+                self.stair_graph[src_fc] = dst_fc
+                self.stair_graph[dst_fc] = src_fc
+                aux.auto_stair_edge = (src_fc, dst_fc)
+            else:
+                aux.auto_stair_edge = None
+        else:
+            aux.auto_stair_edge = None
+
+        fh_eff, fw_eff = floor.visited.shape
+        bound_h = gh if (gh > 0 and gw > 0) else fh_eff
+        bound_w = gw if (gh > 0 and gw > 0) else fw_eff
+
+        if not is_followup:
+            if (gh > 0 and gw > 0 or not has_grids) and (
+                0 <= sy < bound_h and 0 <= sx < bound_w
             ):
-                msg_raw = " | ".join(str(m or "") for m in msg_candidates)
-                msg_join = msg_raw.lower()
-                has_remaining_here = any(
-                    p in msg_join
-                    for p in ("you see here", "objects here:", "things that are here:")
-                )
-                cleared_msg = (
-                    any(
-                        p in msg_join
-                        for p in (
-                            "you see no objects here",
-                            "there is nothing here",
-                            "you finish eating",
-                            "you stop eating",
-                            "you pick up",
-                            "gold piece",
-                        )
-                    )
-                    or bool(_RE_PICKUP_MSG.search(msg_raw))
-                    or (
-                        action_name.upper() == "PICKUP"
-                        and "can't carry" not in msg_join
-                        and "cannot carry" not in msg_join
-                        and "too heavy" not in msg_join
-                    )
-                )
-                if cleared_msg and not has_remaining_here:
+                floor.visited[sy, sx] = True
+                floor.visit_count[sy, sx] += 1
+            self.pos_history.append((dnum, dlvl, sy, sx))
+
+        if action_name == "SEARCH" and bound_h > 0 and bound_w > 0:
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    ny, nx = sy + dy, sx + dx
+                    if 0 <= ny < bound_h and 0 <= nx < bound_w:
+                        floor.searched_counts[ny, nx] += 1
+
+        if (
+            gh > 0
+            and gw > 0
+            and g_arr is not None
+            and c_arr is not None
+            and col_arr is not None
+        ):
+            if floor.locked_doors:
+                floor.locked_doors = {
+                    (dy, dx)
+                    for (dy, dx) in floor.locked_doors
+                    if 0 <= dy < gh and 0 <= dx < gw
+                }
+
+            is_on_down = bool(getattr(state, "is_on_stairs_down", False))
+            use_rust = bool(_HAS_RUST_FLOOR_MEM and lox_core is not None)
+            self._update_grid_on_floor(
+                floor, g_arr, c_arr, col_arr, sy, sx, is_on_down, use_rust
+            )
+
+            exits_dict = self.level_exits.setdefault(fkey, {})
+            if use_rust and lox_core is not None:
+                exits = lox_core.fast_extract_exits(g_arr, _IS_EXIT_CMAP_LUT)
+            else:
+                exits = extract_exits_python(g_arr)
+            for ey, ex, eg in exits:
+                exits_dict[(int(ey), int(ex))] = int(eg)
+            if is_on_down and _STAIRS_DOWN_GLYPH > 0 and 0 <= sy < gh and 0 <= sx < gw:
+                exits_dict[(sy, sx)] = int(_STAIRS_DOWN_GLYPH)
+
+            # Clear stale remembered_obj_glyphs when hero tile reports empty/picked-up
+            if (
+                0 <= sy < gh
+                and 0 <= sx < gw
+                and any(phrase in joined_msgs for phrase in _EMPTY_ROOM_CLEAR_PHRASES)
+            ):
+                cur_g = int(g_arr[sy, sx])
+                is_vis_obj = 0 <= cur_g < _MAX_GLYPH and bool(_IS_OBJECT_LUT[cur_g])
+                if not is_vis_obj:
                     floor.remembered_obj_glyphs[sy, sx] = 0
-        except Exception:
-            pass
+
+            # Flood-fill shop interior tiles on shop greeting / unpaid / sale messages
+            if joined_msgs and RE_SHOP_MSG.search(joined_msgs):
+                flood_fill_shop_tiles(
+                    floor.shop_tiles,
+                    floor.remembered_chars,
+                    floor.door_mask,
+                    sy,
+                    sx,
+                    gh,
+                    gw,
+                )
+
+
+__all__ = ["FloorMemory", "WorldMemory"]

@@ -42,6 +42,7 @@ from lox.engine.orchestrator import (
     OrchestratorConfig,
     materialize_policy,
 )
+from lox.engine.phase2_contracts import DEFAULT_MAX_POLICY_SLOC
 from lox.env.nethack.adapter import NetHackCheckpointAdapter
 from lox.lang.bundle import load_skills_dir
 from lox.lang.starter import build_clean_option_a_starter
@@ -217,7 +218,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--evalue-batch-size", type=int, default=16)
     p.add_argument("--evalue-max-n", type=int, default=512)
-    p.add_argument("--evalue-midcheck-n", type=int, default=256)
+    p.add_argument("--evalue-midcheck-n", type=int, default=128)
     p.add_argument("--evalue-alpha", type=float, default=0.10)
     p.add_argument("--evalue-beta", type=float, default=0.10)
     p.add_argument(
@@ -238,6 +239,39 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Trigger PURIFY after this many capability promotions.",
     )
     p.add_argument("--hot-stall-threshold", type=int, default=2)
+    p.add_argument(
+        "--max-cost-usd",
+        type=float,
+        default=None,
+        help="Optional cumulative campaign USD cost cap.",
+    )
+    p.add_argument(
+        "--max-wall-hours",
+        type=float,
+        default=None,
+        help="Optional cumulative campaign wall-clock limit in hours.",
+    )
+    p.add_argument(
+        "--async-frozen-benchmark",
+        action="store_true",
+        help="Run frozen benchmark asynchronously in a background thread.",
+    )
+    p.add_argument(
+        "--regression-floor",
+        action="store_true",
+        help="Enable append-only locked scenario/checkpoint regression floor (off by default to avoid blocking depth breakthroughs on prompt_torture edge cases).",
+    )
+    p.add_argument(
+        "--no-regression-floor",
+        action="store_true",
+        help="Deprecated compat flag (regression floor is already disabled by default unless --regression-floor is passed).",
+    )
+    p.add_argument(
+        "--max-policy-sloc",
+        type=int,
+        default=DEFAULT_MAX_POLICY_SLOC,
+        help="Per-file SLOC cap for policy.py once workspace exceeds modularity threshold.",
+    )
     return p.parse_args(argv)
 
 
@@ -379,6 +413,12 @@ def main(argv: list[str] | None = None) -> int:
         purify_interval=int(args.purify_interval),
         hot_stall_threshold=int(args.hot_stall_threshold),
         role=str(args.role),
+        max_policy_sloc=int(args.max_policy_sloc),
+        enable_regression_floor=bool(args.regression_floor)
+        and not bool(args.no_regression_floor),
+        async_frozen_benchmark=bool(args.async_frozen_benchmark),
+        max_cost_usd=args.max_cost_usd,
+        max_wall_hours=args.max_wall_hours,
     )
 
     start_gen = _resolve_start_gen(

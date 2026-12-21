@@ -1,0 +1,94 @@
+{
+  "algorithm": "sha256",
+  "amendments": [
+    {
+      "new_sha256": "056acd3bf69692a9936fca3fea833b03ecdba2551811edcb5dbe087ed5a9f099",
+      "old_sha256": "220b895833f519353c340317f093863a3bcbe8601eaf3530309fb28193501134",
+      "path": "SPEC.md",
+      "reason": "Human-approved amendments: clarify SPEC 5.4 Python overhead <= 25ms over raw C nh.step(); fix seed 182 unlit corridor step and shop_tiles mem isolation in ebt_gate; match float32 Dijkstra oracle precision in pbt_gate",
+      "timestamp": "2026-12-17T20:31:31Z"
+    },
+    {
+      "new_sha256": "d5c167807901229b7fd36368d73dfe0ea72f498f2fc5e9e61180d275849dc38a",
+      "old_sha256": "db7fd1aff4817aa22d51270aca98d2ec2a855d0428739f9edeb3bc00b44b049c",
+      "path": "tests/ebt_gate.py",
+      "reason": "Human-approved amendments: clarify SPEC 5.4 Python overhead <= 25ms over raw C nh.step(); fix seed 182 unlit corridor step and shop_tiles mem isolation in ebt_gate; match float32 Dijkstra oracle precision in pbt_gate",
+      "timestamp": "2026-12-17T20:31:31Z"
+    },
+    {
+      "new_sha256": "6792f2805528310996097f5276a4a92f20abcfefad391da63c4cf4b88f3b4738",
+      "old_sha256": "528becc6f097e0dcfff284d8a26017c1dacd7ae1a4f900020e99cb3211806795",
+      "path": "tests/pbt_gate.py",
+      "reason": "Human-approved amendments: clarify SPEC 5.4 Python overhead <= 25ms over raw C nh.step(); fix seed 182 unlit corridor step and shop_tiles mem isolation in ebt_gate; match float32 Dijkstra oracle precision in pbt_gate",
+      "timestamp": "2026-12-17T20:31:31Z"
+    }
+  ],
+  "files": {
+    "SPEC.md": {
+      "amended_at": "2026-12-17T20:31:31Z",
+      "label": "stage-0",
+      "locked_at": "2026-12-17T20:05:30Z",
+      "sha256": "056acd3bf69692a9936fca3fea833b03ecdba2551811edcb5dbe087ed5a9f099",
+      "size": 30970
+    },
+    "lox/env/contracts.py": {
+      "label": "stage-0",
+      "locked_at": "2026-12-17T20:05:30Z",
+      "sha256": "deb61e4661024264ab05e372023ed7ad2835d29abce9038ca3e0c965aed88f2f",
+      "size": 7855
+    },
+    "lox/env/grid_utils.pyi": {
+      "label": "stage-0",
+      "locked_at": "2026-12-17T20:05:30Z",
+      "sha256": "18ea268c89496a7ea22f722292a0ce4049c3d33209423da3236ff4433686580c",
+      "size": 1526
+    },
+    "lox/env/harness.pyi": {
+      "label": "stage-0",
+      "locked_at": "2026-12-17T20:05:30Z",
+      "sha256": "0d15b7c23b32faf292ea591c8420b392e536a0f4780489721949daa95f78ec93",
+      "size": 3189
+    },
+    "lox/env/memory.pyi": {
+      "label": "stage-0",
+      "locked_at": "2026-12-17T20:05:30Z",
+      "sha256": "082ee1a95e8b662850a441728ee6ef3335a83d039bfa520919cd5090b622312e",
+      "size": 3029
+    },
+    "lox/env/nethack/adapter.pyi": {
+      "label": "stage-0",
+      "locked_at": "2026-12-17T20:05:30Z",
+      "sha256": "e7cebf16f7ae85c9923a94081255f47143e8c0a5f3a93dca45f866c096f5c1c2",
+      "size": 2291
+    },
+    "lox/env/state.pyi": {
+      "label": "stage-0",
+      "locked_at": "2026-12-17T20:05:30Z",
+      "sha256": "3b1a9297266ff3a1e93f0cda649a94a1f646515ba2ff441540f018473e8e754d",
+      "size": 15026
+    },
+    "tests/ebt_gate.py": {
+      "amended_at": "2026-12-17T20:31:31Z",
+      "label": "append",
+      "locked_at": "2026-12-17T20:10:39Z",
+      "sha256": "d5c167807901229b7fd36368d73dfe0ea72f498f2fc5e9e61180d275849dc38a",
+      "size": 59106
+    },
+    "tests/hardened_gate.py": {
+      "label": "append",
+      "locked_at": "2026-12-17T20:37:28Z",
+      "sha256": "3bb160e9d41c06310a6adf9926cda95a6d44cdd30f7120f85e0f33785ec5465b",
+      "size": 26405
+    },
+    "tests/pbt_gate.py": {
+      "amended_at": "2026-12-17T20:31:31Z",
+      "label": "append",
+      "locked_at": "2026-12-17T20:10:39Z",
+      "sha256": "6792f2805528310996097f5276a4a92f20abcfefad391da63c4cf4b88f3b4738",
+      "size": 55438
+    }
+  },
+  "locked_at": "2026-12-17T20:05:30Z",
+  "updated_at": "2026-12-17T20:37:28Z",
+  "version": 1
+}

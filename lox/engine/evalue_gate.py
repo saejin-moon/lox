@@ -1,124 +1,112 @@
 """
-Anytime-Valid Betting E-Process Gate for LOX ("Hard Code Nothing").
+Anytime-Valid Sequential E-Value & Group-Sequential Outer Gate (`lox/engine/evalue_gate.py`).
 
-Implements an Online Newton Step (ONS) betting e-process (Waudby-Smith & Ramdas)
-over bounded paired seed payoffs:
-
-    g_i = clip((m_cand(s_i) - m_inc(s_i) + margin) / R, -1, 1)
-    W_t = prod_{i=1..t} (1 + lambda_i * g_i)
-
-Because lambda_i in [0, 0.5] is strictly F_{i-1}-predictable, W_t is a nonnegative
-supermartingale under H_0: E[g_i] <= 0. By Ville's inequality:
-
-    P_H0(exists t >= 1 : W_t >= 1 / alpha) <= alpha
-
-for ANY stopping time (arbitrary sequential peeking across mini-batches).
-
-STRICT OUTER-GATE BOUNDARY:
-`run_sequential_evalue_gate` accepts NO checkpoints or reference bank inputs and
-ALWAYS executes full single-pass, zero-rewind episodes on unseen seeds from step = 0.
+Strictly isolated from inner-loop checkpoints, reference banks, and dev seeds:
+evaluates candidate vs incumbent from `step = 0` on paired unseen seeds using
+either ONS betting e-processes (`ons`) or Bonferroni-adjusted Wallace group-sequential
+paired t-tests (`gs_t`) with single-barrier mixed-policy `evaluate_batch` and
+per-generation `incumbent_cache`.
 """
 
 from __future__ import annotations
 
+import inspect
 import math
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from statistics import NormalDist
-from typing import Any, Literal
+from typing import Any
 
-from lox.core.records import RunRecord
+from lox.core.records import RunRecord, compute_policy_hash
+from lox.engine.phase2_contracts import (
+    GateMethod,
+    GateMode,
+    GateStatus,
+    IncumbentCacheKey,
+)
 from lox.runner.pool import PersistentEvalPool
-from lox.ui.console import ui
-
-GateMode = Literal["CAPABILITY", "PURIFY"]
-GateMethod = Literal["gs_t", "ons"]
-GateStatus = Literal[
-    "PROMOTE",
-    "REJECT_FUTILITY",
-    "REJECT_MAX_N",
-    "REJECT_SAFETY",
-    "REJECT_PURIFY_LOC",
-]
-
-# ONS step size constant 2 / (2 - ln(3)) from Waudby-Smith & Ramdas (2024)
-_ONS_ETA: float = 2.0 / (2.0 - math.log(3.0))
-_STD_NORMAL = NormalDist(0.0, 1.0)
 
 
-def _count_sloc(source: str) -> int:
-    """Counts non-blank, non-comment source lines to guard PURIFY against comment-only edits."""
-    cnt = 0
-    for ln in (source or "").splitlines():
-        s = ln.strip()
-        if s and not s.startswith("#"):
-            cnt += 1
-    return cnt
+def _count_sloc(code: str) -> int:
+    return sum(
+        1
+        for ln in (code or "").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    )
 
 
 @dataclass(frozen=True)
 class PolicySnapshot:
-    """Immutable `(policy_code, skills)` bundle evaluated by the outer E-value gate."""
-
     policy_code: str
     skills: dict[str, str] = field(default_factory=dict)
 
     @property
     def total_loc(self) -> int:
-        total = len((self.policy_code or "").splitlines())
-        for src in (self.skills or {}).values():
-            total += len(str(src or "").splitlines())
-        return total
+        tot = len((self.policy_code or "").splitlines())
+        for src in self.skills.values():
+            tot += len((src or "").splitlines())
+        return tot
 
     @property
     def total_sloc(self) -> int:
-        total = _count_sloc(self.policy_code)
-        for src in (self.skills or {}).values():
-            total += _count_sloc(str(src or ""))
-        return total
+        tot = _count_sloc(self.policy_code)
+        for src in self.skills.values():
+            tot += _count_sloc(src)
+        return tot
+
+
+def _coerce_snapshot(obj: PolicySnapshot | tuple[str, dict[str, str]] | Any) -> PolicySnapshot:
+    if isinstance(obj, PolicySnapshot):
+        return obj
+    if isinstance(obj, tuple) and len(obj) == 2:
+        return PolicySnapshot(policy_code=str(obj[0] or ""), skills=dict(obj[1] or {}))
+    code = getattr(obj, "policy_code", None)
+    skills = getattr(obj, "skills", None)
+    if code is not None:
+        return PolicySnapshot(policy_code=str(code), skills=dict(skills or {}))
+    raise TypeError(f"Cannot coerce {type(obj).__name__} to PolicySnapshot.")
 
 
 class BettingEProcess:
     """
-    Single-sided ONS betting e-process testing H_0: E[g_i] <= 0 for g_i in [-1, 1].
-    Maintains log-wealth for numerical stability and strictly predictable lambda_i in [0, max_bet].
+    One-sided ONS betting test supermartingale for bounded payoffs g_i in [-1, 1]
+    under H0: E[g_i] <= 0. Enforces predictable lam in [0, max_bet].
     """
 
+    max_bet: float
+    lam: float
+    grad_sq_sum: float
+    log_wealth: float
+    steps: int
+
     def __init__(self, max_bet: float = 0.5) -> None:
-        self.max_bet = max(0.05, min(0.75, float(max_bet)))
-        self.lam: float = 0.0
-        self.grad_sq_sum: float = 1.0
-        self.log_wealth: float = 0.0
-        self.steps: int = 0
+        self.max_bet = max(0.01, min(0.95, float(max_bet)))
+        self.lam = 0.0
+        self.grad_sq_sum = 0.0
+        self.log_wealth = 0.0
+        self.steps = 0
 
     @property
     def wealth(self) -> float:
-        return math.exp(min(self.log_wealth, 700.0))
+        if self.log_wealth >= 700.0:
+            return math.exp(700.0)
+        return math.exp(self.log_wealth)
 
     def update(self, g_i: float) -> float:
-        """Updates wealth with payoff `g_i` in [-1, 1] using current predictable `self.lam`."""
         g = max(-1.0, min(1.0, float(g_i)))
-        factor = 1.0 + self.lam * g
-        if factor <= 1e-12:
-            self.log_wealth = -700.0
-            self.steps += 1
-            return self.wealth
-
+        factor = max(1e-12, 1.0 + self.lam * g)
         self.log_wealth += math.log(factor)
         self.steps += 1
-
-        # Strictly post-observation ONS update for NEXT step's predictable bet lambda_{i+1}
-        z = g / factor
-        self.grad_sq_sum += z * z
-        next_lam = self.lam + _ONS_ETA * (z / self.grad_sq_sum)
-        self.lam = max(0.0, min(self.max_bet, next_lam))
+        if g != 0.0:
+            grad = -g / factor
+            self.grad_sq_sum += grad * grad
+            eta = 2.0 / (2.0 - math.log(3.0))
+            step = eta * grad / (1.0 + self.grad_sq_sum)
+            self.lam = max(0.0, min(self.max_bet, self.lam - step))
         return self.wealth
 
 
 @dataclass(frozen=True)
 class EValueVerdict:
-    """Outcome of the sequential betting e-process outer gate."""
-
     status: GateStatus
     wealth: float
     reverse_wealth: float
@@ -147,192 +135,68 @@ def evaluate_eprocess_deltas(
     margin: float = 0.0,
     max_bet: float = 0.75,
 ) -> tuple[GateStatus, float, float, int]:
-    """
-    Pure statistical sequential e-process evaluator over paired deltas `d_i = m_cand - m_inc`.
-    When `scale_r is None` (default), uses an F_{i-1}-predictable adaptive scale
-    `R_i = max(adaptive_scale_floor, max_{j < i} |d_j + margin|)` calibrated over the
-    first `adaptive_warmup_pairs` pairs (strictly preserving Ville's-inequality validity).
-    Stops immediately on the first pair crossing `W_t >= 1/alpha` (`PROMOTE`) or
-    `W_t^rev >= 1/beta` (`REJECT_FUTILITY`). Returns `(status, wealth, reverse_wealth, n_used)`.
-    """
-    promote_thresh = 1.0 / max(1e-9, float(alpha))
-    futility_thresh = 1.0 / max(1e-9, float(beta))
-    fixed_r = max(1e-6, float(scale_r)) if scale_r is not None else None
-    running_r = max(1e-6, float(adaptive_scale_floor))
-    warmup_n = max(0, int(adaptive_warmup_pairs)) if fixed_r is None else 0
+    """Evaluates paired deltas sequentially via forward & reverse ONS betting e-processes."""
+    eff_alpha = max(1e-6, min(0.5, float(alpha)))
+    eff_beta = max(1e-6, min(0.5, float(beta)))
+    thresh_win = 1.0 / eff_alpha
+    thresh_fut = 1.0 / eff_beta
 
     fwd = BettingEProcess(max_bet=max_bet)
     rev = BettingEProcess(max_bet=max_bet)
+    default_r = max(3.0, float(adaptive_scale_floor))
+    prev_max_abs = 0.0
     n_used = 0
 
-    for d_raw in deltas:
-        shifted = float(d_raw) + float(margin)
+    for idx, raw_d in enumerate(deltas):
+        d = float(raw_d) + float(margin)
+        d_rev = -float(raw_d) - float(margin)
+        if scale_r is not None:
+            r_cur = max(1e-6, float(scale_r))
+        elif idx < int(adaptive_warmup_pairs):
+            r_cur = default_r
+        else:
+            r_cur = max(default_r, prev_max_abs)
+
+        g_fwd = max(-1.0, min(1.0, d / r_cur))
+        g_rev = max(-1.0, min(1.0, d_rev / r_cur))
+        w = fwd.update(g_fwd)
+        rw = rev.update(g_rev)
         n_used += 1
-        if n_used <= warmup_n:
-            running_r = max(running_r, abs(shifted))
-            continue
-        eff_r = fixed_r if fixed_r is not None else running_r
-        g_i = max(-1.0, min(1.0, shifted / eff_r))
-        w_fwd = fwd.update(g_i)
-        w_rev = rev.update(-g_i)
-        if fixed_r is None:
-            running_r = max(running_r, abs(shifted))
-        if w_fwd >= promote_thresh:
-            return ("PROMOTE", w_fwd, w_rev, n_used)
-        if w_rev >= futility_thresh:
-            return ("REJECT_FUTILITY", w_fwd, w_rev, n_used)
 
-    return ("REJECT_MAX_N", fwd.wealth, rev.wealth, n_used)
+        abs_d = abs(d)
+        if abs_d > prev_max_abs:
+            prev_max_abs = abs_d
+
+        if w >= thresh_win:
+            return "PROMOTE", w, rw, n_used
+        if rw >= thresh_fut:
+            return "REJECT_FUTILITY", w, rw, n_used
+
+    return "REJECT_MAX_N", fwd.wealth, rev.wealth, n_used
 
 
-def _resolve_gs_looks(
-    max_n: int, looks: Sequence[int] | None = None
-) -> tuple[int, ...]:
-    cap = max(1, int(max_n))
-    raw = (
-        [int(x) for x in looks if int(x) > 0]
-        if looks is not None
-        else [64, 128, 256, 512, 1024]
+def _wallace_one_sided_p(t_stat: float, df: int) -> float:
+    """Conservative Wallace (1959) Student-t upper-tail p-value bound."""
+    if df <= 0 or not math.isfinite(t_stat):
+        return 1.0
+    if t_stat <= 0.0:
+        return 0.5
+    nu = float(df)
+    z = ((8.0 * nu + 1.0) / (8.0 * nu + 3.0)) * math.sqrt(
+        nu * math.log1p((t_stat * t_stat) / nu)
     )
-    sched = sorted({x for x in raw if x < cap})
-    sched.append(cap)
-    return tuple(sched)
+    return 0.5 * math.erfc(z / math.sqrt(2.0))
 
 
-def _t_to_normal_z(t_stat: float, df: int) -> float:
-    """Wallace approximation mapping Student's t(df) tail closely to N(0, 1) z-score."""
-    if df <= 0:
-        return t_stat
-    if df >= 60:
-        return t_stat
-    # Conservative Student-t -> Normal equivalence prevents anti-conservative small-df tail error
-    val = (df - 0.5) * math.log1p((t_stat * t_stat) / max(1.0, float(df)))
-    return math.copysign(math.sqrt(max(0.0, val)), t_stat)
-
-
-def _evaluate_gs_t_checkpoint(
-    shifted_vals: Sequence[float],
-    *,
-    k_looks: int,
-    final_n: int,
-    alpha: float,
-    beta: float,
-    midcheck_n: int | None,
-    midcheck_min_t: float,
-) -> tuple[GateStatus | None, float, float, float, str]:
-    """
-    Evaluates one scheduled look of the scale-invariant Group-Sequential Paired t-Test.
-    Returns `(verdict_or_none, wealth_equiv, reverse_wealth_equiv, t_stat, note)`.
-    """
-    n = len(shifted_vals)
-    is_final = n >= final_n
-    a_clamped = max(1e-9, min(0.49, float(alpha)))
-    b_clamped = max(1e-9, min(0.49, float(beta)))
-    k_safe = max(1, int(k_looks))
-    z_crit = _STD_NORMAL.inv_cdf(1.0 - a_clamped / k_safe)
-    z_fut = _STD_NORMAL.inv_cdf(1.0 - b_clamped / k_safe)
-
-    m = sum(shifted_vals) / max(1, n)
-    var = (sum((x - m) ** 2 for x in shifted_vals) / (n - 1)) if n > 1 else 0.0
-    sd = math.sqrt(max(0.0, var))
-
-    if sd <= 1e-12:
-        if m > 1e-12:
-            if n >= min(16, final_n) or is_final:
-                return (
-                    "PROMOTE",
-                    1_000_000.0,
-                    0.0,
-                    999.0,
-                    f"Consistent positive gain mean={m:+.4f} (zero variance) at N={n}.",
-                )
-            return None, 1.0, 1.0, 999.0, ""
-        if m < -1e-12:
-            if n >= min(16, final_n) or is_final:
-                return (
-                    "REJECT_FUTILITY",
-                    0.0,
-                    1_000_000.0,
-                    -999.0,
-                    f"Consistent regression mean={m:+.4f} (zero variance) at N={n}.",
-                )
-            return None, 1.0, 1.0, -999.0, ""
-        if is_final:
-            return (
-                "REJECT_MAX_N",
-                1.0,
-                1.0,
-                0.0,
-                f"All {n} pairs tied at 0.0000.",
-            )
-        if (
-            midcheck_n is not None
-            and n >= int(midcheck_n)
-            and 0.0 < float(midcheck_min_t)
-        ):
-            return (
-                "REJECT_MAX_N",
-                1.0,
-                1.0,
-                0.0,
-                f"Stopped at midcheck N={n}/{final_n} (all pairs tied at 0.0000).",
-            )
-        return None, 1.0, 1.0, 0.0, ""
-
-    se = sd / math.sqrt(n)
-    t_stat = m / se
-    z_eq = _t_to_normal_z(t_stat, n - 1)
-    p_fwd = max(1e-12, 1.0 - _STD_NORMAL.cdf(z_eq))
-    p_rev = max(1e-12, _STD_NORMAL.cdf(z_eq))
-    w_fwd = min(1_000_000.0, 1.0 / (k_safe * p_fwd))
-    w_rev = min(1_000_000.0, 1.0 / (k_safe * p_rev))
-
-    if z_eq >= z_crit:
-        return (
-            "PROMOTE",
-            w_fwd,
-            w_rev,
-            t_stat,
-            f"GS-t crossed alpha={a_clamped:.3f} (t={t_stat:+.2f}, z_eq={z_eq:+.2f} >= {z_crit:.2f}, "
-            f"W_eq={w_fwd:.2f}, N={n}/{final_n}).",
-        )
-
-    fut_floor = min(final_n, max(32, min(96, final_n // 2)))
-    if n >= fut_floor and z_eq <= -z_fut:
-        return (
-            "REJECT_FUTILITY",
-            w_fwd,
-            w_rev,
-            t_stat,
-            f"GS-t futility bound crossed (t={t_stat:+.2f}, z_eq={z_eq:+.2f} <= -{z_fut:.2f}, "
-            f"W_rev={w_rev:.2f}, N={n}/{final_n}).",
-        )
-
-    if (
-        midcheck_n is not None
-        and not is_final
-        and n >= int(midcheck_n)
-        and t_stat < float(midcheck_min_t)
-    ):
-        return (
-            "REJECT_MAX_N",
-            w_fwd,
-            w_rev,
-            t_stat,
-            f"Stopped at midcheck N={n}/{final_n} (t={t_stat:+.2f} < {midcheck_min_t:.2f}, W_eq={w_fwd:.2f}).",
-        )
-
-    if is_final:
-        return (
-            "REJECT_MAX_N",
-            w_fwd,
-            w_rev,
-            t_stat,
-            f"Reached N={n}/{final_n} (t={t_stat:+.2f}, z_eq={z_eq:+.2f} < {z_crit:.2f}, "
-            f"W_eq={w_fwd:.2f}, mean={m:+.4f}).",
-        )
-
-    return None, w_fwd, w_rev, t_stat, ""
+def _default_gs_looks(max_n: int, midcheck_n: int | None) -> list[int]:
+    base = [32, 64, 128, 256, 384, 512]
+    looks = [x for x in base if x <= max_n]
+    if midcheck_n is not None and 16 <= int(midcheck_n) <= max_n and int(midcheck_n) not in looks:
+        looks.append(int(midcheck_n))
+    if max_n > 0 and max_n not in looks:
+        looks.append(max_n)
+    looks.sort()
+    return looks or ([max_n] if max_n > 0 else [])
 
 
 def evaluate_group_sequential_t(
@@ -347,82 +211,92 @@ def evaluate_group_sequential_t(
     midcheck_min_t: float = 0.50,
 ) -> tuple[GateStatus, float, float, int]:
     """
-    Pure scale-invariant Group-Sequential Paired t-Test across scheduled look horizons.
-    Normalizes by empirical paired standard deviation rather than worst-case max |d|,
-    preserving statistical power as outcome scales grow (e.g., deeper NetHack levels)
-    while bounding Type-I error <= `alpha` across all scheduled looks.
+    Scale-invariant Group-Sequential Paired t-Test using Bonferroni alpha/K across
+    scheduled looks + Wallace Student-t-to-Normal conservative bound, plus reverse
+    ONS futility e-process and optional midcheck early stopping.
     """
-    delta_list = [float(x) + float(margin) for x in deltas]
-    if not delta_list:
-        return ("REJECT_MAX_N", 1.0, 1.0, 0)
-    cap = int(max_n) if max_n is not None else len(delta_list)
-    cap = min(cap, len(delta_list))
-    sched = _resolve_gs_looks(cap, looks)
-    k_looks = len(sched)
+    delta_list = [float(d) for d in deltas]
+    n_total = len(delta_list) if max_n is None else min(len(delta_list), int(max_n))
+    if n_total <= 0:
+        return "REJECT_MAX_N", 0.0, 1.0, 0
 
-    last_w = 1.0
-    last_w_rev = 1.0
-    for look_n in sched:
-        verdict, w_fwd, w_rev, _t, _note = _evaluate_gs_t_checkpoint(
-            delta_list[:look_n],
-            k_looks=k_looks,
-            final_n=cap,
-            alpha=alpha,
-            beta=beta,
-            midcheck_n=midcheck_n,
-            midcheck_min_t=midcheck_min_t,
-        )
-        last_w, last_w_rev = w_fwd, w_rev
-        if verdict is not None:
-            return (verdict, w_fwd, w_rev, look_n)
-    return ("REJECT_MAX_N", last_w, last_w_rev, cap)
+    eff_alpha = max(1e-6, min(0.5, float(alpha)))
+    eff_beta = max(1e-6, min(0.5, float(beta)))
+    thresh_fut = 1.0 / eff_beta
 
+    if looks is not None:
+        sched = sorted({int(x) for x in looks if 2 <= int(x) <= n_total})
+        if not sched and n_total >= 2:
+            sched = [n_total]
+    else:
+        sched = _default_gs_looks(n_total, midcheck_n)
 
-def _coerce_policy(obj: Any) -> PolicySnapshot:
-    if isinstance(obj, PolicySnapshot):
-        return obj
-    if isinstance(obj, tuple) and len(obj) == 2:
-        return PolicySnapshot(policy_code=str(obj[0] or ""), skills=dict(obj[1] or {}))
-    if isinstance(obj, dict):
-        return PolicySnapshot(
-            policy_code=str(obj.get("policy_code") or ""),
-            skills=dict(obj.get("skills") or {}),
-        )
-    if hasattr(obj, "policy_code"):
-        return PolicySnapshot(
-            policy_code=str(getattr(obj, "policy_code") or ""),
-            skills=dict(getattr(obj, "skills", None) or {}),
-        )
-    raise TypeError(f"Unsupported policy representation: {type(obj).__name__}")
+    k_looks = max(1, len(sched))
+    alpha_per_look = eff_alpha / float(k_looks)
+    look_set = set(sched)
 
+    rev_proc = BettingEProcess(max_bet=0.75)
+    prev_max_abs = 0.0
+    mean_acc = 0.0
+    m2_acc = 0.0
+    t_stat = 0.0
+    p_val = 1.0
 
-def _aux_float(aux: Any, key: str, default: float) -> float:
-    if not isinstance(aux, dict):
-        return default
-    val = aux.get(key)
-    if val is None or isinstance(val, bool):
-        return default
-    try:
-        f = float(val)
-        return f if math.isfinite(f) else default
-    except (TypeError, ValueError):
-        return default
+    for idx in range(n_total):
+        n = idx + 1
+        x = delta_list[idx] + float(margin)
+        diff = x - mean_acc
+        mean_acc += diff / float(n)
+        m2_acc += diff * (x - mean_acc)
+
+        r_cur = 3.0 if idx < 16 else max(3.0, prev_max_abs)
+        rw = rev_proc.update(max(-1.0, min(1.0, -x / r_cur)))
+        if abs(x) > prev_max_abs:
+            prev_max_abs = abs(x)
+
+        if n >= 2:
+            var = m2_acc / float(n - 1)
+            se = math.sqrt(var / float(n)) if var > 0.0 else 0.0
+            if se > 1e-12:
+                t_stat = mean_acc / se
+            elif mean_acc > 1e-12:
+                t_stat = 100.0
+            elif mean_acc < -1e-12:
+                t_stat = -100.0
+            else:
+                t_stat = 0.0
+            p_val = _wallace_one_sided_p(t_stat, n - 1)
+
+        if rw >= thresh_fut and n >= 16:
+            return "REJECT_FUTILITY", t_stat, rw, n
+
+        if n in look_set and n >= 2:
+            if t_stat > 0.0 and p_val <= alpha_per_look:
+                return "PROMOTE", t_stat, p_val, n
+            if (
+                midcheck_n is not None
+                and n == int(midcheck_n)
+                and t_stat < float(midcheck_min_t)
+            ):
+                return "REJECT_MAX_N", t_stat, p_val, n
+
+    return "REJECT_MAX_N", t_stat, p_val, n_total
 
 
 def bounded_branch_survival_score(run: RunRecord) -> float:
-    """
-    Bounded sub-integer progression signal in `[0.0, 0.45]` used ONLY to break
-    exact `primary_metric` ties on paired seeds (`< 0.50` so it never overrides a
-    1-floor depth difference, and ignores raw `turns`/`steps` to prevent idling).
-    """
-    aux = run.aux_metrics
-    branches = max(0.0, _aux_float(aux, "dungeons_visited", 1.0) - 1.0)
-    xp_lvl = max(0.0, _aux_float(aux, "xp_level", 1.0) - 1.0)
-    score = max(0.0, _aux_float(aux, "score", 0.0))
-    b_branch = 0.06 * min(4.0, branches)
-    b_xp = 0.015 * min(10.0, xp_lvl)
-    b_score = 0.06 * min(1.0, math.log1p(score) / math.log1p(2500.0))
-    return min(0.45, b_branch + b_xp + b_score)
+    """Bounded tiebreaker in [0.0, 0.45] rewarding branch exploration, XP, and score (ignoring raw turns)."""
+    aux = run.aux_metrics or {}
+    raw_dungeons = aux.get("dungeons_visited")
+    dungeons = 1.0 if raw_dungeons is None else max(1.0, float(raw_dungeons))
+    raw_xp = aux.get("xp_level")
+    xp_lvl = 1.0 if raw_xp is None else max(1.0, float(raw_xp))
+    raw_score = aux.get("score")
+    score = 0.0 if raw_score is None else max(0.0, float(raw_score))
+
+    branch_part = min(0.20, 0.10 * max(0.0, dungeons - 1.0))
+    xp_part = min(0.15, 0.03 * max(0.0, xp_lvl - 1.0))
+    score_part = min(0.10, 0.10 * (math.log1p(score) / math.log1p(100_000.0)))
+    return min(0.45, round(branch_part + xp_part + score_part, 6))
 
 
 def paired_progress_delta(
@@ -431,26 +305,43 @@ def paired_progress_delta(
     *,
     use_tiebreaker: bool = True,
 ) -> tuple[float, float]:
-    """
-    Returns `(raw_depth_delta, effective_delta)`. When `use_tiebreaker=True` and paired
-    runs tie on `primary_metric`, breaks ties cleanly via `bounded_branch_survival_score`.
-    """
-    raw_d = float(cand.primary_metric) - float(inc.primary_metric)
-    if (not use_tiebreaker) or abs(raw_d) > 1e-9:
-        return raw_d, raw_d
-    return raw_d, bounded_branch_survival_score(cand) - bounded_branch_survival_score(
-        inc
-    )
+    """Returns `(raw_primary_delta, effective_delta)` with optional bounded tiebreaking on exact primary ties."""
+    raw_delta = float(cand.primary_metric) - float(inc.primary_metric)
+    if not use_tiebreaker or abs(raw_delta) > 1e-9:
+        return raw_delta, raw_delta
+    eff_delta = bounded_branch_survival_score(cand) - bounded_branch_survival_score(inc)
+    return raw_delta, eff_delta
 
 
-def _take_seeds(seed_iter: Iterator[int], count: int) -> list[int]:
-    out: list[int] = []
-    for _ in range(count):
-        try:
-            out.append(int(next(seed_iter)))
-        except StopIteration:
-            break
-    return out
+def _run_has_exception(r: RunRecord) -> bool:
+    if str(r.terminal_reason or "").lower() == "exception":
+        return True
+    exc_val = r.aux_metrics.get("policy_exceptions") if r.aux_metrics else None
+    return exc_val is not None and float(exc_val) > 0.0
+
+
+def _call_legacy_evaluate(
+    pool: Any,
+    snap: PolicySnapshot,
+    seeds: list[int],
+    *,
+    max_steps: int,
+    cohort_id: str,
+    store_replay_bytes: bool,
+    trace_calls: bool,
+) -> list[RunRecord]:
+    sig_params = inspect.signature(pool.evaluate).parameters
+    kwargs: dict[str, Any] = {
+        "policy_code": snap.policy_code,
+        "seeds": seeds,
+        "skills": dict(snap.skills),
+        "max_steps": max_steps,
+        "cohort_id": cohort_id,
+        "store_replay_bytes": store_replay_bytes,
+    }
+    if "trace_calls" in sig_params:
+        kwargs["trace_calls"] = trace_calls
+    return list(pool.evaluate(**kwargs))
 
 
 def run_sequential_evalue_gate(
@@ -476,32 +367,26 @@ def run_sequential_evalue_gate(
     min_purify_loc_reduction: float = 0.20,
     use_tiebreaker: bool = True,
     store_replay_bytes: bool = False,
+    incumbent_cache: dict[IncumbentCacheKey, RunRecord] | None = None,
+    trace_calls: bool = False,
 ) -> EValueVerdict:
     """
-    Anytime/Group-Sequential outer promotion gate on strictly unseen paired seeds.
-    Defaults to scale-invariant Group-Sequential Paired t-Test (`gs_t`), or runs
-    the bounded ONS betting e-process (`ons`) when selected or when `scale_r` is passed.
-    Always evaluates full single-pass, zero-rewind episodes from `step = 0`.
+    Runs the anytime-valid outer gate over strictly unseen paired seeds from `step = 0`.
+    Supports single-barrier mixed-policy `evaluate_batch` and `incumbent_cache`.
     """
-    eff_method: GateMethod = (
-        gate_method
-        if gate_method is not None
-        else ("ons" if scale_r is not None else "gs_t")
-    )
-    cand_pkg = _coerce_policy(candidate)
-    inc_pkg = _coerce_policy(incumbent)
+    cand_snap = _coerce_snapshot(candidate)
+    inc_snap = _coerce_snapshot(incumbent)
 
-    # In PURIFY mode, verify >= 20% LOC & SLOC compression BEFORE spending any outer rollouts
-    margin = 0.0
     if mode == "PURIFY":
-        inc_loc = max(1, inc_pkg.total_loc)
-        cand_loc = cand_pkg.total_loc
-        loc_reduction = 1.0 - (float(cand_loc) / float(inc_loc))
-        inc_sloc = max(1, inc_pkg.total_sloc)
-        cand_sloc = cand_pkg.total_sloc
-        sloc_reduction = 1.0 - (float(cand_sloc) / float(inc_sloc))
-        reduction = min(loc_reduction, sloc_reduction)
-        if reduction < float(min_purify_loc_reduction):
+        inc_sloc = inc_snap.total_sloc
+        cand_sloc = cand_snap.total_sloc
+        if inc_sloc > 0:
+            cut = (inc_sloc - cand_sloc) / float(inc_sloc)
+        elif inc_snap.total_loc > 0:
+            cut = (inc_snap.total_loc - cand_snap.total_loc) / float(inc_snap.total_loc)
+        else:
+            cut = 0.0
+        if cut < float(min_purify_loc_reduction):
             return EValueVerdict(
                 status="REJECT_PURIFY_LOC",
                 wealth=1.0,
@@ -516,226 +401,288 @@ def run_sequential_evalue_gate(
                 cand_exceptions=0,
                 inc_exceptions=0,
                 reason=(
-                    f"PURIFY LOC/SLOC reduction {reduction:.1%} < required "
-                    f"{min_purify_loc_reduction:.0%} (LOC {inc_loc}->{cand_loc}, SLOC {inc_sloc}->{cand_sloc})."
+                    f"PURIFY SLOC reduction {cut:.1%} < required {min_purify_loc_reduction:.1%} "
+                    f"({cand_sloc} vs {inc_sloc} SLOC)."
                 ),
             )
-        margin = max(0.0, float(non_inferiority_margin))
 
-    fixed_r = max(1e-6, float(scale_r)) if scale_r is not None else None
-    running_r = max(1e-6, float(adaptive_scale_floor))
-    warmup_n = max(0, int(adaptive_warmup_pairs)) if fixed_r is None else 0
-    promote_thresh = 1.0 / max(1e-9, float(alpha))
-    futility_thresh = 1.0 / max(1e-9, float(beta))
-    step_bs = max(1, int(batch_size))
-    cap_n = max(1, int(max_n))
+    eff_method: GateMethod = (
+        gate_method
+        if gate_method is not None
+        else ("ons" if scale_r is not None else "gs_t")
+    )
+    eff_margin = float(non_inferiority_margin) if mode == "PURIFY" else 0.0
+    cand_hash = compute_policy_hash(cand_snap.policy_code, cand_snap.skills)
+    inc_hash = compute_policy_hash(inc_snap.policy_code, inc_snap.skills)
+    eff_max_steps = int(max_steps)
+    eff_batch = max(1, int(batch_size))
+    eff_max_n = max(1, int(max_n))
 
-    fwd = BettingEProcess(max_bet=max_bet)
-    rev = BettingEProcess(max_bet=max_bet)
+    has_batch_eval = callable(getattr(harness_pool, "evaluate_batch", None))
     seed_iter = iter(unseen_seed_stream)
 
-    all_cand: list[RunRecord] = []
-    all_inc: list[RunRecord] = []
-    deltas: list[float] = []
-    shifted_deltas: list[float] = []
+    cand_runs: list[RunRecord] = []
+    inc_runs: list[RunRecord] = []
+    raw_deltas: list[float] = []
+    eff_deltas: list[float] = []
     wins = 0
     losses = 0
     ties = 0
-    tiebreak_wins = 0
-    tiebreak_losses = 0
-    cand_exc = 0
-    inc_exc = 0
+    cand_exc_total = 0
+    inc_exc_total = 0
+    tiebreak_used = False
 
-    gs_looks = _resolve_gs_looks(cap_n)
-    gs_k_looks = len(gs_looks)
-    gs_look_set = set(gs_looks)
-    final_wealth = 1.0
-    final_rev_wealth = 1.0
+    scheduled_looks = _default_gs_looks(eff_max_n, midcheck_n)
 
-    status: GateStatus = "REJECT_MAX_N"
-    reason = ""
-    stopped = False
-
-    batch_idx = 0
-    while len(deltas) < cap_n:
-        want = min(step_bs, cap_n - len(deltas))
-        batch_seeds = _take_seeds(seed_iter, want)
+    while len(cand_runs) < eff_max_n:
+        take_n = min(eff_batch, eff_max_n - len(cand_runs))
+        batch_seeds: list[int] = []
+        for _ in range(take_n):
+            try:
+                batch_seeds.append(int(next(seed_iter)))
+            except StopIteration:
+                break
         if not batch_seeds:
             break
-        batch_idx += 1
 
-        inc_batch = harness_pool.evaluate(
-            policy_code=inc_pkg.policy_code,
-            seeds=batch_seeds,
-            skills=inc_pkg.skills,
-            max_steps=int(max_steps),
-            cohort_id=f"egate_inc_b{batch_idx}",
-            store_replay_bytes=store_replay_bytes,
-        )
-        cand_batch = harness_pool.evaluate(
-            policy_code=cand_pkg.policy_code,
-            seeds=batch_seeds,
-            skills=cand_pkg.skills,
-            max_steps=int(max_steps),
-            cohort_id=f"egate_cand_b{batch_idx}",
-            store_replay_bytes=store_replay_bytes,
-        )
+        if incumbent_cache is not None:
+            inc_missing = [
+                s
+                for s in batch_seeds
+                if (inc_hash, s, eff_max_steps) not in incumbent_cache
+            ]
+        else:
+            inc_missing = list(batch_seeds)
 
-        inc_by_seed = {int(r.seed): r for r in inc_batch}
-        cand_by_seed = {int(r.seed): r for r in cand_batch}
-
-        stopped = False
-        for s in batch_seeds:
-            r_inc = inc_by_seed.get(s)
-            r_cand = cand_by_seed.get(s)
-            if r_inc is None or r_cand is None:
-                continue
-            all_inc.append(r_inc)
-            all_cand.append(r_cand)
-
-            c_e = int(r_cand.aux_metrics.get("policy_exceptions", 0.0))
-            if r_cand.terminal_reason == "exception" and c_e == 0:
-                c_e = 1
-            i_e = int(r_inc.aux_metrics.get("policy_exceptions", 0.0))
-            if r_inc.terminal_reason == "exception" and i_e == 0:
-                i_e = 1
-            cand_exc += c_e
-            inc_exc += i_e
-
-            d_i, eff_d_i = paired_progress_delta(
-                r_cand, r_inc, use_tiebreaker=bool(use_tiebreaker)
+        if has_batch_eval:
+            tasks: list[dict[str, Any]] = []
+            for s in inc_missing:
+                tasks.append(
+                    {
+                        "run_id": f"gate_inc_{inc_hash[:6]}_{s}",
+                        "seed": s,
+                        "max_steps": eff_max_steps,
+                        "policy_code": inc_snap.policy_code,
+                        "skills": dict(inc_snap.skills),
+                        "policy_hash": inc_hash,
+                        "store_replay_bytes": store_replay_bytes,
+                        "trace_calls": trace_calls,
+                    }
+                )
+            for s in batch_seeds:
+                tasks.append(
+                    {
+                        "run_id": f"gate_cand_{cand_hash[:6]}_{s}",
+                        "seed": s,
+                        "max_steps": eff_max_steps,
+                        "policy_code": cand_snap.policy_code,
+                        "skills": dict(cand_snap.skills),
+                        "policy_hash": cand_hash,
+                        "store_replay_bytes": store_replay_bytes,
+                        "trace_calls": trace_calls,
+                    }
+                )
+            batch_out = list(harness_pool.evaluate_batch(tasks))
+            new_inc = batch_out[: len(inc_missing)]
+            new_cand = batch_out[len(inc_missing) :]
+        else:
+            new_inc = (
+                _call_legacy_evaluate(
+                    harness_pool,
+                    inc_snap,
+                    inc_missing,
+                    max_steps=eff_max_steps,
+                    cohort_id="gate_inc",
+                    store_replay_bytes=store_replay_bytes,
+                    trace_calls=trace_calls,
+                )
+                if inc_missing
+                else []
             )
-            deltas.append(d_i)
-            shifted = eff_d_i + margin
-            shifted_deltas.append(shifted)
-            if d_i > 1e-9:
+            new_cand = _call_legacy_evaluate(
+                harness_pool,
+                cand_snap,
+                batch_seeds,
+                max_steps=eff_max_steps,
+                cohort_id="gate_cand",
+                store_replay_bytes=store_replay_bytes,
+                trace_calls=trace_calls,
+            )
+
+        inc_by_seed: dict[int, RunRecord] = {int(r.seed): r for r in new_inc}
+        if incumbent_cache is not None:
+            for r in new_inc:
+                incumbent_cache[(inc_hash, int(r.seed), eff_max_steps)] = r
+            for s in batch_seeds:
+                if s not in inc_by_seed:
+                    inc_by_seed[s] = incumbent_cache[(inc_hash, s, eff_max_steps)]
+
+        cand_by_seed: dict[int, RunRecord] = {int(r.seed): r for r in new_cand}
+
+        for s in batch_seeds:
+            c_r = cand_by_seed[s]
+            i_r = inc_by_seed[s]
+            cand_runs.append(c_r)
+            inc_runs.append(i_r)
+            if _run_has_exception(c_r):
+                cand_exc_total += 1
+            if _run_has_exception(i_r):
+                inc_exc_total += 1
+
+            raw_d, eff_d = paired_progress_delta(
+                c_r, i_r, use_tiebreaker=use_tiebreaker
+            )
+            raw_deltas.append(raw_d)
+            eff_deltas.append(eff_d)
+            if raw_d > 1e-9:
                 wins += 1
-            elif d_i < -1e-9:
+            elif raw_d < -1e-9:
                 losses += 1
             else:
                 ties += 1
-                if eff_d_i > 1e-9:
-                    tiebreak_wins += 1
-                elif eff_d_i < -1e-9:
-                    tiebreak_losses += 1
+                if abs(eff_d) > 1e-9:
+                    tiebreak_used = True
 
-            if cand_exc > 0:
-                status = "REJECT_SAFETY"
-                reason = f"Candidate raised {cand_exc} policy exception(s) on outer unseen seeds."
-                stopped = True
-                break
+        n_cur = len(cand_runs)
+        mean_raw = sum(raw_deltas) / float(max(1, n_cur))
+        cand_mean = sum(float(r.primary_metric) for r in cand_runs) / float(max(1, n_cur))
+        inc_mean = sum(float(r.primary_metric) for r in inc_runs) / float(max(1, n_cur))
 
-            if eff_method == "gs_t":
-                if len(deltas) in gs_look_set:
-                    gs_verdict, w_f, w_r, _t_s, gs_note = _evaluate_gs_t_checkpoint(
-                        shifted_deltas,
-                        k_looks=gs_k_looks,
-                        final_n=cap_n,
-                        alpha=alpha,
-                        beta=beta,
-                        midcheck_n=midcheck_n,
-                        midcheck_min_t=midcheck_min_t,
-                    )
-                    final_wealth, final_rev_wealth = w_f, w_r
-                    if gs_verdict is not None:
-                        status = gs_verdict
-                        reason = gs_note
-                        stopped = True
-                        break
-                    look_mean_d = sum(deltas) / len(deltas)
-                    look_idx = sorted(gs_look_set).index(len(deltas)) + 1
-                    ui.detail(
-                        f"look {look_idx}/{gs_k_looks} n={len(deltas)}/{cap_n} │ "
-                        f"d={ui.delta_str(look_mean_d)} │ {wins}W/{losses}L/{ties}T │ "
-                        f"W={w_f:.2f} (pending)"
-                    )
-                continue
+        if cand_exc_total > 0:
+            return EValueVerdict(
+                status="REJECT_SAFETY",
+                wealth=0.0,
+                reverse_wealth=1.0,
+                n_pairs=n_cur,
+                wins=wins,
+                losses=losses,
+                ties=ties,
+                mean_delta=mean_raw,
+                cand_mean_primary=cand_mean,
+                inc_mean_primary=inc_mean,
+                cand_exceptions=cand_exc_total,
+                inc_exceptions=inc_exc_total,
+                reason=f"Candidate raised {cand_exc_total} exception(s) on unseen seeds.",
+                cand_runs=cand_runs,
+                inc_runs=inc_runs,
+            )
 
-            if len(deltas) <= warmup_n:
-                running_r = max(running_r, abs(shifted))
-                continue
-
-            eff_r = fixed_r if fixed_r is not None else running_r
-            g_i = max(-1.0, min(1.0, shifted / eff_r))
-            w_fwd = fwd.update(g_i)
-            w_rev = rev.update(-g_i)
-            final_wealth, final_rev_wealth = w_fwd, w_rev
-            if fixed_r is None:
-                running_r = max(running_r, abs(shifted))
-
-            if w_fwd >= promote_thresh:
-                status = "PROMOTE"
-                reason = (
-                    f"E-process crossed promotion threshold W={w_fwd:.2f} >= {promote_thresh:.1f} "
-                    f"at N={len(deltas)} ({wins}W/{losses}L/{ties}T)."
+        if eff_method == "ons":
+            st, w, rw, n_used = evaluate_eprocess_deltas(
+                eff_deltas,
+                alpha=alpha,
+                beta=beta,
+                scale_r=scale_r,
+                adaptive_scale_floor=adaptive_scale_floor,
+                adaptive_warmup_pairs=adaptive_warmup_pairs,
+                margin=eff_margin,
+                max_bet=max_bet,
+            )
+            if st in ("PROMOTE", "REJECT_FUTILITY"):
+                tb_tag = " [tiebreak]" if tiebreak_used else ""
+                return EValueVerdict(
+                    status=st,
+                    wealth=w,
+                    reverse_wealth=rw,
+                    n_pairs=n_used,
+                    wins=wins,
+                    losses=losses,
+                    ties=ties,
+                    mean_delta=mean_raw,
+                    cand_mean_primary=cand_mean,
+                    inc_mean_primary=inc_mean,
+                    cand_exceptions=cand_exc_total,
+                    inc_exceptions=inc_exc_total,
+                    reason=f"ONS {st} at n={n_used} (W={w:.2f}, rW={rw:.2f}){tb_tag}",
+                    cand_runs=cand_runs[:n_used],
+                    inc_runs=inc_runs[:n_used],
                 )
-                stopped = True
-                break
-            if w_rev >= futility_thresh:
-                status = "REJECT_FUTILITY"
-                reason = (
-                    f"Reverse E-process crossed futility threshold W_rev={w_rev:.2f} >= {futility_thresh:.1f} "
-                    f"at N={len(deltas)} ({wins}W/{losses}L/{ties}T)."
+        else:
+            # Check group-sequential t only when we hit a scheduled look or futility
+            st, t_stat, p_or_rw, n_used = evaluate_group_sequential_t(
+                eff_deltas,
+                alpha=alpha,
+                beta=beta,
+                looks=scheduled_looks,
+                max_n=eff_max_n,
+                margin=eff_margin,
+                midcheck_n=midcheck_n,
+                midcheck_min_t=midcheck_min_t,
+            )
+            hit_midcheck = (
+                midcheck_n is not None
+                and n_cur >= int(midcheck_n)
+                and n_used == int(midcheck_n)
+                and st == "REJECT_MAX_N"
+            )
+            if st in ("PROMOTE", "REJECT_FUTILITY") or hit_midcheck:
+                tb_tag = " [tiebreak]" if tiebreak_used else ""
+                w_out = (1.0 / max(1e-9, p_or_rw)) if st == "PROMOTE" else 1.0
+                rw_out = p_or_rw if st == "REJECT_FUTILITY" else 1.0
+                return EValueVerdict(
+                    status=st,
+                    wealth=w_out,
+                    reverse_wealth=rw_out,
+                    n_pairs=n_used,
+                    wins=wins,
+                    losses=losses,
+                    ties=ties,
+                    mean_delta=mean_raw,
+                    cand_mean_primary=cand_mean,
+                    inc_mean_primary=inc_mean,
+                    cand_exceptions=cand_exc_total,
+                    inc_exceptions=inc_exc_total,
+                    reason=f"GS-t {st} at n={n_used} (t={t_stat:.2f}, p/rw={p_or_rw:.4f}){tb_tag}",
+                    cand_runs=cand_runs[:n_used],
+                    inc_runs=inc_runs[:n_used],
                 )
-                stopped = True
-                break
 
-        if stopped:
-            break
-
-    n_pairs = len(deltas)
-    if eff_method == "gs_t" and not stopped and n_pairs > 0:
-        gs_verdict, w_f, w_r, _t_s, gs_note = _evaluate_gs_t_checkpoint(
-            shifted_deltas,
-            k_looks=gs_k_looks,
-            final_n=n_pairs,
+    n_final = len(cand_runs)
+    mean_raw = sum(raw_deltas) / float(max(1, n_final))
+    cand_mean = sum(float(r.primary_metric) for r in cand_runs) / float(max(1, n_final))
+    inc_mean = sum(float(r.primary_metric) for r in inc_runs) / float(max(1, n_final))
+    if eff_method == "ons":
+        st, w, rw, _ = evaluate_eprocess_deltas(
+            eff_deltas,
             alpha=alpha,
             beta=beta,
-            midcheck_n=None,
+            scale_r=scale_r,
+            adaptive_scale_floor=adaptive_scale_floor,
+            adaptive_warmup_pairs=adaptive_warmup_pairs,
+            margin=eff_margin,
+            max_bet=max_bet,
+        )
+    else:
+        st, t_stat, p_or_rw, _ = evaluate_group_sequential_t(
+            eff_deltas,
+            alpha=alpha,
+            beta=beta,
+            looks=scheduled_looks,
+            max_n=eff_max_n,
+            margin=eff_margin,
+            midcheck_n=midcheck_n,
             midcheck_min_t=midcheck_min_t,
         )
-        final_wealth, final_rev_wealth = w_f, w_r
-        if gs_verdict is not None:
-            status = gs_verdict
-            reason = gs_note
+        w = (1.0 / max(1e-9, p_or_rw)) if st == "PROMOTE" else 1.0
+        rw = p_or_rw if st == "REJECT_FUTILITY" else 1.0
 
-    mean_d = (sum(deltas) / n_pairs) if n_pairs > 0 else 0.0
-    cand_mean = (
-        sum(r.primary_metric for r in all_cand) / len(all_cand) if all_cand else 0.0
-    )
-    inc_mean = sum(r.primary_metric for r in all_inc) / len(all_inc) if all_inc else 0.0
-    if not reason:
-        tb_note = (
-            f" (tiebreak {tiebreak_wins}W/{tiebreak_losses}L)"
-            if (tiebreak_wins or tiebreak_losses)
-            else ""
-        )
-        reason = (
-            f"Reached N={n_pairs}/{cap_n} without crossing promotion threshold "
-            f"(W={final_wealth:.2f} < {promote_thresh:.1f}, W_rev={final_rev_wealth:.2f}, "
-            f"{wins}W/{losses}L/{ties}T{tb_note}, mean_delta={mean_d:+.4f})."
-        )
-    elif tiebreak_wins or tiebreak_losses:
-        reason = (
-            f"{reason} [tiebreak {tiebreak_wins}W/{tiebreak_losses}L on depth ties]"
-        )
-
+    tb_tag = " [tiebreak]" if tiebreak_used else ""
     return EValueVerdict(
-        status=status,
-        wealth=round(final_wealth, 6),
-        reverse_wealth=round(final_rev_wealth, 6),
-        n_pairs=n_pairs,
+        status=st,
+        wealth=w,
+        reverse_wealth=rw,
+        n_pairs=n_final,
         wins=wins,
         losses=losses,
         ties=ties,
-        mean_delta=round(mean_d, 6),
-        cand_mean_primary=round(cand_mean, 6),
-        inc_mean_primary=round(inc_mean, 6),
-        cand_exceptions=cand_exc,
-        inc_exceptions=inc_exc,
-        reason=reason,
-        cand_runs=all_cand,
-        inc_runs=all_inc,
+        mean_delta=mean_raw,
+        cand_mean_primary=cand_mean,
+        inc_mean_primary=inc_mean,
+        cand_exceptions=cand_exc_total,
+        inc_exceptions=inc_exc_total,
+        reason=f"{eff_method.upper()} {st} at n={n_final}{tb_tag}",
+        cand_runs=cand_runs,
+        inc_runs=inc_runs,
     )
 
 
@@ -745,6 +692,7 @@ __all__ = [
     "GateMethod",
     "GateMode",
     "GateStatus",
+    "IncumbentCacheKey",
     "PolicySnapshot",
     "bounded_branch_survival_score",
     "evaluate_eprocess_deltas",

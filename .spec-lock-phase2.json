@@ -1,0 +1,92 @@
+{
+  "algorithm": "sha256",
+  "amendments": [
+    {
+      "new_sha256": "d35d98d19977d7992d87e40364f46709ea22d2356cca727794884e0cd4c4f8c3",
+      "old_sha256": "14d1b009d07b331fa1afd58ad63bd0df78db29c586910322d73c58a1e8582b11",
+      "path": "tests/ebt_gate_phase2.py",
+      "reason": "Human-approved test-generator fixes: exact tail_sloc=7 in _build_sloc_policy and use Action in _make_n_sloc_module skill body to avoid ruff F401",
+      "timestamp": "2026-12-17T21:13:43Z"
+    },
+    {
+      "new_sha256": "b56f5cb40197b2a9708cb3ba08d31fa0913ddfc6311c8f8ee04b2e75d9a0219f",
+      "old_sha256": "dc8433a066e4a76c1c3f8311df0a33e569bc6a01b7ceef7a89d4b06a80b26c80",
+      "path": "tests/pbt_gate_phase2.py",
+      "reason": "Human-approved test-generator fixes: exact tail_sloc=7 in _build_sloc_policy and use Action in _make_n_sloc_module skill body to avoid ruff F401",
+      "timestamp": "2026-12-17T21:13:43Z"
+    }
+  ],
+  "files": {
+    "SPEC_PHASE2.md": {
+      "label": "stage-0",
+      "locked_at": "2026-12-17T20:49:47Z",
+      "sha256": "04f1739734ee3f3c687e22f56e3412fae8e66494633b7175a3ad2f9494493e78",
+      "size": 28532
+    },
+    "lox/author/roles.pyi": {
+      "label": "stage-0",
+      "locked_at": "2026-12-17T20:49:47Z",
+      "sha256": "d0c1353c09d78821c3a8ec1ee0ad5922a32ddb80d502c7e6c27dd83d4fdd2bf1",
+      "size": 7318
+    },
+    "lox/engine/evalue_gate.pyi": {
+      "label": "stage-0",
+      "locked_at": "2026-12-17T20:49:47Z",
+      "sha256": "01838a6b7babc1ab7f5fb2250bfdff7d13ee2322d96773f285c7c800aa81a6a2",
+      "size": 3599
+    },
+    "lox/engine/orchestrator.pyi": {
+      "label": "stage-0",
+      "locked_at": "2026-12-17T20:49:47Z",
+      "sha256": "6c5b61cace1bf404eedb527bc194306728c1911ffc28b0660ec4d90297422505",
+      "size": 6611
+    },
+    "lox/engine/phase2_contracts.py": {
+      "label": "stage-0",
+      "locked_at": "2026-12-17T20:49:47Z",
+      "sha256": "c8e960e6f2d94ef7d58790910d0dabd720e6d5c6c1daf1e5c3e5982feb0b39d1",
+      "size": 7325
+    },
+    "lox/lang/compiler.pyi": {
+      "label": "stage-0",
+      "locked_at": "2026-12-17T20:49:47Z",
+      "sha256": "8cdae1e3affc549e7e884455b23ebdaee14fbb38c71b9d55755a939c0d66b5e7",
+      "size": 2038
+    },
+    "lox/lang/validate.pyi": {
+      "label": "stage-0",
+      "locked_at": "2026-12-17T20:49:47Z",
+      "sha256": "8c316a8d22c01bfe9d92d545ac1f58e6840c73b19fb98c2628baddbd3e503e6a",
+      "size": 1976
+    },
+    "lox/runner/pool.pyi": {
+      "label": "stage-0",
+      "locked_at": "2026-12-17T20:49:47Z",
+      "sha256": "63a34bc875fea249aeeeff9384b45ae0da8656c4411f217983b2358af9c077f7",
+      "size": 1732
+    },
+    "tests/ebt_gate_phase2.py": {
+      "amended_at": "2026-12-17T21:13:43Z",
+      "label": "append",
+      "locked_at": "2026-12-17T20:54:28Z",
+      "sha256": "d35d98d19977d7992d87e40364f46709ea22d2356cca727794884e0cd4c4f8c3",
+      "size": 78019
+    },
+    "tests/hardened_gate_phase2.py": {
+      "label": "append",
+      "locked_at": "2026-12-17T21:23:08Z",
+      "sha256": "c94b63e7f924b4b42236b314123362f65dfa82bf98319f85beeabc52113f86ab",
+      "size": 45652
+    },
+    "tests/pbt_gate_phase2.py": {
+      "amended_at": "2026-12-17T21:13:43Z",
+      "label": "append",
+      "locked_at": "2026-12-17T20:54:28Z",
+      "sha256": "b56f5cb40197b2a9708cb3ba08d31fa0913ddfc6311c8f8ee04b2e75d9a0219f",
+      "size": 58894
+    }
+  },
+  "locked_at": "2026-12-17T20:49:47Z",
+  "updated_at": "2026-12-17T21:23:08Z",
+  "version": 1
+}

@@ -276,6 +276,11 @@ def _run_branch_continuation(
                 terminal = f"policy_error:{type(exc).__name__}"
                 break
 
+            if runner.policy_exceptions > 0:
+                exc_str = runner.last_exception_msg or "policy_exception"
+                terminal = "exception"
+                break
+
             state, done, info = harness.step(act)
             survived += 1
             cont_offsets.append(len(harness.action_bytes))

@@ -1,89 +1,70 @@
-"""
-High-throughput 2D Grid Math & Pathfinding Utilities ("Hard Code Nothing").
-Zero game heuristics: pure numerical BFS distance transforms and A* delta extraction.
-Accelerated via native PyO3 Rust `lox_core` when available, with seamless Numba fallback.
-"""
+"""2D grid pathfinding facade dispatching to Rust `lox_core` with Numba/Python fallback."""
 
 from __future__ import annotations
 
+import logging
+import math
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 
+from lox.env._grid_numba import (
+    fallback_astar_next_step,
+    fallback_bfs_distance_grid,
+    fallback_multi_source_bfs_distance_grid,
+    fallback_weighted_dijkstra_grid,
+)
+from lox.env.contracts import (
+    MAX_PATH_GRID_DIM,
+    UNREACHABLE_FLOAT_DIST,
+    UNREACHABLE_INT_DIST,
+    Coord,
+    GridShapeError,
+    PathDelta,
+)
+
+_LOG = logging.getLogger(__name__)
+
 lox_core: Any = None
+HAS_RUST_CORE: bool = False
 try:
-    import lox_core as _lox_core_mod
+    import lox_core as _lox_core_mod  # type: ignore[import-not-found]
 
     lox_core = _lox_core_mod
     HAS_RUST_CORE = True
 except ImportError:
+    lox_core = None
     HAS_RUST_CORE = False
 
-_NUMBA_BFS_KERNEL: Any = None
-_NUMBA_ASTAR_KERNEL: Any = None
+
+def _validate_and_coerce_2d(
+    arr: np.ndarray, dtype: Any, name: str
+) -> tuple[np.ndarray, int, int]:
+    a = np.asarray(arr)
+    if a.ndim != 2:
+        raise GridShapeError(
+            f"{name} must be a 2D array, got {a.ndim}D shape={a.shape}"
+        )
+    h, w = int(a.shape[0]), int(a.shape[1])
+    if h > MAX_PATH_GRID_DIM or w > MAX_PATH_GRID_DIM:
+        raise GridShapeError(
+            f"{name} shape ({h}, {w}) exceeds MAX_PATH_GRID_DIM={MAX_PATH_GRID_DIM}"
+        )
+    return np.ascontiguousarray(a, dtype=dtype), h, w
 
 
-def _get_numba_bfs_kernel() -> Any:
-    global _NUMBA_BFS_KERNEL
-    if _NUMBA_BFS_KERNEL is None:
-        import numba
-
-        @numba.njit(cache=True)
-        def _numba_bfs_distance_grid(
-            passable: np.ndarray,
-            sy: int,
-            sx: int,
-            allow_diagonal: bool = True,
-            no_diag: np.ndarray | None = None,
-        ) -> np.ndarray:
-            """Computes shortest-path step distances from (sy, sx) using Numba JIT."""
-            h, w = passable.shape
-            dist = np.full((h, w), -1, dtype=np.int32)
-            if not (0 <= sy < h and 0 <= sx < w):
-                return dist
-            dist[sy, sx] = 0
-            qy = np.empty(h * w, dtype=np.int32)
-            qx = np.empty(h * w, dtype=np.int32)
-            head = 0
-            tail = 0
-            qy[tail] = sy
-            qx[tail] = sx
-            tail += 1
-
-            if allow_diagonal:
-                dys = (-1, 1, 0, 0, -1, -1, 1, 1)
-                dxs = (0, 0, -1, 1, -1, 1, -1, 1)
-                n_dirs = 8
-            else:
-                dys = (-1, 1, 0, 0, 0, 0, 0, 0)
-                dxs = (0, 0, -1, 1, 0, 0, 0, 0)
-                n_dirs = 4
-
-            while head < tail:
-                cy = qy[head]
-                cx = qx[head]
-                head += 1
-                cd = dist[cy, cx] + 1
-                for i in range(n_dirs):
-                    ny = cy + dys[i]
-                    nx = cx + dxs[i]
-                    if (
-                        0 <= ny < h
-                        and 0 <= nx < w
-                        and dist[ny, nx] == -1
-                        and passable[ny, nx]
-                    ):
-                        if i >= 4 and no_diag is not None:
-                            if no_diag[cy, cx] or no_diag[ny, nx]:
-                                continue
-                        dist[ny, nx] = cd
-                        qy[tail] = ny
-                        qx[tail] = nx
-                        tail += 1
-            return dist
-
-        _NUMBA_BFS_KERNEL = _numba_bfs_distance_grid
-    return _NUMBA_BFS_KERNEL
+def _validate_no_diag(
+    no_diag: np.ndarray | None, h: int, w: int, name: str
+) -> np.ndarray | None:
+    if no_diag is None:
+        return None
+    nd = np.asarray(no_diag)
+    if nd.ndim != 2 or nd.shape != (h, w):
+        raise GridShapeError(
+            f"no_diag shape {nd.shape} does not match {name} shape ({h}, {w})"
+        )
+    return np.ascontiguousarray(nd, dtype=np.bool_)
 
 
 def _numba_bfs_distance_grid(
@@ -93,139 +74,12 @@ def _numba_bfs_distance_grid(
     allow_diagonal: bool = True,
     no_diag: np.ndarray | None = None,
 ) -> np.ndarray:
-    return _get_numba_bfs_kernel()(passable, sy, sx, allow_diagonal, no_diag)
-
-
-def bfs_distance_grid(
-    passable: np.ndarray,
-    sy: int,
-    sx: int,
-    allow_diagonal: bool = True,
-    no_diag: np.ndarray | None = None,
-) -> np.ndarray:
-    """
-    Computes shortest-path step distances from (sy, sx) across any boolean `passable` 2D grid.
-    Unreachable tiles have distance -1.
-    Delegates to SIMD-optimized `lox_core` when available, falling back to Numba.
-    """
-    if HAS_RUST_CORE:
-        try:
-            # Ensure contiguous boolean array for PyO3 numpy (zero-copy when already bool & C-contiguous)
-            c_passable = (
-                passable
-                if isinstance(passable, np.ndarray)
-                and passable.dtype == np.bool_
-                and passable.flags.c_contiguous
-                else np.ascontiguousarray(passable, dtype=bool)
-            )
-            c_no_diag = (
-                (
-                    no_diag
-                    if isinstance(no_diag, np.ndarray)
-                    and no_diag.dtype == np.bool_
-                    and no_diag.flags.c_contiguous
-                    else np.ascontiguousarray(no_diag, dtype=bool)
-                )
-                if no_diag is not None
-                else None
-            )
-            return lox_core.fast_bfs_distance_grid(
-                c_passable, int(sy), int(sx), bool(allow_diagonal), c_no_diag
-            )
-        except ValueError:
-            raise
-        except Exception:
-            pass
-    return _numba_bfs_distance_grid(passable, sy, sx, allow_diagonal, no_diag)
-
-
-def _get_numba_astar_kernel() -> Any:
-    global _NUMBA_ASTAR_KERNEL
-    if _NUMBA_ASTAR_KERNEL is None:
-        import numba
-
-        @numba.njit(cache=True)
-        def _numba_astar_next_step_impl(
-            passable: np.ndarray,
-            sy: int,
-            sx: int,
-            ty: int,
-            tx: int,
-            allow_diagonal: bool = True,
-            no_diag: np.ndarray | None = None,
-        ) -> tuple[int, int]:
-            """Computes first step delta (dy, dx) using Numba JIT backwards BFS."""
-            if sy == ty and sx == tx:
-                return (0, 0)
-            h, w = passable.shape
-            if not (0 <= sy < h and 0 <= sx < w and 0 <= ty < h and 0 <= tx < w):
-                return (0, 0)
-
-            dist = np.full((h, w), -1, dtype=np.int32)
-            dist[ty, tx] = 0
-            qy = np.empty(h * w, dtype=np.int32)
-            qx = np.empty(h * w, dtype=np.int32)
-            head = 0
-            tail = 0
-            qy[tail] = ty
-            qx[tail] = tx
-            tail += 1
-
-            if allow_diagonal:
-                dys = (-1, 1, 0, 0, -1, -1, 1, 1)
-                dxs = (0, 0, -1, 1, -1, 1, -1, 1)
-                n_dirs = 8
-            else:
-                dys = (-1, 1, 0, 0, 0, 0, 0, 0)
-                dxs = (0, 0, -1, 1, 0, 0, 0, 0)
-                n_dirs = 4
-
-            while head < tail:
-                cy = qy[head]
-                cx = qx[head]
-                head += 1
-                if cy == sy and cx == sx:
-                    break
-                cd = dist[cy, cx] + 1
-                for i in range(n_dirs):
-                    ny = cy + dys[i]
-                    nx = cx + dxs[i]
-                    if 0 <= ny < h and 0 <= nx < w and dist[ny, nx] == -1:
-                        if i >= 4 and no_diag is not None:
-                            if no_diag[cy, cx] or no_diag[ny, nx]:
-                                continue
-                        if passable[ny, nx] or (ny == sy and nx == sx):
-                            dist[ny, nx] = cd
-                            qy[tail] = ny
-                            qx[tail] = nx
-                            tail += 1
-
-            start_d = dist[sy, sx]
-            if start_d <= 0:
-                return (0, 0)
-            best_d = start_d
-            best_dy = 0
-            best_dx = 0
-            for i in range(n_dirs):
-                ny = sy + dys[i]
-                nx = sx + dxs[i]
-                if (
-                    0 <= ny < h
-                    and 0 <= nx < w
-                    and dist[ny, nx] != -1
-                    and passable[ny, nx]
-                ):
-                    if i >= 4 and no_diag is not None:
-                        if no_diag[sy, sx] or no_diag[ny, nx]:
-                            continue
-                    if dist[ny, nx] < best_d:
-                        best_d = dist[ny, nx]
-                        best_dy = dys[i]
-                        best_dx = dxs[i]
-            return (best_dy, best_dx)
-
-        _NUMBA_ASTAR_KERNEL = _numba_astar_next_step_impl
-    return _NUMBA_ASTAR_KERNEL
+    """Numba single-source BFS fallback exported for differential parity tests."""
+    p, h, w = _validate_and_coerce_2d(passable, np.bool_, "passable")
+    nd = _validate_no_diag(no_diag, h, w, "passable")
+    return fallback_bfs_distance_grid(
+        p, sy, sx, allow_diagonal=allow_diagonal, no_diag=nd
+    )
 
 
 def _numba_astar_next_step(
@@ -236,8 +90,45 @@ def _numba_astar_next_step(
     tx: int,
     allow_diagonal: bool = True,
     no_diag: np.ndarray | None = None,
-) -> tuple[int, int]:
-    return _get_numba_astar_kernel()(passable, sy, sx, ty, tx, allow_diagonal, no_diag)
+) -> PathDelta:
+    """Numba A* next-step fallback exported for differential parity tests."""
+    p, h, w = _validate_and_coerce_2d(passable, np.bool_, "passable")
+    nd = _validate_no_diag(no_diag, h, w, "passable")
+    return fallback_astar_next_step(
+        p, sy, sx, ty, tx, allow_diagonal=allow_diagonal, no_diag=nd
+    )
+
+
+def bfs_distance_grid(
+    passable: np.ndarray,
+    sy: int,
+    sx: int,
+    allow_diagonal: bool = True,
+    no_diag: np.ndarray | None = None,
+) -> np.ndarray:
+    """Computes shortest-step BFS distance grid from `(sy, sx)` (`-1` if unreachable)."""
+    p, h, w = _validate_and_coerce_2d(passable, np.bool_, "passable")
+    nd = _validate_no_diag(no_diag, h, w, "passable")
+    if h == 0 or w == 0:
+        return np.full((h, w), UNREACHABLE_INT_DIST, dtype=np.int32)
+    sy_i, sx_i = int(sy), int(sx)
+    if not (0 <= sy_i < h and 0 <= sx_i < w) or not bool(p[sy_i, sx_i]):
+        return np.full((h, w), UNREACHABLE_INT_DIST, dtype=np.int32)
+    if HAS_RUST_CORE and lox_core is not None:
+        try:
+            return lox_core.fast_bfs_distance_grid(
+                p, sy_i, sx_i, bool(allow_diagonal), nd
+            )
+        except ImportError:
+            pass
+        except (ValueError, GridShapeError):
+            raise
+        except Exception as exc:
+            _LOG.warning("lox_core.fast_bfs_distance_grid failed: %s", exc)
+            raise
+    return fallback_bfs_distance_grid(
+        p, sy_i, sx_i, allow_diagonal=allow_diagonal, no_diag=nd
+    )
 
 
 def astar_next_step(
@@ -248,115 +139,70 @@ def astar_next_step(
     tx: int,
     allow_diagonal: bool = True,
     no_diag: np.ndarray | None = None,
-) -> tuple[int, int]:
-    """
-    Returns the first step delta `(dy, dx)` along the shortest path from `(sy, sx)` to `(ty, tx)`
-    on `passable`. Returns `(0, 0)` if already at target or unreachable.
-    Delegates to SIMD-optimized `lox_core` when available, falling back to Numba.
-    """
-    if HAS_RUST_CORE:
+) -> PathDelta:
+    """Returns optimal `(dy, dx)` first step from `(sy, sx)` toward `(ty, tx)` (or `(0, 0)`)."""
+    p, h, w = _validate_and_coerce_2d(passable, np.bool_, "passable")
+    nd = _validate_no_diag(no_diag, h, w, "passable")
+    if h == 0 or w == 0:
+        return (0, 0)
+    sy_i, sx_i, ty_i, tx_i = int(sy), int(sx), int(ty), int(tx)
+    if (
+        not (0 <= sy_i < h and 0 <= sx_i < w and 0 <= ty_i < h and 0 <= tx_i < w)
+        or (sy_i == ty_i and sx_i == tx_i)
+        or not bool(p[sy_i, sx_i])
+    ):
+        return (0, 0)
+    if HAS_RUST_CORE and lox_core is not None:
         try:
-            c_passable = (
-                passable
-                if isinstance(passable, np.ndarray)
-                and passable.dtype == np.bool_
-                and passable.flags.c_contiguous
-                else np.ascontiguousarray(passable, dtype=bool)
+            dy, dx = lox_core.fast_astar_next_step(
+                p, sy_i, sx_i, ty_i, tx_i, bool(allow_diagonal), nd
             )
-            c_no_diag = (
-                (
-                    no_diag
-                    if isinstance(no_diag, np.ndarray)
-                    and no_diag.dtype == np.bool_
-                    and no_diag.flags.c_contiguous
-                    else np.ascontiguousarray(no_diag, dtype=bool)
-                )
-                if no_diag is not None
-                else None
-            )
-            return lox_core.fast_astar_next_step(
-                c_passable,
-                int(sy),
-                int(sx),
-                int(ty),
-                int(tx),
-                bool(allow_diagonal),
-                c_no_diag,
-            )
-        except ValueError:
-            raise
-        except Exception:
+            return (int(dy), int(dx))
+        except ImportError:
             pass
-    return _numba_astar_next_step(passable, sy, sx, ty, tx, allow_diagonal, no_diag)
+        except (ValueError, GridShapeError):
+            raise
+        except Exception as exc:
+            _LOG.warning("lox_core.fast_astar_next_step failed: %s", exc)
+            raise
+    return fallback_astar_next_step(
+        p, sy_i, sx_i, ty_i, tx_i, allow_diagonal=allow_diagonal, no_diag=nd
+    )
 
 
 def multi_source_bfs_distance_grid(
     passable: np.ndarray,
-    sources: list[tuple[int, int]],
+    sources: Sequence[Coord],
     allow_diagonal: bool = True,
     no_diag: np.ndarray | None = None,
 ) -> np.ndarray:
-    """
-    Computes shortest step distance from ANY tile in `sources` across `passable`.
-    Uses Rust `lox_core` when available, with pure-Python BFS fallback.
-    """
-    if HAS_RUST_CORE and hasattr(lox_core, "fast_multi_source_bfs_distance_grid"):
-        c_passable = (
-            passable
-            if isinstance(passable, np.ndarray)
-            and passable.dtype == np.bool_
-            and passable.flags.c_contiguous
-            else np.ascontiguousarray(passable, dtype=bool)
-        )
-        c_no_diag = (
-            (
-                no_diag
-                if isinstance(no_diag, np.ndarray)
-                and no_diag.dtype == np.bool_
-                and no_diag.flags.c_contiguous
-                else np.ascontiguousarray(no_diag, dtype=bool)
+    """Computes multi-source BFS distance grid over passable starting coordinates."""
+    p, h, w = _validate_and_coerce_2d(passable, np.bool_, "passable")
+    nd = _validate_no_diag(no_diag, h, w, "passable")
+    if h == 0 or w == 0:
+        return np.full((h, w), UNREACHABLE_INT_DIST, dtype=np.int32)
+    valid_sources = [
+        (int(y), int(x))
+        for y, x in sources
+        if 0 <= int(y) < h and 0 <= int(x) < w and bool(p[int(y), int(x)])
+    ]
+    if not valid_sources:
+        return np.full((h, w), UNREACHABLE_INT_DIST, dtype=np.int32)
+    if HAS_RUST_CORE and lox_core is not None:
+        try:
+            return lox_core.fast_multi_source_bfs_distance_grid(
+                p, valid_sources, bool(allow_diagonal), nd
             )
-            if no_diag is not None
-            else None
-        )
-        src_pairs = [(int(y), int(x)) for y, x in sources]
-        return lox_core.fast_multi_source_bfs_distance_grid(
-            c_passable, src_pairs, bool(allow_diagonal), c_no_diag
-        )
-    h, w = passable.shape
-    dist = np.full((h, w), -1, dtype=np.int32)
-    from collections import deque
-
-    q: deque[tuple[int, int]] = deque()
-    for sy, sx in sources:
-        if 0 <= sy < h and 0 <= sx < w and dist[sy, sx] == -1:
-            dist[sy, sx] = 0
-            q.append((int(sy), int(sx)))
-    dirs = (
-        [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
-        if allow_diagonal
-        else [(-1, 0), (1, 0), (0, -1), (0, 1)]
+        except ImportError:
+            pass
+        except (ValueError, GridShapeError):
+            raise
+        except Exception as exc:
+            _LOG.warning("lox_core.fast_multi_source_bfs_distance_grid failed: %s", exc)
+            raise
+    return fallback_multi_source_bfs_distance_grid(
+        p, valid_sources, allow_diagonal=allow_diagonal, no_diag=nd
     )
-    while q:
-        cy, cx = q.popleft()
-        cd = int(dist[cy, cx]) + 1
-        for i, (dy, dx) in enumerate(dirs):
-            ny, nx = cy + dy, cx + dx
-            if (
-                0 <= ny < h
-                and 0 <= nx < w
-                and dist[ny, nx] == -1
-                and bool(passable[ny, nx])
-            ):
-                if (
-                    i >= 4
-                    and no_diag is not None
-                    and (no_diag[cy, cx] or no_diag[ny, nx])
-                ):
-                    continue
-                dist[ny, nx] = cd
-                q.append((ny, nx))
-    return dist
 
 
 def weighted_dijkstra_grid(
@@ -366,63 +212,41 @@ def weighted_dijkstra_grid(
     allow_diagonal: bool = True,
     no_diag: np.ndarray | None = None,
 ) -> np.ndarray:
-    """
-    Computes weighted shortest-path cost from `(sy, sx)` where `cost_grid <= 0`
-    or non-finite marks impassable tiles. Returns `float32` array (`-1.0` unreachable).
-    """
-    if HAS_RUST_CORE and hasattr(lox_core, "fast_weighted_dijkstra_grid"):
-        c_cost = (
-            cost_grid
-            if isinstance(cost_grid, np.ndarray)
-            and cost_grid.dtype == np.float32
-            and cost_grid.flags.c_contiguous
-            else np.ascontiguousarray(cost_grid, dtype=np.float32)
-        )
-        c_no_diag = (
-            (
-                no_diag
-                if isinstance(no_diag, np.ndarray)
-                and no_diag.dtype == np.bool_
-                and no_diag.flags.c_contiguous
-                else np.ascontiguousarray(no_diag, dtype=bool)
+    """Computes float32 weighted Dijkstra costs from `(sy, sx)` (`-1.0` if unreachable)."""
+    c, h, w = _validate_and_coerce_2d(cost_grid, np.float32, "cost_grid")
+    nd = _validate_no_diag(no_diag, h, w, "cost_grid")
+    if h == 0 or w == 0:
+        return np.full((h, w), UNREACHABLE_FLOAT_DIST, dtype=np.float32)
+    sy_i, sx_i = int(sy), int(sx)
+    if not (0 <= sy_i < h and 0 <= sx_i < w):
+        return np.full((h, w), UNREACHABLE_FLOAT_DIST, dtype=np.float32)
+    start_cost = float(c[sy_i, sx_i])
+    if not math.isfinite(start_cost) or start_cost <= 0.0:
+        return np.full((h, w), UNREACHABLE_FLOAT_DIST, dtype=np.float32)
+    if HAS_RUST_CORE and lox_core is not None:
+        try:
+            return lox_core.fast_weighted_dijkstra_grid(
+                c, sy_i, sx_i, bool(allow_diagonal), nd
             )
-            if no_diag is not None
-            else None
-        )
-        return lox_core.fast_weighted_dijkstra_grid(
-            c_cost, int(sy), int(sx), bool(allow_diagonal), c_no_diag
-        )
-    import heapq
-
-    h, w = cost_grid.shape
-    dist = np.full((h, w), -1.0, dtype=np.float32)
-    if not (0 <= sy < h and 0 <= sx < w):
-        return dist
-    dist[sy, sx] = 0.0
-    pq: list[tuple[float, int, int]] = [(0.0, int(sy), int(sx))]
-    dirs = (
-        [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
-        if allow_diagonal
-        else [(-1, 0), (1, 0), (0, -1), (0, 1)]
+        except ImportError:
+            pass
+        except (ValueError, GridShapeError):
+            raise
+        except Exception as exc:
+            _LOG.warning("lox_core.fast_weighted_dijkstra_grid failed: %s", exc)
+            raise
+    return fallback_weighted_dijkstra_grid(
+        c, sy_i, sx_i, allow_diagonal=allow_diagonal, no_diag=nd
     )
-    while pq:
-        cd, cy, cx = heapq.heappop(pq)
-        if cd > float(dist[cy, cx]):
-            continue
-        for i, (dy, dx) in enumerate(dirs):
-            ny, nx = cy + dy, cx + dx
-            if 0 <= ny < h and 0 <= nx < w:
-                sc = float(cost_grid[ny, nx])
-                if not np.isfinite(sc) or sc <= 0.0:
-                    continue
-                if (
-                    i >= 4
-                    and no_diag is not None
-                    and (no_diag[cy, cx] or no_diag[ny, nx])
-                ):
-                    continue
-                nd = cd + sc
-                if float(dist[ny, nx]) < 0.0 or nd < float(dist[ny, nx]):
-                    dist[ny, nx] = nd
-                    heapq.heappush(pq, (nd, ny, nx))
-    return dist
+
+
+__all__ = [
+    "HAS_RUST_CORE",
+    "_numba_astar_next_step",
+    "_numba_bfs_distance_grid",
+    "astar_next_step",
+    "bfs_distance_grid",
+    "lox_core",
+    "multi_source_bfs_distance_grid",
+    "weighted_dijkstra_grid",
+]

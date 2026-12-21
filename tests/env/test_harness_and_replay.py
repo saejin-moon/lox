@@ -465,3 +465,35 @@ def test_count_prompt_pager_and_death_cause_extraction():
             raise AssertionError("Expected fatal pray outcome")
     finally:
         h.close()
+
+
+def test_sequential_deaths_clear_record_and_prefer_xlogfile() -> None:
+    """Ensures persistent NLE `_vardir/record` is truncated per episode and `xlogfile` wins."""
+    from pathlib import Path
+
+    h = NetHackHarness(max_steps=60, allow_menu_linger=True)
+    try:
+        h.reset(seed=42)
+        vardir = Path(str(h.nh._vardir))
+        # Simulate a stale #1 high-score line from an earlier game in `_vardir/record`
+        (vardir / "record").write_text(
+            "3.6.6 999999 10 0 1 1 0 20261213 20261213 100001 Val-hum-fem-Law Hero,"
+            "killed by a floating eye while fainted.\n",
+            encoding="latin1",
+        )
+        # Resetting a new episode MUST truncate `record` and anchor `xlogfile` offset
+        h.reset(seed=99)
+        assert (vardir / "record").read_bytes() == b""
+
+        # Trigger real Episode 2 death via `#pray` wrath; cause must come from Episode 2's xlogfile
+        for _ in range(25):
+            _st, done, info = h.step(seq("#", "p", "r", "a", "y", "\r", "y"))
+            if done:
+                dc = str(info.get("death_cause") or "").lower()
+                assert "floating eye" not in dc
+                assert any(k in dc for k in ("tyr", "couatl", "lightning", "smitten"))
+                break
+        else:
+            raise AssertionError("Expected fatal Episode 2 outcome")
+    finally:
+        h.close()
