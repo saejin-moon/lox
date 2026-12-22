@@ -188,7 +188,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--generations", type=int, default=20, help="Number of generations.")
     p.add_argument("--max-inner-iters", type=int, default=6)
-    p.add_argument("--coder-turns", type=int, default=10)
+    p.add_argument("--coder-turns", type=int, default=14)
     p.add_argument("--plateau-patience", type=int, default=3)
     p.add_argument("--base-seeds", type=int, default=64)
     p.add_argument("--dev-seeds", type=int, default=64)

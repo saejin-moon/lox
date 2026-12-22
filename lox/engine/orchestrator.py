@@ -388,8 +388,10 @@ class Orchestrator:
 
     def _select_mode_and_track(self, gen_idx: int) -> tuple[GateMode, TrackKind]:
         _ = gen_idx
-        purify_due = self.archive.promotions_since_purify >= max(
-            1, int(self.config.purify_interval)
+        purify_due = (
+            self.archive.promotions_since_purify
+            >= max(1, int(self.config.purify_interval))
+            and float(self.archive.cold_trunk.primary_metric) > 1.5
         )
         if purify_due:
             return "PURIFY", "COLD"
@@ -705,14 +707,21 @@ class Orchestrator:
                 )
 
             # 5. Finalist Selection, Pre-Gate Cliff Stress Probe, and Sequential E-Value Outer Gate
-            top_ckpts = select_top_checkpoints(
-                inner_out.checkpoints,
-                k=cfg.top_checkpoints_k,
-                mode=mode,
-                incumbent_loc=self.archive.cold_trunk.total_loc,
-                incumbent_sloc=cold_snap.total_sloc,
-                min_purify_loc_reduction=cfg.purify_min_loc_reduction,
-            )
+            if (
+                track == "COLD"
+                and inner_exit_reason == "NO_OP"
+                and not any(c.contract_score.passed for c in inner_out.checkpoints)
+            ):
+                top_ckpts = []
+            else:
+                top_ckpts = select_top_checkpoints(
+                    inner_out.checkpoints,
+                    k=cfg.top_checkpoints_k,
+                    mode=mode,
+                    incumbent_loc=self.archive.cold_trunk.total_loc,
+                    incumbent_sloc=cold_snap.total_sloc,
+                    min_purify_loc_reduction=cfg.purify_min_loc_reduction,
+                )
 
             self._prune_incumbent_cache(cold_hash)
             promoted_ckpt: InnerCheckpoint | None = None

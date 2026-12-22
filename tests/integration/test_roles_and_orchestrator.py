@@ -3325,12 +3325,23 @@ def test_permissive_gate_allows_stepping_stones_and_blocks_catastrophic_drops() 
     ok, _ = evaluate_permissive_guard(_cohort(1.40), _cohort(1.40))
     assert ok is True
 
-    # Catastrophic collapse below excess-depth floor (1.0 + 0.5 * 0.4 = 1.2) fails
+    # Small 2-seed swing near 1.0 (1.02 vs 1.06) is NOT a catastrophic drop
+    ok, _ = evaluate_permissive_guard(_cohort(1.02), _cohort(1.06))
+    assert ok is True
+
+    # Exact 0W-0L tie with increased stall rate fails (blocks g09-style drift)
+    ok, msg = evaluate_permissive_guard(
+        _cohort(1.00, n=24, stalls=4), _cohort(1.00, n=24, stalls=0)
+    )
+    assert ok is False
+    assert "stall" in msg
+
+    # Catastrophic collapse below excess-depth floor (min(1.40-0.15, 1.0 + 0.5*0.4) = 1.2) fails
     ok, msg = evaluate_permissive_guard(_cohort(1.00), _cohort(1.40))
     assert ok is False
     assert "catastrophic drop" in msg
 
-    # Big zero_turn_stall spike (> +20%) fails even if depth holds
+    # Big zero_turn_stall spike (> +5%) fails even if depth holds
     ok, msg = evaluate_permissive_guard(
         _cohort(1.40, n=20, stalls=8), _cohort(1.40, n=20, stalls=2)
     )

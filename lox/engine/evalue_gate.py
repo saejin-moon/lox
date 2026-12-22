@@ -355,15 +355,19 @@ def evaluate_permissive_guard(
     inc_runs: Sequence[RunRecord],
     *,
     excess_keep_ratio: float = 0.50,
+    min_abs_drop: float = 0.15,
     max_drop_below_one: float = 0.25,
-    max_stall_increase: float = 0.20,
+    max_stall_increase: float = 0.05,
 ) -> tuple[bool, str]:
     """
     Fast non-catastrophic guard for `gate_method="permissive"`.
     Allows neutral or modest stepping-stone valleys while blocking:
     - Any candidate runtime exception
-    - Catastrophic depth drop relative to progress above Dlvl 1 (`1.0`)
-    - Large spikes in `zero_turn_stall` terminal rate
+    - Catastrophic depth drop relative to progress above Dlvl 1 (`1.0`), with a
+      minimum absolute noise margin (`min_abs_drop`) so small-sample 2-seed swings
+      near 1.0 are not falsely rejected
+    - Stall-rate increases above `max_stall_increase` (and any stall increase on
+      exact 0W-0L ties)
     """
     n = len(cand_runs)
     if n == 0 or len(inc_runs) == 0:
@@ -377,7 +381,10 @@ def evaluate_permissive_guard(
     inc_mean = sum(float(r.primary_metric) for r in inc_runs) / float(len(inc_runs))
     ratio = max(0.0, min(1.0, float(excess_keep_ratio)))
     if inc_mean > 1.0:
-        floor = 1.0 + ratio * (inc_mean - 1.0)
+        floor = min(
+            inc_mean - max(0.0, float(min_abs_drop)),
+            1.0 + ratio * (inc_mean - 1.0),
+        )
     else:
         floor = inc_mean - max(0.0, float(max_drop_below_one))
 
@@ -398,6 +405,23 @@ def evaluate_permissive_guard(
             False,
             f"stall spike ({cand_stall:.1%} vs inc {inc_stall:.1%}, max +{max_stall_increase:.0%})",
         )
+
+    if len(cand_runs) == len(inc_runs):
+        raw_wins = sum(
+            1
+            for c, inc in zip(cand_runs, inc_runs)
+            if float(c.primary_metric) > float(inc.primary_metric) + 1e-9
+        )
+        raw_losses = sum(
+            1
+            for c, inc in zip(cand_runs, inc_runs)
+            if float(c.primary_metric) < float(inc.primary_metric) - 1e-9
+        )
+        if raw_wins == 0 and raw_losses == 0 and cand_stall > inc_stall + 1e-9:
+            return (
+                False,
+                f"tie stall regression ({cand_stall:.1%} vs inc {inc_stall:.1%} on 0W-0L tie)",
+            )
 
     return (
         True,
