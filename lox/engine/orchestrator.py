@@ -150,6 +150,16 @@ def _sloc_reduction(
     return 1.0
 
 
+def _ckpt_has_exception(c: InnerCheckpoint) -> bool:
+    for r in c.dev_runs:
+        if str(r.terminal_reason).lower() == "exception":
+            return True
+        exc_raw = r.aux_metrics.get("policy_exceptions") if r.aux_metrics else None
+        if exc_raw is not None and float(exc_raw) > 0.0:
+            return True
+    return False
+
+
 def select_top_checkpoints(
     checkpoints: list[InnerCheckpoint],
     k: int = 2,
@@ -158,8 +168,16 @@ def select_top_checkpoints(
     incumbent_loc: int | None = None,
     incumbent_sloc: int | None = None,
     min_purify_loc_reduction: float = 0.20,
+    baseline_mean: float | None = None,
+    min_primary_bypass_delta: float = 0.05,
 ) -> list[InnerCheckpoint]:
-    """Selects top-k unique-hash checkpoints ranked by contract pass, score, and primary metric."""
+    """Selects top-k unique-hash checkpoints ranked by contract pass, score, and primary metric.
+
+    In `CAPABILITY` mode when `baseline_mean` is supplied, a checkpoint whose custom
+    contract returned `passed=False` may still reach the outer gate if it strictly
+    improves `mean_primary > baseline_mean + min_primary_bypass_delta` with zero
+    exceptions, preventing overly strict custom contracts from hiding real depth gains.
+    """
     if not checkpoints or int(k) <= 0:
         return []
 
@@ -171,13 +189,24 @@ def select_top_checkpoints(
             -int(c.iteration),
         )
 
+    def _eligible(c: InnerCheckpoint) -> bool:
+        if c.contract_score.passed:
+            return True
+        if mode == "CAPABILITY" and baseline_mean is not None:
+            return (
+                float(c.mean_primary)
+                > float(baseline_mean) + float(min_primary_bypass_delta)
+                and not _ckpt_has_exception(c)
+            )
+        return False
+
     best_by_hash: dict[str, InnerCheckpoint] = {}
     for ckpt in checkpoints:
         prev = best_by_hash.get(ckpt.policy_hash)
         if prev is None or _rank(ckpt) > _rank(prev):
             best_by_hash[ckpt.policy_hash] = ckpt
 
-    candidates = [c for c in best_by_hash.values() if c.contract_score.passed]
+    candidates = [c for c in best_by_hash.values() if _eligible(c)]
     if mode == "PURIFY" and (
         (incumbent_sloc is not None and incumbent_sloc > 0)
         or (incumbent_loc is not None and incumbent_loc > 0)
@@ -725,6 +754,7 @@ class Orchestrator:
                     incumbent_loc=self.archive.cold_trunk.total_loc,
                     incumbent_sloc=cold_snap.total_sloc,
                     min_purify_loc_reduction=cfg.purify_min_loc_reduction,
+                    baseline_mean=baseline_mean,
                 )
 
             self._prune_incumbent_cache(cold_hash)

@@ -540,8 +540,30 @@ def test_select_top_checkpoints_picks_peak_not_just_final() -> None:
         mean_primary=1.0,
     )
     top = select_top_checkpoints([c1, c2, c3], k=2)
-    # Failing checkpoints (c2, c3) are strictly excluded from outer-gate selection
+    # Without baseline_mean, failing checkpoints (c2, c3) are strictly excluded
     assert [c.policy_hash for c in top] == ["h1"]
+
+    # With baseline_mean in CAPABILITY mode, a strictly improved, exception-free
+    # checkpoint (c2: 5.5 > 1.4 + 0.05) bypasses an overly strict custom contract,
+    # while regressed c3 (1.0) and exception-bearing checkpoints remain blocked.
+    c4_exc = InnerCheckpoint(
+        iteration=4,
+        policy=PolicySnapshot(policy_code=POLICY_BETTER),
+        policy_hash="h4",
+        dev_runs=[
+            _make_run(
+                run_id="exc_bypass",
+                seed=1,
+                primary_metric=6.0,
+                steps=20,
+                terminal_reason="exception",
+            )
+        ],
+        contract_score=ContractScore(passed=False, score=0.5, details="has exc"),
+        mean_primary=6.0,
+    )
+    top_bypass = select_top_checkpoints([c1, c2, c3, c4_exc], k=2, baseline_mean=1.4)
+    assert [c.policy_hash for c in top_bypass] == ["h1", "h2"]
 
 
 # ---------------------------------------------------------------------------

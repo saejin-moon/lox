@@ -30,3 +30,6 @@ target/
 crates/**/target/
 
 temp/
+
+# Type stubs (typecheck directly against .py implementations)
+*.pyi
