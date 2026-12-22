@@ -729,9 +729,24 @@ class WorkspaceTools:
         text = target.read_text(encoding="utf-8")
         count = text.count(old_str)
         if count == 0:
+            first_ln = next(
+                (ln.strip() for ln in old_str.splitlines() if ln.strip()), ""
+            )
+            hint = ""
+            if first_ln:
+                needle = first_ln[:32]
+                matches = [
+                    i + 1
+                    for i, ln in enumerate(text.splitlines())
+                    if needle in ln
+                ]
+                if matches:
+                    hint = f" Closest line(s) containing `{needle}`: {matches[:5]}."
             return ValidationResult(
                 ok=False,
-                sandbox_errors=[f"`old_str` not found in `{path}` (0 matches)."],
+                sandbox_errors=[
+                    f"`old_str` not found in `{path}` (0 matches).{hint}"
+                ],
             )
         if count > 1:
             return ValidationResult(

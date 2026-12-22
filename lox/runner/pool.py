@@ -25,7 +25,7 @@ from lox.core.records import (
     pack_step_offsets,
 )
 from lox.engine.phase2_contracts import EvalTaskSpec
-from lox.env.harness import NetHackHarness, policy_handles_menus
+from lox.env.harness import NetHackHarness
 from lox.lang.compiler import (
     compile_policy_package,
     prewarm_numpy_internals,
@@ -215,7 +215,7 @@ def run_single_episode(task: EvalTaskSpec | dict[str, Any]) -> RunRecord:
         if raw_aml is not None:
             harness.allow_menu_linger = bool(raw_aml)
         else:
-            harness.allow_menu_linger = policy_handles_menus(policy_code, skills) or True
+            harness.allow_menu_linger = True
     harness.max_steps = max_steps
 
     st = harness.reset(seed=seed)

@@ -206,7 +206,9 @@ class RegressionFloorManager:
                     if not isinstance(row, dict):
                         continue
                     sc_nm = str(row.get("scenario") or "")
-                    ok = bool(row.get("passed")) and int(row.get("exceptions") or 0) == 0
+                    exc_raw = row.get("exceptions")
+                    exc_cnt = 0 if exc_raw is None else int(exc_raw)
+                    ok = bool(row.get("passed")) and exc_cnt == 0
                     if ok:
                         sc_passed += 1
                     else:

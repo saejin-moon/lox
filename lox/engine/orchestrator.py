@@ -177,7 +177,7 @@ def select_top_checkpoints(
         if prev is None or _rank(ckpt) > _rank(prev):
             best_by_hash[ckpt.policy_hash] = ckpt
 
-    candidates = list(best_by_hash.values())
+    candidates = [c for c in best_by_hash.values() if c.contract_score.passed]
     if mode == "PURIFY" and (
         (incumbent_sloc is not None and incumbent_sloc > 0)
         or (incumbent_loc is not None and incumbent_loc > 0)
@@ -485,6 +485,10 @@ class Orchestrator:
         verdicts_strs: list[str] = []
 
         try:
+            # Ensure any async frozen benchmark from the previous generation finishes
+            # before reusing `eval_pool` or writing to DuckDB.
+            self.wait_pending_benchmark()
+
             # 1. Baseline & paired diagnostic/blind rollouts (disjoint seed bands)
             base_seed_list = [
                 50_000 + int(gen_idx) * 1_000 + i
@@ -607,7 +611,7 @@ class Orchestrator:
                     k: v for k, v in f_handlers.items() if k in read_names
                 }
 
-            recent_history = self.run_store.format_recent_history(limit=5)
+            recent_history = self.run_store.format_recent_history(limit=10)
             archive_summary = self.archive.format_summary()
             frontier_summary = self._resolve_frontier_summary()
             schema_md = get_schema_markdown()

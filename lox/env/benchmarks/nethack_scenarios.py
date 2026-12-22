@@ -455,7 +455,10 @@ def run_scenario_gate(
                         last_end_reason = "ascended"
                     elif info.get("truncated"):
                         last_end_reason = "max_steps"
-                    elif int(getattr(state, "hp", 1) or 0) <= 0:
+                    elif (
+                        (hp_val := getattr(state, "hp", None)) is not None
+                        and int(hp_val) <= 0
+                    ):
                         msg_s = str(getattr(state, "message", "") or "").strip()
                         last_end_reason = msg_s.split(".")[0][:60] if msg_s else "died"
                     else:

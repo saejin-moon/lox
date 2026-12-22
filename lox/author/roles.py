@@ -363,10 +363,49 @@ class ProactiveStrategist:
         mode: GateMode,
         base_runs: list[RunRecord],
     ) -> str | None:
+        import ast as _ast
+
         try:
             score_self = validate_contract_callable(contract_code, base_runs)
         except ContractValidationError as exc:
             return f"CONTRACT_VALIDATION_ERROR: {exc}"
+        # Catch common hallucinated top-level RunRecord summary keys via AST
+        # (without false-positiving on nested `r["aux_metrics"].get("policy_exceptions")`
+        # or `r["penultimate_state"].get("death_cause")`).
+        _bad_top_level: dict[str, str] = {
+            "policy_exceptions": "`policy_exceptions` is inside `r['aux_metrics']`, not top-level `r` (or check `r['terminal_reason'] == 'exception'`).",
+            "total_loc": "`total_loc` is not present in `RunRecord` dicts (PURIFY LOC reduction is enforced externally by the outer gate).",
+            "death_cause": "`death_cause` is inside `r['penultimate_state']`, not top-level `r`.",
+            "hunger_state": "`hunger_state` is inside `r['penultimate_state']`, not top-level `r`.",
+        }
+        try:
+            tree = _ast.parse(contract_code)
+            for node in _ast.walk(tree):
+                if (
+                    isinstance(node, _ast.Call)
+                    and isinstance(node.func, _ast.Attribute)
+                    and node.func.attr == "get"
+                    and isinstance(node.func.value, _ast.Name)
+                    and node.args
+                    and isinstance(node.args[0], _ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                    and node.args[0].value in _bad_top_level
+                    and node.func.value.id not in ("aux", "aux_metrics", "ps", "penultimate", "penultimate_state")
+                ):
+                    k = node.args[0].value
+                    return f"CONTRACT_VALIDATION_ERROR: Invalid top-level key `{k}` — {_bad_top_level[k]}"
+                if (
+                    isinstance(node, _ast.Subscript)
+                    and isinstance(node.value, _ast.Name)
+                    and isinstance(node.slice, _ast.Constant)
+                    and isinstance(node.slice.value, str)
+                    and node.slice.value in _bad_top_level
+                    and node.value.id not in ("aux", "aux_metrics", "ps", "penultimate", "penultimate_state")
+                ):
+                    k = node.slice.value
+                    return f"CONTRACT_VALIDATION_ERROR: Invalid top-level key `{k}` — {_bad_top_level[k]}"
+        except SyntaxError:
+            pass
         if mode == "CAPABILITY" and base_runs and score_self.passed:
             return (
                 "CONTRACT_VALIDATION_ERROR: In CAPABILITY mode, `evaluate_contract(baseline, baseline)` "
@@ -507,7 +546,9 @@ class DiagnosticianCoderSession:
         hypotheses_recorded: list[str] = []
         evidence_tools_used: list[str] = []
         changed_files: list[str] = []
-        tool_trace: list[dict[str, str]] = []
+        tool_trace: list[dict[str, Any]] = []
+        seen_calls: set[tuple[str, str]] = set()
+        xml_reprompted = False
         tool_specs = list(CODER_TOOL_SPECS) + list(extra_tool_specs or [])
         eff_role = agent_role_tag or f"coder_it{self.iteration + 1}"
         compact_anchor = 0
@@ -529,6 +570,28 @@ class DiagnosticianCoderSession:
 
             if not tool_calls:
                 self.messages.append({"role": "assistant", "content": content})
+                if (
+                    not xml_reprompted
+                    and turn < self.max_turns_per_step - 1
+                    and any(
+                        tag in content
+                        for tag in (
+                            "<record_hypotheses>",
+                            "<edit_file>",
+                            "<write_file>",
+                            "<trace_window>",
+                            "<validate_workspace>",
+                            "<submit_contract>",
+                        )
+                    )
+                ):
+                    xml_reprompted = True
+                    _append_user_notice(
+                        self.messages,
+                        "Protocol error: you emitted raw XML tags instead of a structured tool call. "
+                        "Invoke the tool via the function-calling API now.",
+                    )
+                    continue
                 break
 
             self.messages.append(
@@ -556,8 +619,16 @@ class DiagnosticianCoderSession:
             for tc in tool_calls:
                 t_name = tc["name"]
                 args, arg_err = parse_tool_args(tc["arguments"])
+                canon_args = json.dumps(args, sort_keys=True) if arg_err is None else str(tc["arguments"])
+                dedup_key = (t_name, canon_args)
                 if arg_err is not None:
                     reply = arg_err
+                elif t_name not in _EDIT_TOOLS and t_name != "record_hypotheses" and dedup_key in seen_calls:
+                    reply = (
+                        f"Duplicate call skipped: `{t_name}` was already called with identical arguments "
+                        "earlier in this iteration with no intervening edits. Reuse the prior output or try a different call."
+                    )
+                    ui.tool_call(turn + 1, t_name, canon_args[:40], "dedup skipped", 0.0, eff_role)
                 elif t_name == "record_hypotheses":
                     raw_h = args.get("hypotheses")
                     cleaned_h = (
@@ -618,6 +689,7 @@ class DiagnosticianCoderSession:
                             extra_handlers=extra_tool_handlers,
                         )
                         validated_since_last_edit = False
+                        seen_calls.clear()
                         rel_p = str(args.get("path") or "").strip()
                         if rel_p and rel_p not in changed_files:
                             changed_files.append(rel_p)
@@ -639,7 +711,17 @@ class DiagnosticianCoderSession:
                 if len(hypotheses_recorded) >= 2 and evidence_tools_used:
                     self._diagnosis_completed = True
 
-                tool_trace.append({"tool": t_name, "reply": reply[:240]})
+                call_ok = not reply.startswith(("Error:", "Validation FAILED", "TOOL_ARG_ERROR", "DIFFERENTIAL_DIAGNOSIS_GATE_BLOCKED", "Duplicate call skipped"))
+                if arg_err is None and t_name not in _EDIT_TOOLS and call_ok:
+                    seen_calls.add(dedup_key)
+                tool_trace.append(
+                    {
+                        "tool": t_name,
+                        "args": canon_args[:160],
+                        "ok": call_ok,
+                        "reply": reply[:240],
+                    }
+                )
                 self.messages.append(
                     {
                         "role": "tool",
@@ -876,6 +958,12 @@ class ExecutionAuditor:
                         "name": t_name,
                         "content": reply,
                     }
+                )
+            rem_aud = self.max_turns - 1 - turn
+            if rem_aud == 1 and self.max_turns >= 2:
+                _append_user_notice(
+                    messages,
+                    "Final turn: stop exploring and call `submit_audit(findings=...)` right now.",
                 )
         return []
 

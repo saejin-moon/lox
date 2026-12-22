@@ -84,10 +84,13 @@ class BenchmarkAdapter(abc.ABC):
 
     def snapshot_state(self, state: Any) -> dict[str, Any]:
         """Captures a compact domain-agnostic dict snapshot of `state` for `penultimate_state`."""
+        step_raw = getattr(state, "step_count", None)
+        turn_raw = getattr(state, "turn", None)
+        depth_raw = getattr(state, "depth", None)
         return {
-            "step": int(getattr(state, "step_count", 0) or 0),
-            "turn": int(getattr(state, "turn", 0) or 0),
-            "depth": int(getattr(state, "depth", 0) or 0),
+            "step": 0 if step_raw is None else int(step_raw),
+            "turn": 0 if turn_raw is None else int(turn_raw),
+            "depth": 0 if depth_raw is None else int(depth_raw),
         }
 
     def is_horizon_waste(self, run: dict[str, Any]) -> bool:

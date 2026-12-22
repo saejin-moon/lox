@@ -518,6 +518,7 @@ def run_inner_loop(
             purify_loc_miss=purify_loc_miss,
             always_audit_passes=always_audit_passes,
         )
+        iter_auditor_raw_text = ""
         if should_aud:
             raw_findings = auditor.audit(
                 contract=contract,
@@ -526,6 +527,7 @@ def run_inner_loop(
                 base_runs=base_diag_runs,
                 tools=tools,
             )
+            iter_auditor_raw_text = auditor.last_raw_text
             verified_findings = filter_by_execution_witness(
                 raw_findings, diag_runs, min_frac=auditor_min_frac
             )
@@ -652,7 +654,7 @@ def run_inner_loop(
                 }
                 for f in verified_findings
             ],
-            auditor_raw_text=auditor.last_raw_text,
+            auditor_raw_text=iter_auditor_raw_text,
         )
 
         if satisfied_now:

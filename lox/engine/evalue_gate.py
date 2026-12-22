@@ -319,6 +319,52 @@ def paired_progress_delta(
     return raw_delta, eff_delta
 
 
+def _slice_verdict_stats(
+    cand_slice: Sequence[RunRecord],
+    inc_slice: Sequence[RunRecord],
+) -> tuple[int, int, int, float, float, float, int, int]:
+    """Computes `(wins, losses, ties, mean_raw, cand_mean, inc_mean, cand_exc, inc_exc)` on matched slices."""
+    n = len(cand_slice)
+    if n == 0:
+        return 0, 0, 0, 0.0, 0.0, 0.0, 0, 0
+    s_wins = 0
+    s_losses = 0
+    s_ties = 0
+    s_raw_sum = 0.0
+    s_cand_sum = 0.0
+    s_inc_sum = 0.0
+    s_cand_exc = 0
+    s_inc_exc = 0
+    for c_r, i_r in zip(cand_slice, inc_slice):
+        cp = float(c_r.primary_metric)
+        ip = float(i_r.primary_metric)
+        raw_d = cp - ip
+        s_raw_sum += raw_d
+        s_cand_sum += cp
+        s_inc_sum += ip
+        if raw_d > 1e-9:
+            s_wins += 1
+        elif raw_d < -1e-9:
+            s_losses += 1
+        else:
+            s_ties += 1
+        if _run_has_exception(c_r):
+            s_cand_exc += 1
+        if _run_has_exception(i_r):
+            s_inc_exc += 1
+    inv_n = 1.0 / float(n)
+    return (
+        s_wins,
+        s_losses,
+        s_ties,
+        s_raw_sum * inv_n,
+        s_cand_sum * inv_n,
+        s_inc_sum * inv_n,
+        s_cand_exc,
+        s_inc_exc,
+    )
+
+
 def _run_has_exception(r: RunRecord) -> bool:
     if str(r.terminal_reason or "").lower() == "exception":
         return True
@@ -417,11 +463,21 @@ def evaluate_permissive_guard(
             for c, inc in zip(cand_runs, inc_runs)
             if float(c.primary_metric) < float(inc.primary_metric) - 1e-9
         )
-        if raw_wins == 0 and raw_losses == 0 and cand_stall > inc_stall + 1e-9:
-            return (
-                False,
-                f"tie stall regression ({cand_stall:.1%} vs inc {inc_stall:.1%} on 0W-0L tie)",
+        if raw_wins == 0 and raw_losses == 0:
+            if cand_stall > inc_stall + 1e-9:
+                return (
+                    False,
+                    f"tie stall regression ({cand_stall:.1%} vs inc {inc_stall:.1%} on 0W-0L tie)",
+                )
+            tie_delta = sum(
+                bounded_branch_survival_score(c) - bounded_branch_survival_score(inc)
+                for c, inc in zip(cand_runs, inc_runs)
             )
+            if tie_delta <= 1e-9:
+                return (
+                    False,
+                    f"exact 0W-0L tie without secondary gain (stall={cand_stall:.1%}/{inc_stall:.1%})",
+                )
 
     return (
         True,
@@ -669,22 +725,27 @@ def run_sequential_evalue_gate(
             )
             if st in ("PROMOTE", "REJECT_FUTILITY"):
                 tb_tag = " [tiebreak]" if tiebreak_used else ""
+                c_slice = cand_runs[:n_used]
+                i_slice = inc_runs[:n_used]
+                sw, sl, stie, smean, sc_mean, si_mean, sc_exc, si_exc = (
+                    _slice_verdict_stats(c_slice, i_slice)
+                )
                 return EValueVerdict(
                     status=st,
                     wealth=w,
                     reverse_wealth=rw,
                     n_pairs=n_used,
-                    wins=wins,
-                    losses=losses,
-                    ties=ties,
-                    mean_delta=mean_raw,
-                    cand_mean_primary=cand_mean,
-                    inc_mean_primary=inc_mean,
-                    cand_exceptions=cand_exc_total,
-                    inc_exceptions=inc_exc_total,
+                    wins=sw,
+                    losses=sl,
+                    ties=stie,
+                    mean_delta=smean,
+                    cand_mean_primary=sc_mean,
+                    inc_mean_primary=si_mean,
+                    cand_exceptions=sc_exc,
+                    inc_exceptions=si_exc,
                     reason=f"ONS {st} at n={n_used} (W={w:.2f}, rW={rw:.2f}){tb_tag}",
-                    cand_runs=cand_runs[:n_used],
-                    inc_runs=inc_runs[:n_used],
+                    cand_runs=c_slice,
+                    inc_runs=i_slice,
                 )
         else:
             # Check group-sequential t only when we hit a scheduled look or futility
@@ -708,22 +769,27 @@ def run_sequential_evalue_gate(
                 tb_tag = " [tiebreak]" if tiebreak_used else ""
                 w_out = (1.0 / max(1e-9, p_or_rw)) if st == "PROMOTE" else 1.0
                 rw_out = p_or_rw if st == "REJECT_FUTILITY" else 1.0
+                c_slice = cand_runs[:n_used]
+                i_slice = inc_runs[:n_used]
+                sw, sl, stie, smean, sc_mean, si_mean, sc_exc, si_exc = (
+                    _slice_verdict_stats(c_slice, i_slice)
+                )
                 return EValueVerdict(
                     status=st,
                     wealth=w_out,
                     reverse_wealth=rw_out,
                     n_pairs=n_used,
-                    wins=wins,
-                    losses=losses,
-                    ties=ties,
-                    mean_delta=mean_raw,
-                    cand_mean_primary=cand_mean,
-                    inc_mean_primary=inc_mean,
-                    cand_exceptions=cand_exc_total,
-                    inc_exceptions=inc_exc_total,
+                    wins=sw,
+                    losses=sl,
+                    ties=stie,
+                    mean_delta=smean,
+                    cand_mean_primary=sc_mean,
+                    inc_mean_primary=si_mean,
+                    cand_exceptions=sc_exc,
+                    inc_exceptions=si_exc,
                     reason=f"GS-t {st} at n={n_used} (t={t_stat:.2f}, p/rw={p_or_rw:.4f}){tb_tag}",
-                    cand_runs=cand_runs[:n_used],
-                    inc_runs=inc_runs[:n_used],
+                    cand_runs=c_slice,
+                    inc_runs=i_slice,
                 )
 
     n_final = len(cand_runs)

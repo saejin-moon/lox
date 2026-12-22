@@ -75,8 +75,10 @@ def _penultimate_cluster_key(run: RunRecord) -> str:
     p_b = _primary_bucket(run.primary_metric)
     term = str(run.terminal_reason or "unknown")
     cause_slug = _normalize_cause_slug(ps.get("death_cause"))
-    dnum = int(ps.get("dungeon_num") or 0)
-    cmask = int(ps.get("condition_mask") or 0)
+    dnum_raw = ps.get("dungeon_num")
+    cmask_raw = ps.get("condition_mask")
+    dnum = 0 if dnum_raw is None else int(dnum_raw)
+    cmask = 0 if cmask_raw is None else int(cmask_raw)
     hp_raw = ps.get("hp")
     max_hp_raw = ps.get("max_hp")
     if hp_raw is not None and max_hp_raw is not None and float(max_hp_raw) > 0:
@@ -213,9 +215,12 @@ def compute_hazard_cliffs(
     candidates: list[HazardCliff] = []
 
     # Axis 1: Primary progression metric survival curve (Kaplan-Meier / Nelson-Aalen)
+    # Skip emitting a single primary-metric bucket as a catch-all cliff when it swallows
+    # >= 70% of all failure events — let Axis 3 (penultimate_cluster) surface distinct causes.
     by_primary: dict[int, list[RunRecord]] = defaultdict(list)
     for r in runs:
         by_primary[_primary_bucket(r.primary_metric)].append(r)
+    total_events = sum(1 for r in runs if _is_failure_event(r))
     at_risk = n_total
     surv = 1.0
     for p_b in sorted(by_primary.keys()):
@@ -224,7 +229,8 @@ def compute_hazard_cliffs(
         d_t = len(ev_runs)
         if at_risk > 0:
             surv *= 1.0 - (float(d_t) / float(at_risk))
-        if d_t >= eff_min_events:
+        is_catch_all = total_events > 0 and (float(d_t) / float(total_events)) >= 0.70
+        if d_t >= eff_min_events and not is_catch_all:
             candidates.append(
                 _summarize_bucket(
                     axis="primary_metric",

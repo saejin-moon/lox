@@ -155,6 +155,8 @@ def format_cohort_telemetry(
 
     term_counts: Counter[str] = Counter()
     act_totals: Counter[str] = Counter()
+    cause_counts: Counter[str] = Counter()
+    hunger_counts: Counter[int] = Counter()
     aux_vals: dict[str, list[float]] = defaultdict(list)
     collapses = 0
     exc_runs = 0
@@ -168,6 +170,13 @@ def format_cohort_telemetry(
             exc_runs += 1
         for act_nm, cnt in (r.action_hist or {}).items():
             act_totals[str(act_nm)] += int(cnt)
+        ps = r.penultimate_state or {}
+        dc = str(ps.get("death_cause") or "").strip()
+        if dc:
+            cause_counts[dc] += 1
+        hv = ps.get("hunger_state")
+        if hv is not None and not isinstance(hv, bool):
+            hunger_counts[int(hv)] += 1
         for ak, av in (r.aux_metrics or {}).items():
             if av is not None and math.isfinite(float(av)):
                 aux_vals[str(ak)].append(float(av))
@@ -179,6 +188,12 @@ def format_cohort_telemetry(
         "- terminals: "
         + ", ".join(f"{k}:{v}" for k, v in sorted(term_counts.items())),
     ]
+    if cause_counts:
+        top_causes = ", ".join(f"{c}:{n}" for c, n in cause_counts.most_common(6))
+        lines.append(f"- death_causes: {top_causes}")
+    if hunger_counts:
+        h_str = ", ".join(f"h{k}:{v}" for k, v in sorted(hunger_counts.items()))
+        lines.append(f"- final_hunger_state: {h_str}")
     if act_totals:
         top_acts = ", ".join(f"{a}:{c}" for a, c in act_totals.most_common(10))
         lines.append(f"- actions: {top_acts}")
