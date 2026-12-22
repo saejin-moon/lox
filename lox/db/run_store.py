@@ -104,8 +104,18 @@ class RunStore:
                 self._ephemeral.popitem(last=False)
 
     def get_ephemeral_run(self, run_id: str) -> RunRecord | None:
+        key = str(run_id)
         with self._ephemeral_lock:
-            return self._ephemeral.get(str(run_id))
+            exact = self._ephemeral.get(key)
+            if exact is not None:
+                return exact
+            # Resolve truncated counterfactual handles like `cf:57` -> `cf:57:<ckpt_id>`
+            if key.startswith("cf:") and key.count(":") == 1:
+                prefix = f"{key}:"
+                matches = [v for k, v in self._ephemeral.items() if k.startswith(prefix)]
+                if len(matches) == 1:
+                    return matches[0]
+            return None
 
     def save_cohort(
         self,

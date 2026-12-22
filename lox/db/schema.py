@@ -340,6 +340,23 @@ def get_schema_markdown(db_path: str | None = None) -> str:
         skip = drop or set()
         return ", ".join(f"`{c}`" for c, _ in cols if c not in skip)
 
+    extra_notes: list[str] = [
+        "- Note: `basediag_*` and `cf:*` runs live in the in-memory ring buffer (inspect with `trace_window` / `python_slice_logs`, NOT `query_runs_sql`)."
+    ]
+    if db_path and os.path.exists(db_path):
+        try:
+            con = connect_db(db_path, read_only=True)
+            try:
+                et_row = con.execute("SELECT COUNT(*) FROM expert_ticks").fetchone()
+                if et_row is not None and int(et_row[0]) == 0:
+                    extra_notes.append(
+                        "- Note: `expert_ticks` is empty (0 rows) in this DB; use `query_real_experts` for `expert_runs` digests."
+                    )
+            finally:
+                con.close()
+        except Exception as exc:
+            _LOG.warning("get_schema_markdown failed counting expert_ticks: %s", exc)
+
     return "\n".join(
         [
             "### LOX DuckDB Schema (`query_runs_sql`)",
@@ -350,6 +367,7 @@ def get_schema_markdown(db_path: str | None = None) -> str:
             f"- `iterations`: {_fmt_cols('iterations', {'tool_trace_json', 'auditor_raw_text'})}.",
             f"- `expert_runs`: {_fmt_cols('expert_runs')}.",
             f"- `expert_ticks`: {_fmt_cols('expert_ticks')}.",
+            *extra_notes,
         ]
     )
 

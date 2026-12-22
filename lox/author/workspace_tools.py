@@ -564,27 +564,43 @@ class WorkspaceTools:
         self,
         *,
         include_symbols: bool = True,
-        inline_max_total_loc: int = 180,
+        inline_max_total_loc: int = 600,
+        inline_max_total_chars: int = 24_000,
     ) -> str:
-        """Compact workspace file inventory (path, LOC, AST symbols, plus inline code if tiny)."""
+        """Compact workspace file inventory (path, LOC, AST symbols/call graph, plus inline code up to threshold)."""
         files = self.list_files()
         if not files:
             return "(empty workspace)"
-        entries: list[tuple[str, str, int, list[str]]] = []
+        entries: list[tuple[str, str, int, list[str], list[str]]] = []
         total_loc = 0
+        total_chars = 0
         for rel in files:
             p = self.workspace_dir / rel
             src = p.read_text(encoding="utf-8")
             lines = src.splitlines()
             loc = len(lines)
             total_loc += loc
+            total_chars += len(src)
             syms: list[str] = []
+            edges: list[str] = []
             if include_symbols:
                 try:
                     tree = ast.parse(src)
                     for node in tree.body:
                         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                             syms.append(f"{node.name}@L{node.lineno}")
+                            called = sorted(
+                                {
+                                    sub.func.id
+                                    for sub in ast.walk(node)
+                                    if isinstance(sub, ast.Call)
+                                    and isinstance(sub.func, ast.Name)
+                                }
+                            )
+                            if called:
+                                edges.append(
+                                    f"{node.name}->[{','.join(called[:8])}]"
+                                )
                         elif isinstance(node, ast.ClassDef):
                             methods = [
                                 f"{m.name}@L{m.lineno}"
@@ -607,23 +623,31 @@ class WorkspaceTools:
                                 syms.append(f"class {node.name}@L{node.lineno}")
                 except SyntaxError:
                     pass
-            entries.append((rel, src, loc, syms))
+            entries.append((rel, src, loc, syms, edges))
 
         lines_out = [f"Total workspace LOC: {total_loc} across {len(entries)} file(s)"]
-        for rel, _src, loc, syms in entries:
+        for rel, _src, loc, syms, edges in entries:
             sym_str = f" | defs: {', '.join(syms[:16])}" if syms else ""
             monolith_note = (
                 " [>400 LOC: consider extracting skills/]" if loc > 400 else ""
             )
             lines_out.append(f"- `{rel}` ({loc} LOC){monolith_note}{sym_str}")
+            if total_loc > inline_max_total_loc and edges:
+                lines_out.append(f"  calls: {'; '.join(edges[:10])}")
 
-        if total_loc <= inline_max_total_loc:
+        if total_loc <= inline_max_total_loc and total_chars <= inline_max_total_chars:
             lines_out.append("")
-            for rel, src, _loc, _syms in entries:
+            for rel, src, _loc, _syms, _edges in entries:
                 lines_out.append(f"```python:{rel}\n{src.rstrip()}\n```")
         return "\n".join(lines_out)
 
     def read_file(self, path: str, start_line: int = 1, end_line: int = 600) -> str:
+        clean_p = str(path or "").strip().lstrip("./")
+        if clean_p.startswith("lox/"):
+            return (
+                f"Error: `{path}` is harness source outside the editable workspace. "
+                "Check `LOX_POLICY_API_BRIEF` in your system prompt or call `query_wiki` for NetHack mechanics."
+            )
         try:
             target = self._resolve_safe_path(path)
         except ValueError as exc:

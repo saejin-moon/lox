@@ -414,6 +414,82 @@ class ProactiveStrategist:
         return None
 
 
+def _auto_failure_tail_windows(
+    runs: list[RunRecord] | None,
+    tools: WorkspaceTools,
+    *,
+    max_windows: int = 2,
+    tail_steps: int = 15,
+    max_chars_each: int = 3_500,
+) -> str:
+    """Renders compact last-`tail_steps` trace windows for up to `max_windows` diverse failure runs."""
+    if not runs or max_windows <= 0:
+        return ""
+    eligible = [
+        r
+        for r in runs
+        if getattr(r, "action_bytes", b"") and int(r.steps) > 0
+    ]
+    if not eligible:
+        return ""
+
+    picked: list[RunRecord] = []
+    used_ids: set[str] = set()
+    used_keys: set[tuple[str, str]] = set()
+
+    # Prioritize exception / zero_turn_stall first, then diverse death/horizon causes
+    ordered = sorted(
+        eligible,
+        key=lambda r: (
+            0
+            if str(r.terminal_reason) in ("exception", "zero_turn_stall")
+            else (1 if r.entropy_collapse_step is not None else 2),
+            float(r.primary_metric),
+            int(r.steps),
+            int(r.seed),
+        ),
+    )
+    for r in ordered:
+        ps = r.penultimate_state or {}
+        key = (str(r.terminal_reason or ""), str(ps.get("death_cause") or ""))
+        if r.run_id in used_ids or (picked and key in used_keys):
+            continue
+        picked.append(r)
+        used_ids.add(r.run_id)
+        used_keys.add(key)
+        if len(picked) >= max_windows:
+            break
+
+    blocks: list[str] = []
+    for r in picked:
+        s1 = int(r.steps) - 1
+        s0 = max(0, s1 - (max(1, int(tail_steps)) - 1))
+        try:
+            win = tools.trace_window(
+                r.run_id,
+                start_step=s0,
+                end_step=s1,
+                include_policy_fn=False,
+            )
+        except Exception as exc:
+            _LOG.warning(
+                "Auto failure tail window failed for %s: %s", r.run_id, exc
+            )
+            continue
+        if not win or win.startswith("Error:"):
+            continue
+        if len(win) > max_chars_each:
+            win = win[:max_chars_each] + "\n... [truncated]"
+        blocks.append(win)
+
+    if not blocks:
+        return ""
+    return (
+        "\n### Auto-Attached Failure Tail Windows (last "
+        f"{tail_steps} steps)\n" + "\n\n".join(blocks)
+    )
+
+
 class DiagnosticianCoderSession:
     """Role 2: Bounded per-attempt Coder with message reset, Attempt Ledger, and Diagnosis Gate."""
 
@@ -527,6 +603,14 @@ class DiagnosticianCoderSession:
                     latest_runs, title="Latest Diagnostic Telemetry"
                 )
             )
+        tail_source = (
+            latest_runs
+            if latest_runs
+            else (base_dev_runs if base_dev_runs else self.base_runs)
+        )
+        tail_windows = _auto_failure_tail_windows(tail_source, tools)
+        if tail_windows:
+            dynamic_parts.append(tail_windows)
 
         user_prompt = (
             shared_prefix
@@ -555,6 +639,7 @@ class DiagnosticianCoderSession:
         turns_used = 0
         hit_turn_limit = False
         validated_since_last_edit = False
+        last_validated_hash: str | None = None
         final_notes = ""
 
         for turn in range(self.max_turns_per_step):
@@ -693,6 +778,24 @@ class DiagnosticianCoderSession:
                         rel_p = str(args.get("path") or "").strip()
                         if rel_p and rel_p not in changed_files:
                             changed_files.append(rel_p)
+                elif t_name == "validate_workspace":
+                    cur_pol, cur_sk = tools.snapshot_workspace()
+                    cur_hash = compute_policy_hash(cur_pol, cur_sk)
+                    if last_validated_hash is not None and cur_hash == last_validated_hash:
+                        reply = "Validation PASSED (ok=True, unchanged workspace since last passing `validate_workspace`)."
+                        ui.tool_call(turn + 1, "validate_workspace", "", "cached pass", 0.0, eff_role)
+                    else:
+                        reply = dispatch_workspace_tool(
+                            t_name,
+                            tc["arguments"],
+                            tools,
+                            turn_idx=turn + 1,
+                            agent_role=eff_role,
+                            extra_handlers=extra_tool_handlers,
+                        )
+                        if "Validation PASSED" in reply:
+                            last_validated_hash = cur_hash
+                    validated_since_last_edit = True
                 else:
                     reply = dispatch_workspace_tool(
                         t_name,
@@ -702,8 +805,6 @@ class DiagnosticianCoderSession:
                         agent_role=eff_role,
                         extra_handlers=extra_tool_handlers,
                     )
-                    if t_name == "validate_workspace":
-                        validated_since_last_edit = True
                     if t_name in _EVIDENCE_TOOLS and not reply.startswith("Error:"):
                         if t_name not in evidence_tools_used:
                             evidence_tools_used.append(t_name)
