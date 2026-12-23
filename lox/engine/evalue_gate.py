@@ -404,6 +404,7 @@ def evaluate_permissive_guard(
     min_abs_drop: float = 0.15,
     max_drop_below_one: float = 0.25,
     max_stall_increase: float = 0.05,
+    require_positive_delta: bool = False,
 ) -> tuple[bool, str]:
     """
     Fast non-catastrophic guard for `gate_method="permissive"`.
@@ -433,6 +434,12 @@ def evaluate_permissive_guard(
         )
     else:
         floor = inc_mean - max(0.0, float(max_drop_below_one))
+
+    if require_positive_delta and cand_mean <= inc_mean + 1e-9:
+        return (
+            False,
+            f"non-positive delta ({cand_mean:.3f} <= inc {inc_mean:.3f})",
+        )
 
     if cand_mean < floor - 1e-9:
         return (
@@ -797,7 +804,11 @@ def run_sequential_evalue_gate(
     cand_mean = sum(float(r.primary_metric) for r in cand_runs) / float(max(1, n_final))
     inc_mean = sum(float(r.primary_metric) for r in inc_runs) / float(max(1, n_final))
     if eff_method == "permissive":
-        ok_perm, perm_msg = evaluate_permissive_guard(cand_runs, inc_runs)
+        ok_perm, perm_msg = evaluate_permissive_guard(
+            cand_runs,
+            inc_runs,
+            require_positive_delta=(mode != "PURIFY"),
+        )
         st = "PROMOTE" if ok_perm else "REJECT_FUTILITY"
         w = 1.0 if ok_perm else 0.0
         rw = 1.0 if ok_perm else 1.0

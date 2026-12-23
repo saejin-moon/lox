@@ -566,12 +566,15 @@ class WorkspaceTools:
         include_symbols: bool = True,
         inline_max_total_loc: int = 600,
         inline_max_total_chars: int = 24_000,
+        focus_files: set[str] | None = None,
     ) -> str:
-        """Compact workspace file inventory (path, LOC, AST symbols/call graph, plus inline code up to threshold)."""
+        """Compact workspace file inventory (path, LOC, AST symbols/call graph, dead defs, plus inline code up to threshold)."""
         files = self.list_files()
         if not files:
             return "(empty workspace)"
         entries: list[tuple[str, str, int, list[str], list[str]]] = []
+        defined_funcs: list[tuple[str, str]] = []
+        all_name_refs: dict[str, int] = {}
         total_loc = 0
         total_chars = 0
         for rel in files:
@@ -586,9 +589,21 @@ class WorkspaceTools:
             if include_symbols:
                 try:
                     tree = ast.parse(src)
+                    for sub in ast.walk(tree):
+                        if isinstance(sub, ast.Name):
+                            all_name_refs[sub.id] = all_name_refs.get(sub.id, 0) + 1
+                        elif isinstance(sub, ast.alias):
+                            alias_nm = sub.asname or sub.name
+                            all_name_refs[alias_nm] = (
+                                all_name_refs.get(alias_nm, 0) + 1
+                            )
+                        elif isinstance(sub, ast.Attribute):
+                            all_name_refs[sub.attr] = all_name_refs.get(sub.attr, 0) + 1
                     for node in tree.body:
                         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                             syms.append(f"{node.name}@L{node.lineno}")
+                            if rel != "policy.py" and not node.name.startswith("__"):
+                                defined_funcs.append((rel, node.name))
                             called = sorted(
                                 {
                                     sub.func.id
@@ -625,6 +640,11 @@ class WorkspaceTools:
                     pass
             entries.append((rel, src, loc, syms, edges))
 
+        dead_defs = [
+            f"{rel}:{fn}"
+            for rel, fn in defined_funcs
+            if all_name_refs.get(fn, 0) == 0
+        ]
         lines_out = [f"Total workspace LOC: {total_loc} across {len(entries)} file(s)"]
         for rel, _src, loc, syms, edges in entries:
             sym_str = f" | defs: {', '.join(syms[:16])}" if syms else ""
@@ -641,10 +661,27 @@ class WorkspaceTools:
             if total_loc > inline_max_total_loc and edges:
                 lines_out.append(f"  calls: {'; '.join(edges[:10])}")
 
+        if dead_defs:
+            lines_out.append(
+                f"Potentially unreachable defs (0 refs across workspace): {', '.join(dead_defs[:20])}"
+            )
+
         if total_loc <= inline_max_total_loc and total_chars <= inline_max_total_chars:
             lines_out.append("")
             for rel, src, _loc, _syms, _edges in entries:
                 lines_out.append(f"```python:{rel}\n{src.rstrip()}\n```")
+        elif focus_files:
+            wanted = {"policy.py", *focus_files}
+            inlined_chars = 0
+            picked: list[tuple[str, str]] = []
+            for rel, src, _loc, _syms, _edges in entries:
+                if rel in wanted and inlined_chars + len(src) <= inline_max_total_chars:
+                    picked.append((rel, src))
+                    inlined_chars += len(src)
+            if picked:
+                lines_out.append("")
+                for rel, src in picked:
+                    lines_out.append(f"```python:{rel}\n{src.rstrip()}\n```")
         return "\n".join(lines_out)
 
     def read_file(self, path: str, start_line: int = 1, end_line: int = 600) -> str:

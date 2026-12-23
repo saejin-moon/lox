@@ -36,7 +36,10 @@ from lox.author._tool_dispatch import (
     dispatch_workspace_tool,
     wrap_llm_with_usage,
 )
-from lox.author.llm_client import compact_messages_blockwise
+from lox.author.llm_client import (
+    ReasoningExhaustedError,
+    compact_messages_blockwise,
+)
 from lox.author.parsing import parse_tool_args, safe_as_int
 from lox.author.prompts import (
     AUDITOR_SYSTEM_PROMPT,
@@ -205,7 +208,13 @@ class ProactiveStrategist:
                 if is_last_turn
                 else tool_specs
             )
-            resp = self.llm_fn(msgs_for_llm, turn_specs, True, "strategist")
+            try:
+                resp = self.llm_fn(msgs_for_llm, turn_specs, True, "strategist")
+            except ReasoningExhaustedError as exc:
+                ui.warn(
+                    f"[strategist] ReasoningExhaustedError on turn {turn + 1} ({exc}); falling back to default {mode} contract."
+                )
+                break
             content = str(resp.get("content") or "")
             tool_calls = _extract_tool_calls(resp)
 

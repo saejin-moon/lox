@@ -253,9 +253,9 @@ class TemperingArchive:
         self.persist()
 
     def record_purify_failed(self, interval: int = 5) -> None:
-        """Backs off one promotion slot instead of wiping PURIFY debt to 0 on non-promoted PURIFY."""
-        eff_int = max(1, int(interval))
-        self.promotions_since_purify = max(0, eff_int - 1)
+        """Resets PURIFY cadence counter after a failed PURIFY so we wait a full interval instead of retrying every promotion."""
+        _ = interval
+        self.promotions_since_purify = 0
         self.persist()
 
     def update_hot_replica(

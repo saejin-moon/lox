@@ -244,7 +244,7 @@ class OrchestratorConfig:
     evalue_use_tiebreaker: bool = True
     evalue_scale_r: float | None = None
     purify_interval: int = 5
-    purify_min_loc_reduction: float = 0.20
+    purify_min_loc_reduction: float = 0.10
     purify_non_inferiority_margin: float = 0.25
     hot_stall_threshold: int = 2
     hot_valley_tolerance: float = 0.50
