@@ -115,6 +115,7 @@ def run_inner_loop(
     purify_min_loc_reduction: float,
     auditor_min_frac: float,
     always_audit_passes: bool,
+    enable_llm_auditor: bool = False,
     plateau_patience: int,
     extra_coder_specs: list[dict[str, Any]] | None = None,
     extra_coder_handlers: dict[str, Any] | None = None,
@@ -511,12 +512,16 @@ def run_inner_loop(
 
         raw_findings: list[AuditFinding] = []
         verified_findings: list[AuditFinding] = []
-        should_aud, _why = ExecutionAuditor.should_audit(
-            contract_score=c_score,
-            dev_runs=diag_runs,
-            base_runs=base_diag_runs,
-            purify_loc_miss=purify_loc_miss,
-            always_audit_passes=always_audit_passes,
+        should_aud, _why = (
+            ExecutionAuditor.should_audit(
+                contract_score=c_score,
+                dev_runs=diag_runs,
+                base_runs=base_diag_runs,
+                purify_loc_miss=purify_loc_miss,
+                always_audit_passes=always_audit_passes,
+            )
+            if enable_llm_auditor
+            else (False, "llm_auditor_disabled")
         )
         iter_auditor_raw_text = ""
         if should_aud:

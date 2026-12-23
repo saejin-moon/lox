@@ -244,6 +244,8 @@ def compute_hazard_cliffs(
         at_risk -= len(bucket_runs)
 
     # Axis 2: Episode step-horizon survival curve
+    # Skip undifferentiated catch-all step buckets (>= 70% of failures) so Axis 3
+    # cause/vital clusters can rank instead of repeating one broad horizon bucket.
     by_steps: dict[tuple[int, str], list[RunRecord]] = defaultdict(list)
     for r in runs:
         by_steps[_step_bucket(r.steps)].append(r)
@@ -255,7 +257,8 @@ def compute_hazard_cliffs(
         d_t = len(ev_runs)
         if at_risk > 0:
             surv *= 1.0 - (float(d_t) / float(at_risk))
-        if d_t >= eff_min_events:
+        is_catch_all = total_events > 0 and (float(d_t) / float(total_events)) >= 0.70
+        if d_t >= eff_min_events and not is_catch_all:
             candidates.append(
                 _summarize_bucket(
                     axis="steps",

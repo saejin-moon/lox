@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -11,6 +12,8 @@ import numpy as np
 
 from lox.core.records import RunRecord
 from lox.lang.validate import ValidationResult
+
+_LOG = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from lox.author._contracts import ContractScore
@@ -197,6 +200,29 @@ def format_cohort_telemetry(
     if act_totals:
         top_acts = ", ".join(f"{a}:{c}" for a, c in act_totals.most_common(10))
         lines.append(f"- actions: {top_acts}")
+        # Domain-agnostic coverage diff against the native Action enum
+        try:
+            from lox.env.actions import Action as _Action
+
+            used_names = {
+                a.split("(", 1)[1].split(",", 1)[0].strip()
+                if a.startswith("seq(")
+                else a
+                for a in act_totals
+            }
+            untouched = sorted(
+                m.name
+                for m in _Action
+                if m.name not in used_names
+                and m.name not in ("N", "S", "E", "W", "NE", "NW", "SE", "SW", "MORE", "ESC", "WAIT")
+            )
+            if untouched:
+                lines.append(
+                    f"- untouched_actions (0% used, {len(untouched)}): "
+                    + ", ".join(untouched[:24])
+                )
+        except Exception as exc:
+            _LOG.warning("Failed computing untouched action coverage: %s", exc)
     if aux_vals:
         aux_parts: list[str] = []
         for ak in sorted(aux_vals.keys()):

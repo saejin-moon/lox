@@ -224,8 +224,12 @@ class TemperingArchive:
             label=f"promoted_g{generation}_W{verdict.wealth:.1f}",
         )
         self.cold_trunk = promoted
-        # Sync hot_replica onto promoted only if it equals/improves over existing hot_replica
-        if promoted.primary_metric >= self.hot_replica.primary_metric:
+        # Sync hot_replica onto promoted when it equals/improves over hot_replica,
+        # OR always on PURIFY so HOT never stays stuck on pre-PURIFY bloated code.
+        if (
+            str(mode).upper() == "PURIFY"
+            or promoted.primary_metric >= self.hot_replica.primary_metric
+        ):
             self.hot_replica = ArchivedPolicy.from_snapshot(
                 policy,
                 primary_metric=verdict.cand_mean_primary,

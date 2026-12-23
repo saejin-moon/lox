@@ -629,7 +629,13 @@ class WorkspaceTools:
         for rel, _src, loc, syms, edges in entries:
             sym_str = f" | defs: {', '.join(syms[:16])}" if syms else ""
             monolith_note = (
-                " [>400 LOC: consider extracting skills/]" if loc > 400 else ""
+                " [>400 LOC: consider extracting skills/]"
+                if loc > 400
+                else (
+                    " [>=270 LOC: near 300-SLOC cap—split before adding code]"
+                    if loc >= 270
+                    else ""
+                )
             )
             lines_out.append(f"- `{rel}` ({loc} LOC){monolith_note}{sym_str}")
             if total_loc > inline_max_total_loc and edges:

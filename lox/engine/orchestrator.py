@@ -39,7 +39,7 @@ from lox.author.workspace_tools import WorkspaceTools
 from lox.core.records import RunRecord
 from lox.datasets.wiki import DEFAULT_WIKI_DB
 from lox.db.run_store import RunStore
-from lox.db.schema import get_schema_markdown
+from lox.db.schema import connect_db, get_schema_markdown
 from lox.engine._benchmark import FrozenBenchmarkRunner, benchmark_seeds
 from lox.engine._campaign import run_campaign_loop
 from lox.engine._inner_loop import run_inner_loop
@@ -263,6 +263,7 @@ class OrchestratorConfig:
     pilot_seeds_n: int = DEFAULT_PILOT_SEEDS_N
     blind_verify_seeds_n: int = DEFAULT_BLIND_VERIFY_SEEDS_N
     always_audit_passes: bool = False
+    enable_llm_auditor: bool = False
     enable_regression_floor: bool | None = None
     pre_gate_probe_ckpts: int = DEFAULT_PRE_GATE_PROBE_CKPTS
     async_frozen_benchmark: bool = False
@@ -641,6 +642,37 @@ class Orchestrator:
                 }
 
             recent_history = self.run_store.format_recent_history(limit=10)
+            if self.archive.gens_since_promotion >= 2:
+                try:
+                    cur_d = max(1, int(baseline_mean))
+                    con_ex = connect_db(self.run_store.db_path, read_only=True)
+                    try:
+                        ex_rows = con_ex.execute(
+                            """
+                            SELECT role, max_depth, turns, score, end_reason,
+                                   substr(coalesce(summary_digest,''), 1, 120)
+                            FROM expert_runs
+                            WHERE source != 'nle_reference'
+                              AND run_id NOT LIKE 'nle_ref_trace_%'
+                              AND max_depth >= ? AND max_depth <= ?
+                            ORDER BY max_depth ASC, score DESC
+                            LIMIT 5
+                            """,
+                            [cur_d + 1, cur_d + 5],
+                        ).fetchall()
+                    finally:
+                        con_ex.close()
+                    if ex_rows:
+                        ex_lines = [
+                            "\n### Real Human Reference Contrast (stalled >=2 gens; next depth tier)"
+                        ]
+                        for rl, md, tn, sc, er, dig in ex_rows:
+                            ex_lines.append(
+                                f"- {rl} depth={md} turns={tn} score={sc} end={er} | {dig.replace(chr(10), ' ')}"
+                            )
+                        recent_history = (recent_history + "\n" + "\n".join(ex_lines)).strip()
+                except Exception as exc:
+                    _LOG.warning("Failed loading expert_runs stall contrast: %s", exc)
             archive_summary = self.archive.format_summary()
             frontier_summary = self._resolve_frontier_summary()
             schema_md = get_schema_markdown()
@@ -714,6 +746,7 @@ class Orchestrator:
                 purify_min_loc_reduction=cfg.purify_min_loc_reduction,
                 auditor_min_frac=cfg.auditor_min_frac,
                 always_audit_passes=cfg.always_audit_passes,
+                enable_llm_auditor=cfg.enable_llm_auditor,
                 plateau_patience=cfg.plateau_patience,
                 extra_coder_specs=frontier_specs or None,
                 extra_coder_handlers=frontier_handlers or None,

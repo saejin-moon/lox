@@ -168,14 +168,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--max-tokens",
         type=int,
-        default=32768,
-        help="Max completion tokens (including reasoning) per Strategist/Coder turn.",
+        default=8192,
+        help="Max completion tokens (including reasoning) per Builder/Coder turn.",
+    )
+    p.add_argument(
+        "--strategist-reasoning-effort",
+        default=None,
+        help="Optional reasoning effort override for ProactiveStrategist (none/low/medium/high/xhigh).",
+    )
+    p.add_argument(
+        "--strategist-max-tokens",
+        type=int,
+        default=None,
+        help="Optional max completion tokens override for ProactiveStrategist (e.g. 16384).",
+    )
+    p.add_argument(
+        "--strategist-turns",
+        type=int,
+        default=8,
+        help="Max turns per generation for ProactiveStrategist.",
+    )
+    p.add_argument(
+        "--enable-llm-auditor",
+        action="store_true",
+        help="Enable optional LLM ExecutionAuditor calls (default: mechanical-only verification).",
     )
     p.add_argument(
         "--auditor-max-tokens",
         type=int,
-        default=16384,
-        help="Max completion tokens for ExecutionAuditor.",
+        default=4096,
+        help="Max completion tokens for ExecutionAuditor (when enabled).",
     )
     p.add_argument("--routing", default="", help="OpenRouter routing suffix.")
     p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) // 2))
@@ -312,8 +334,19 @@ def build_role_llm_configs(
             if args.strategist_base_url is not None
             else (args.base_url if strat_same_prov else None)
         ),
-        max_tokens=max(1024, int(args.max_tokens)),
-        reasoning_effort=args.reasoning_effort,
+        max_tokens=max(
+            1024,
+            int(
+                args.strategist_max_tokens
+                if args.strategist_max_tokens is not None
+                else args.max_tokens
+            ),
+        ),
+        reasoning_effort=(
+            args.strategist_reasoning_effort
+            if args.strategist_reasoning_effort is not None
+            else args.reasoning_effort
+        ),
         routing=args.routing
         if strat_same_prov or str(strat_prov).lower() == "openrouter"
         else "",
@@ -427,6 +460,7 @@ def main(argv: list[str] | None = None) -> int:
         enable_regression_floor=bool(args.regression_floor)
         and not bool(args.no_regression_floor),
         async_frozen_benchmark=bool(args.async_frozen_benchmark),
+        enable_llm_auditor=bool(args.enable_llm_auditor),
         max_cost_usd=args.max_cost_usd,
         max_wall_hours=args.max_wall_hours,
     )
@@ -472,7 +506,10 @@ def main(argv: list[str] | None = None) -> int:
             archive=archive,
             run_store=run_store,
             eval_pool=eval_pool,
-            strategist=ProactiveStrategist(strat_cfg.make_caller()),
+            strategist=ProactiveStrategist(
+                strat_cfg.make_caller(),
+                max_turns=max(2, int(args.strategist_turns)),
+            ),
             auditor=ExecutionAuditor(aud_cfg.make_caller()),
             coder_llm_fn=coder_cfg.make_caller(),
             workspace_dir=workspace_dir,

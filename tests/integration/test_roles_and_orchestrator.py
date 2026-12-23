@@ -875,8 +875,8 @@ def test_orchestrator_capability_hot_valley_and_purify(tmp_path: Path) -> None:
     assert sum_purify.promoted is True
     assert arch_purify.cold_trunk.policy_hash == compute_policy_hash(POLICY_PURIFIED)
     assert arch_purify.cold_trunk.total_loc < PolicySnapshot(POLICY_BLOATED).total_loc
-    # Stronger hot_replica (6.0) MUST NOT be overwritten by PURIFY cold_trunk promotion (~4.1)!
-    assert arch_purify.hot_replica.policy_hash == compute_policy_hash(POLICY_BETTER)
+    # PURIFY syncs hot_replica onto the purified cold_trunk so HOT never re-debugs pre-PURIFY bloat.
+    assert arch_purify.hot_replica.policy_hash == compute_policy_hash(POLICY_PURIFIED)
 
 
 # ---------------------------------------------------------------------------
