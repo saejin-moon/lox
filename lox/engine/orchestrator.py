@@ -267,6 +267,9 @@ class OrchestratorConfig:
     enable_regression_floor: bool | None = None
     pre_gate_probe_ckpts: int = DEFAULT_PRE_GATE_PROBE_CKPTS
     async_frozen_benchmark: bool = False
+    enable_feature_incubation: bool = True
+    feature_incubation_gens: int = 3
+    feature_stall_trigger: int = 3
     max_cost_usd: float | None = None
     max_wall_hours: float | None = None
     max_consecutive_gen_failures: int = DEFAULT_MAX_CONSECUTIVE_GEN_FAILURES
@@ -403,6 +406,8 @@ class Orchestrator:
         self._reg_floor_mgr = RegressionFloorManager()
         self._incumbent_cache: dict[IncumbentCacheKey, RunRecord] = {}
         self._benchmark_runner = FrozenBenchmarkRunner()
+        self._incubation_action: str = ""
+        self._incubation_gens_left: int = 0
         starter_code, starter_skills = build_clean_option_a_starter()
         self._gen0_snapshot = PolicySnapshot(
             policy_code=starter_code, skills=starter_skills
@@ -865,6 +870,8 @@ class Orchestrator:
                     mode=mode,
                 )
                 promoted = True
+                self._incubation_action = ""
+                self._incubation_gens_left = 0
                 if enable_reg_floor:
                     self._reg_floor_mgr.update_from_incumbent(
                         promoted_ckpt.policy,
@@ -902,12 +909,85 @@ class Orchestrator:
                             best_hot_ckpt.policy, best_hot_v, generation=gen_idx
                         )
                         hot_updated = True
+                # Option B: Protected FEATURE incubation branch for untouched native actions.
+                # Lets an orthogonal new capability (e.g. PICKUP, WIELD, PRAY) mature on
+                # hot_replica for up to `feature_incubation_gens` gens if it executes the
+                # target action cleanly (0 exceptions, no catastrophic collapse).
+                incubated = False
+                tgt_act = str(getattr(contract, "target_action", "") or "").strip().upper()
+                if (
+                    not hot_updated
+                    and mode == "CAPABILITY"
+                    and cfg.enable_feature_incubation
+                    and tgt_act
+                    and inner_out.checkpoints
+                ):
+                    if tgt_act != self._incubation_action:
+                        self._incubation_action = tgt_act
+                        self._incubation_gens_left = max(1, int(cfg.feature_incubation_gens))
+                    cold_floor = 0.50 * float(self.archive.cold_trunk.primary_metric)
+
+                    def _uses_target_action(ck: InnerCheckpoint) -> bool:
+                        for rr in ck.dev_runs:
+                            for ak, av in (rr.action_hist or {}).items():
+                                if int(av) <= 0:
+                                    continue
+                                head = (
+                                    ak.split("(", 1)[1].split(",", 1)[0].strip().upper()
+                                    if ak.startswith("seq(")
+                                    else str(ak).strip().upper()
+                                )
+                                if head == tgt_act:
+                                    return True
+                        return False
+
+                    inc_cands = [
+                        ck
+                        for ck in inner_out.checkpoints
+                        if not _ckpt_has_exception(ck)
+                        and float(ck.mean_primary) >= cold_floor
+                        and _uses_target_action(ck)
+                    ]
+                    if inc_cands and self._incubation_gens_left > 0:
+                        best_inc = max(inc_cands, key=lambda ck: float(ck.mean_primary))
+                        inc_verdict = EValueVerdict(
+                            status="REJECT_MAX_N",
+                            wealth=0.0,
+                            reverse_wealth=0.0,
+                            n_pairs=len(best_inc.dev_runs),
+                            wins=0,
+                            losses=0,
+                            ties=0,
+                            mean_delta=float(best_inc.mean_primary)
+                            - float(self.archive.cold_trunk.primary_metric),
+                            cand_mean_primary=float(best_inc.mean_primary),
+                            inc_mean_primary=float(self.archive.cold_trunk.primary_metric),
+                            cand_exceptions=0,
+                            inc_exceptions=0,
+                            reason=f"FEATURE incubation ({tgt_act}, {self._incubation_gens_left} gen(s) left)",
+                            cand_runs=list(best_inc.dev_runs),
+                            inc_runs=[],
+                        )
+                        self.archive.update_hot_replica(
+                            best_inc.policy, inc_verdict, generation=gen_idx
+                        )
+                        hot_updated = True
+                        incubated = True
+                        self._incubation_gens_left -= 1
+                        ui.info(
+                            f"[feature incubate] Kept `{best_inc.policy_hash[:8]}` on HOT "
+                            f"using `{tgt_act}` (mean={best_inc.mean_primary:.3f}, left={self._incubation_gens_left})"
+                        )
+                    elif self._incubation_gens_left <= 0:
+                        self._incubation_action = ""
+
                 if mode == "PURIFY":
                     self.archive.record_purify_failed(interval=cfg.purify_interval)
-                self.archive.record_no_change(
-                    generation=gen_idx,
-                    hot_reset_after_stalls=cfg.hot_reset_after_stalls,
-                )
+                if not incubated:
+                    self.archive.record_no_change(
+                        generation=gen_idx,
+                        hot_reset_after_stalls=cfg.hot_reset_after_stalls,
+                    )
 
             materialize_policy(
                 self.archive.cold_trunk.to_snapshot(), self.workspace_dir

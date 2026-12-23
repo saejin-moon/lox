@@ -3395,3 +3395,148 @@ def test_permissive_gate_allows_stepping_stones_and_blocks_catastrophic_drops() 
     ok, msg = evaluate_permissive_guard(bad_exc, _cohort(1.40, n=10))
     assert ok is False
     assert "exception" in msg
+
+
+def test_feature_incubation_and_scoped_focus_inlining(tmp_path: Path) -> None:
+    from lox.author.workspace_tools import WorkspaceTools
+    from lox.db.run_store import RunStore
+    from lox.engine.orchestrator import Orchestrator, OrchestratorConfig
+
+    ws = tmp_path / "ws_focus"
+    sk_dir = ws / "skills"
+    sk_dir.mkdir(parents=True)
+    # Create >600 LOC across 3 files so full inline cap is exceeded
+    (ws / "policy.py").write_text(
+        "from skills.a import fn_a\nclass Policy:\n    def step(self, s):\n        return fn_a(s)\n",
+        encoding="utf-8",
+    )
+    (sk_dir / "a.py").write_text(
+        "def fn_a(s):\n    return 0\n" + ("\n# pad a" * 350),
+        encoding="utf-8",
+    )
+    (sk_dir / "b.py").write_text(
+        "def fn_b_unused():\n    return 1\n" + ("\n# pad b" * 350),
+        encoding="utf-8",
+    )
+    store = RunStore(db_path=str(tmp_path / "focus.duckdb"))
+    tools = WorkspaceTools(workspace_dir=ws, run_store=store)
+    desc = tools.describe_workspace(focus_files={"skills/a.py"})
+    assert "```python:policy.py" in desc
+    assert "```python:skills/a.py" in desc
+    assert "```python:skills/b.py" not in desc
+    assert "fn_b_unused" in desc
+
+    # Verify FEATURE incubation keeps an exception-free PICKUP candidate on HOT
+    pol_feat = POLICY_BASE + "\n# PICKUP_FEAT\n"
+    arch = TemperingArchive(
+        PolicySnapshot(policy_code=POLICY_BASE),
+        db_path=str(tmp_path / "inc.duckdb"),
+        initial_primary=2.0,
+    )
+    arch.gens_since_promotion = 2
+
+    class _FakePool:
+        def evaluate(
+            self,
+            policy_code: str,
+            seeds: list[int],
+            skills: dict[str, str] | None = None,
+            max_steps: int = 100,
+            cohort_id: str = "",
+            store_replay_bytes: bool = False,
+            **_: Any,
+        ) -> list[RunRecord]:
+            is_feat = "PICKUP_FEAT" in policy_code
+            return [
+                RunRecord(
+                    run_id=f"{cohort_id}_{s}",
+                    policy_hash="feat" if is_feat else "base",
+                    seed=s,
+                    primary_metric=1.6 if is_feat else 2.0,
+                    steps=40,
+                    terminal_reason="death",
+                    action_hist={"PICKUP": 3} if is_feat else {"WAIT": 10},
+                )
+                for s in seeds
+            ]
+
+    def strat_llm(*_: Any) -> dict[str, Any]:
+        return {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "sc1",
+                    "function": {
+                        "name": "submit_contract",
+                        "arguments": json.dumps(
+                            {
+                                "strategic_brief": "Incubate PICKUP capability.",
+                                "target_cliff_id": "",
+                                "target_module": "skills/forage.py",
+                                "target_action": "PICKUP",
+                                "contract_code": DEFAULT_CAPABILITY_CONTRACT_CODE,
+                            }
+                        ),
+                    },
+                }
+            ],
+        }
+
+    step_n = {"n": 0}
+
+    def coder_llm(*_: Any) -> dict[str, Any]:
+        step_n["n"] += 1
+        if step_n["n"] == 1:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "h1",
+                        "function": {
+                            "name": "record_hypotheses",
+                            "arguments": json.dumps({"hypotheses": ["H1: a", "H2: b"]}),
+                        },
+                    },
+                    {
+                        "id": "e1",
+                        "function": {
+                            "name": "python_slice_logs",
+                            "arguments": json.dumps({"code": "print(len(runs))"}),
+                        },
+                    },
+                    {
+                        "id": "w1",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps({"path": "policy.py", "content": pol_feat}),
+                        },
+                    },
+                ],
+            }
+        return {"content": "Done."}
+
+    orch = Orchestrator(
+        archive=arch,
+        run_store=store,
+        eval_pool=_FakePool(),  # type: ignore[arg-type]
+        strategist=ProactiveStrategist(strat_llm),
+        auditor=ExecutionAuditor(lambda *a: {"content": '{"findings": []}'}),
+        coder_llm_fn=coder_llm,
+        workspace_dir=tmp_path / "ws_inc",
+        config=OrchestratorConfig(
+            max_inner_iters=1,
+            base_seeds_n=4,
+            dev_seeds_n=4,
+            evalue_gate_method="permissive",
+            evalue_batch_size=8,
+            evalue_max_n=8,
+            smoke_steps=10,
+            feature_incubation_gens=2,
+        ),
+    )
+    summary = orch.run_generation(1)
+    assert summary.promoted is False
+    assert summary.hot_updated is True
+    assert arch.hot_replica.policy_hash == compute_policy_hash(pol_feat)
+    assert arch.cold_trunk.policy_hash == compute_policy_hash(POLICY_BASE)
+    assert orch._incubation_gens_left == 1

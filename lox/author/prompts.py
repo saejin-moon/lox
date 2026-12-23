@@ -283,6 +283,14 @@ _TOOL_SUBMIT_CONTRACT = _fn_spec(
             "type": "string",
             "description": "Bracketed cluster ID from Hazard Cliffs, or ''.",
         },
+        "target_module": {
+            "type": "string",
+            "description": "Optional single primary module to edit/create (e.g. 'skills/forage.py') so Coder inlines it in full alongside policy.py.",
+        },
+        "target_action": {
+            "type": "string",
+            "description": "Optional untouched native Action member (e.g. 'PICKUP', 'WIELD', 'PRAY') to incubate on HOT branch for up to 3 gens without killing immature code.",
+        },
         "contract_code": {
             "type": "string",
             "description": "Python defining evaluate_contract(cohort, baseline).",

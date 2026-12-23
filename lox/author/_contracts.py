@@ -81,6 +81,8 @@ class GenerationContract:
     target_cliff_id: str
     contract_code: str
     mode: GateMode = "CAPABILITY"
+    target_module: str = ""
+    target_action: str = ""
 
 
 def _compile_contract_fn(contract_code: str, max_loop_ticks: int) -> Any:

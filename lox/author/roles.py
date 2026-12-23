@@ -288,6 +288,8 @@ class ProactiveStrategist:
                     c_code = str(args.get("contract_code") or "")
                     brief = str(args.get("strategic_brief") or "Target bottleneck.")
                     cliff_id = str(args.get("target_cliff_id") or "")
+                    tgt_mod = str(args.get("target_module") or "").strip()
+                    tgt_act = str(args.get("target_action") or "").strip().upper()
                     err_msg = self._validate_submitted_contract(
                         c_code, mode=mode, base_runs=base_runs
                     )
@@ -305,6 +307,8 @@ class ProactiveStrategist:
                             target_cliff_id=cliff_id,
                             contract_code=c_code,
                             mode=mode,
+                            target_module=tgt_mod,
+                            target_action=tgt_act,
                         )
                     ui.tool_call(
                         turn + 1,
@@ -590,9 +594,14 @@ class DiagnosticianCoderSession:
             ]
         )
 
+        focus_set = (
+            {str(self.contract.target_module).strip()}
+            if getattr(self.contract, "target_module", "")
+            else None
+        )
         dynamic_parts: list[str] = [
             f"### Current Attempt (iteration={self.iteration + 1}, phase={phase_tag})",
-            tools.describe_workspace(),
+            tools.describe_workspace(focus_files=focus_set),
         ]
         if best_ckpt_banner:
             dynamic_parts.append(f"\n### Best Checkpoint\n{best_ckpt_banner}")
