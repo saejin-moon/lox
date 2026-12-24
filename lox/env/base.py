@@ -126,9 +126,7 @@ class BenchmarkAdapter(abc.ABC):
         runner = compiled.create_runner()
         h_kwargs: dict[str, Any] = {"max_steps": max_steps}
         if self.name == "nethack" and policy_code:
-            from lox.env.harness import policy_handles_menus
-
-            h_kwargs["allow_menu_linger"] = policy_handles_menus(policy_code, skills)
+            h_kwargs["allow_menu_linger"] = True
         harness = self.create_harness(**h_kwargs)
         try:
             st = harness.reset(seed=seed)
@@ -141,7 +139,8 @@ class BenchmarkAdapter(abc.ABC):
                 acts.append(str(info.get("action_name", "")))
                 if done:
                     break
-            exc_cnt = int(getattr(runner, "policy_exceptions", 0) or 0)
+            exc_raw = getattr(runner, "policy_exceptions", None)
+            exc_cnt = 0 if exc_raw is None else int(exc_raw)
             if exc_cnt > 0:
                 last_err = str(
                     getattr(runner, "last_exception_msg", "") or "policy exception"

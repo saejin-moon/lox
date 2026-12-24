@@ -381,7 +381,7 @@ class NetHackScenariosAdapter(NetHackAdapter):
         role: str = "val-hum-law-fem",
         max_steps: int = 25000,
         lean_obs: bool = True,
-        allow_menu_linger: bool = False,
+        allow_menu_linger: bool = True,
         **kwargs: Any,
     ) -> NetHackScenarioHarness:
         _ = lean_obs
@@ -409,11 +409,9 @@ def run_scenario_gate(
     Returns structured results (`passed_count`, `total_count`, `exceptions`,
     `prompt_livelocks`, `scenario_results`).
     """
-    from lox.env.harness import policy_handles_menus
     from lox.lang.compiler import compile_policy_package
 
     compiled = compile_policy_package(policy_code, "", skills=dict(skills or {}))
-    handles_menus = policy_handles_menus(policy_code, dict(skills or {}))
 
     if scenarios is not None:
         target_list = list(scenarios)
@@ -434,7 +432,7 @@ def run_scenario_gate(
         harness = NetHackScenarioHarness(
             scenario=sc_name,
             max_steps=max_steps,
-            allow_menu_linger=handles_menus,
+            allow_menu_linger=True,
         )
         try:
             state = harness.reset(seed=sc_seed, scenario=sc_name)
@@ -487,7 +485,8 @@ def run_scenario_gate(
             if last_end_reason == "running" and steps_done >= max(10, int(max_steps)):
                 last_end_reason = "max_steps"
 
-            exc_cnt = int(getattr(runner, "policy_exceptions", 0) or 0)
+            exc_raw = getattr(runner, "policy_exceptions", None)
+            exc_cnt = 0 if exc_raw is None else int(exc_raw)
             resolved_prompt = (not livelocked) and (
                 not sc_name.startswith("prompt_torture_")
                 or (

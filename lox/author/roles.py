@@ -224,6 +224,8 @@ class ProactiveStrategist:
                     c_code = str(parsed["contract_code"])
                     brief = str(parsed.get("strategic_brief") or "Target bottleneck.")
                     cliff_id = str(parsed.get("target_cliff_id") or "")
+                    tgt_mod = str(parsed.get("target_module") or "").strip()
+                    tgt_act = str(parsed.get("target_action") or "").strip().upper()
                     err_msg = self._validate_submitted_contract(
                         c_code, mode=mode, base_runs=base_runs
                     )
@@ -233,6 +235,8 @@ class ProactiveStrategist:
                             target_cliff_id=cliff_id,
                             contract_code=c_code,
                             mode=mode,
+                            target_module=tgt_mod,
+                            target_action=tgt_act,
                         )
                     messages.append({"role": "assistant", "content": content})
                     messages.append({"role": "user", "content": err_msg})
@@ -403,7 +407,7 @@ class ProactiveStrategist:
                     and isinstance(node.args[0], _ast.Constant)
                     and isinstance(node.args[0].value, str)
                     and node.args[0].value in _bad_top_level
-                    and node.func.value.id not in ("aux", "aux_metrics", "ps", "penultimate", "penultimate_state")
+                    and node.func.value.id in ("r", "row", "rec", "run")
                 ):
                     k = node.args[0].value
                     return f"CONTRACT_VALIDATION_ERROR: Invalid top-level key `{k}` — {_bad_top_level[k]}"
@@ -413,7 +417,7 @@ class ProactiveStrategist:
                     and isinstance(node.slice, _ast.Constant)
                     and isinstance(node.slice.value, str)
                     and node.slice.value in _bad_top_level
-                    and node.value.id not in ("aux", "aux_metrics", "ps", "penultimate", "penultimate_state")
+                    and node.value.id in ("r", "row", "rec", "run")
                 ):
                     k = node.slice.value
                     return f"CONTRACT_VALIDATION_ERROR: Invalid top-level key `{k}` — {_bad_top_level[k]}"
@@ -577,9 +581,16 @@ class DiagnosticianCoderSession:
         pol_before, sk_before = tools.snapshot_workspace()
         hash_before = compute_policy_hash(pol_before, sk_before)
 
+        tgt_mod_s = str(getattr(self.contract, "target_module", "") or "").strip()
+        tgt_act_s = str(getattr(self.contract, "target_action", "") or "").strip()
+        target_line = (
+            f"Mode: `{self.contract.mode}` | Parent: `{hash_before[:8]}` | Target cliff: `{self.contract.target_cliff_id or '-'}`"
+            + (f" | Target module: `{tgt_mod_s}`" if tgt_mod_s else "")
+            + (f" | Target action (incubate): `{tgt_act_s}`" if tgt_act_s else "")
+        )
         shared_prefix = "\n".join(
             [
-                f"Mode: `{self.contract.mode}` | Target cliff: `{self.contract.target_cliff_id or '-'}`",
+                target_line,
                 f"Strategic Brief: {self.contract.strategic_brief}",
                 f"\n### Acceptance Contract\n```python\n{self.contract.contract_code.strip()}\n```",
                 f"\n### Archive Summary\n{self._archive_summary or '(none)'}",
@@ -870,7 +881,7 @@ class DiagnosticianCoderSession:
                     _append_user_notice(
                         self.messages,
                         "Budget notice: 4 turns remain in this iteration. "
-                        "Finish diagnosis, apply your workspace edits now (`edit_file` / `write_file`), and reserve a turn for `validate_workspace`.",
+                        "If diagnosis is complete, apply your workspace edits now (`edit_file` / `write_file`) and reserve a turn for `validate_workspace`.",
                     )
                 elif (
                     not changed_files
@@ -879,8 +890,7 @@ class DiagnosticianCoderSession:
                 ):
                     _append_user_notice(
                         self.messages,
-                        "Final turn: apply your edit right now (`edit_file` / `write_file`) "
-                        "or briefly explain why no edit is needed.",
+                        "Final turn: apply your edit if confident, or cleanly report that diagnosis is inconclusive / no edit is needed.",
                     )
                 elif (
                     changed_files

@@ -315,11 +315,22 @@ def _compact_before_cutoff(
                     compacted.append(m)
                     continue
             if len(raw_c) > max_old_chars:
-                keep_chars = (
-                    min(head_chars, 400)
-                    if t_nm in ("trace_window", "grep_code")
-                    else head_chars
-                )
+                if t_nm == "trace_window":
+                    # Preserve header + final step table rows instead of dropping the table.
+                    keep_h = 350
+                    keep_t = min(1_100, max(400, head_chars))
+                    compacted.append(
+                        {
+                            **m,
+                            "content": (
+                                f"{raw_c[:keep_h]}\n"
+                                f"... [compacted middle of `{t_nm}`: {len(raw_c)} chars] ...\n"
+                                f"{raw_c[-keep_t:]}"
+                            ),
+                        }
+                    )
+                    continue
+                keep_chars = min(head_chars, 400) if t_nm == "grep_code" else head_chars
                 compacted.append(
                     {
                         **m,

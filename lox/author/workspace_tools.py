@@ -592,11 +592,6 @@ class WorkspaceTools:
                     for sub in ast.walk(tree):
                         if isinstance(sub, ast.Name):
                             all_name_refs[sub.id] = all_name_refs.get(sub.id, 0) + 1
-                        elif isinstance(sub, ast.alias):
-                            alias_nm = sub.asname or sub.name
-                            all_name_refs[alias_nm] = (
-                                all_name_refs.get(alias_nm, 0) + 1
-                            )
                         elif isinstance(sub, ast.Attribute):
                             all_name_refs[sub.attr] = all_name_refs.get(sub.attr, 0) + 1
                     for node in tree.body:
@@ -649,13 +644,9 @@ class WorkspaceTools:
         for rel, _src, loc, syms, edges in entries:
             sym_str = f" | defs: {', '.join(syms[:16])}" if syms else ""
             monolith_note = (
-                " [>400 LOC: consider extracting skills/]"
-                if loc > 400
-                else (
-                    " [>=270 LOC: near 300-SLOC cap—split before adding code]"
-                    if loc >= 270
-                    else ""
-                )
+                " [>=270 SLOC: near 300-SLOC cap—split before adding code]"
+                if loc >= 270
+                else ""
             )
             lines_out.append(f"- `{rel}` ({loc} LOC){monolith_note}{sym_str}")
             if total_loc > inline_max_total_loc and edges:
@@ -663,7 +654,7 @@ class WorkspaceTools:
 
         if dead_defs:
             lines_out.append(
-                f"Potentially unreachable defs (0 refs across workspace): {', '.join(dead_defs[:20])}"
+                f"Potentially unreachable defs (0 call/name/attr refs across workspace, excludes policy.py): {', '.join(dead_defs[:20])}"
             )
 
         if total_loc <= inline_max_total_loc and total_chars <= inline_max_total_chars:

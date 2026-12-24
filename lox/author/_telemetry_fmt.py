@@ -192,24 +192,27 @@ def format_cohort_telemetry(
         + ", ".join(f"{k}:{v}" for k, v in sorted(term_counts.items())),
     ]
     if cause_counts:
-        top_causes = ", ".join(f"{c}:{n}" for c, n in cause_counts.most_common(6))
+        top_causes = ", ".join(f"{c}:{n}" for c, n in cause_counts.most_common(10))
         lines.append(f"- death_causes: {top_causes}")
     if hunger_counts:
         h_str = ", ".join(f"h{k}:{v}" for k, v in sorted(hunger_counts.items()))
         lines.append(f"- final_hunger_state: {h_str}")
     if act_totals:
-        top_acts = ", ".join(f"{a}:{c}" for a, c in act_totals.most_common(10))
+        top_acts = ", ".join(f"{a}:{c}" for a, c in act_totals.most_common(12))
         lines.append(f"- actions: {top_acts}")
         # Domain-agnostic coverage diff against the native Action enum
         try:
             from lox.env.actions import Action as _Action
 
-            used_names = {
-                a.split("(", 1)[1].split(",", 1)[0].strip()
-                if a.startswith("seq(")
-                else a
-                for a in act_totals
-            }
+            used_names: set[str] = set()
+            for a_key in act_totals:
+                if a_key.startswith("seq(") and a_key.endswith(")"):
+                    for tok in a_key[4:-1].split(","):
+                        nm = tok.strip()
+                        if nm:
+                            used_names.add(nm)
+                else:
+                    used_names.add(a_key)
             untouched = sorted(
                 m.name
                 for m in _Action
@@ -218,8 +221,8 @@ def format_cohort_telemetry(
             )
             if untouched:
                 lines.append(
-                    f"- untouched_actions (0% used, {len(untouched)}): "
-                    + ", ".join(untouched[:24])
+                    f"- untouched_actions (diagnostic only — tie any target to an observed bottleneck; {len(untouched)} at 0%): "
+                    + ", ".join(untouched)
                 )
         except Exception as exc:
             _LOG.warning("Failed computing untouched action coverage: %s", exc)
@@ -244,7 +247,22 @@ def format_cohort_telemetry(
             r.seed,
         ),
     )
-    for r in ordered[: max(1, int(max_rows))]:
+    row_limit = max(1, int(max_rows))
+    if len(ordered) > row_limit and row_limit >= 4:
+        best_k = min(3, max(1, row_limit // 4))
+        worst_k = row_limit - best_k
+        picked_ids = {r.run_id for r in ordered[:worst_k]}
+        best_tail = [
+            r
+            for r in sorted(
+                runs, key=lambda r: (-float(r.primary_metric), -int(r.steps), int(r.seed))
+            )
+            if r.run_id not in picked_ids
+        ][:best_k]
+        selected_rows = ordered[:worst_k] + best_tail
+    else:
+        selected_rows = ordered[:row_limit]
+    for r in selected_rows:
         fns = ",".join(
             f"{fn}:{cnt}"
             for fn, cnt in sorted(

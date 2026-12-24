@@ -268,8 +268,11 @@ class RunStore:
         try:
             try:
                 con.execute("SET enable_external_access = false")
-            except Exception:
-                pass
+            except Exception as sec_exc:
+                _LOG.warning(
+                    "Failed disabling DuckDB external access in query_sql: %s",
+                    sec_exc,
+                )
             cur = con.execute(final_sql)
             cols = [d[0] for d in (cur.description or ())]
             rows = cur.fetchmany(int(max_rows))
@@ -383,7 +386,8 @@ class RunStore:
                 return ""
             rows = con.execute(
                 """
-                SELECT gen_idx, mode, track, baseline_mean_primary, inner_iterations,
+                SELECT gen_idx, mode, track, parent_hash, target_cliff_id,
+                       baseline_mean_primary, inner_iterations,
                        inner_exit_reason, promoted, hot_updated, verdicts_json,
                        strategic_brief
                 FROM generations
@@ -402,22 +406,25 @@ class RunStore:
             return "(no prior generations yet)"
 
         lines = [
-            "gen|mode|track|base|iters(exit)|outcome|verdicts|brief",
+            "gen|mode|track|parent|cliff|base|iters(exit)|outcome|verdicts|brief",
         ]
         for r in reversed(rows):
-            gi, md, trk, bmp, ii, ex, prom, hot, v_j, brief = r
+            gi, md, trk, ph, cliff, bmp, ii, ex, prom, hot, v_j, brief = r
             try:
                 verdicts = json.loads(str(v_j or "[]"))
-            except Exception:
+            except Exception as v_exc:
+                _LOG.warning("Failed parsing verdicts_json for gen %s: %s", gi, v_exc)
                 verdicts = []
             v_parts: list[str] = []
             if isinstance(verdicts, list):
                 for v in verdicts[:2]:
                     if not isinstance(v, dict):
                         continue
+                    rsn = str(v.get("reason") or "").replace("|", "/").strip()[:60]
+                    rsn_part = f" {rsn}" if rsn and v.get("status") != "PROMOTE" else ""
                     v_parts.append(
                         f"{v.get('status')}(W={v.get('wealth')},n={v.get('n_pairs')},"
-                        f"d={v.get('mean_delta')})"
+                        f"d={v.get('mean_delta')}{rsn_part})"
                     )
             outcome = (
                 "PROMOTED"
@@ -425,10 +432,12 @@ class RunStore:
                 else ("HOT_UPDATED" if bool(hot) else "REJECTED")
             )
             brief_s = (
-                str(brief or "").replace("\n", " ").replace("|", "/").strip()[:110]
+                str(brief or "").replace("\n", " ").replace("|", "/").strip()[:180]
             )
+            ph_s = str(ph or "")[:8] or "-"
+            cliff_s = str(cliff or "").strip() or "-"
             lines.append(
-                f"G{int(gi)}|{md}|{trk}|{0.0 if bmp is None else float(bmp):.3f}|"
+                f"G{int(gi)}|{md}|{trk}|{ph_s}|{cliff_s}|{0.0 if bmp is None else float(bmp):.3f}|"
                 f"{int(ii)}({ex})|{outcome}|{', '.join(v_parts) or '-'}|{brief_s}"
             )
         return "\n".join(lines)

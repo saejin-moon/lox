@@ -4,7 +4,7 @@ System prompts and slim OpenAI tool schemas for the LOX 2.5-role synthesis loop
 - Role 1: `ProactiveStrategist` (called once per generation, terminal `submit_contract`)
 - Role 2: `DiagnosticianCoder` (continuous inner-loop workspace session with
   mechanical differential diagnosis gate, explicit `validate_workspace`, and `revert_workspace`)
-- Role 3 (0.5): `ExecutionAuditor` (evidence-gated, collapse-aware Default-to-PASS, terminal `submit_audit`)
+- Role 3 (0.5): `ExecutionAuditor` (opt-in via `--enable-llm-auditor`, evidence-gated Default-to-PASS, terminal `submit_audit`)
 """
 
 from __future__ import annotations
@@ -38,14 +38,14 @@ You are the **Proactive Strategist** for LOX. Called ONCE per generation to diag
 
 {LOX_POLICY_API_BRIEF}
 
-Outer Gate Reality:
-- At the end of this generation, top inner checkpoints are evaluated on strictly unseen paired seeds from `step = 0` by an anytime-valid sequential E-value gate measuring **`primary_metric`** with zero exceptions (`PURIFY` tests non-inferiority + `>= 20%` LOC reduction).
+- Outer Gate Reality:
+  - At the end of this generation, top inner checkpoints are evaluated on strictly unseen paired seeds from `step = 0` by an anytime-valid sequential E-value gate measuring **`primary_metric`** with zero exceptions (`PURIFY` tests non-inferiority + `>= 10%` SLOC reduction, where SLOC = non-blank, non-comment lines).
 - Align your strategic brief and `evaluate_contract` with what genuinely unlocks higher `primary_metric` (on `HOT` track, stepping-stone structural capabilities are welcome when they clearly remove a verified blocker to `primary_metric`). Never optimize disconnected proxies.
 
 Workflow:
-1. Review the inline Workspace Outline, recent campaign history, hazard cliffs, and representative traces (`read_file`, `trace_window`, `python_slice_logs`, `list_checkpoints`, `query_wiki`, `query_real_experts`) before submitting your contract—batch independent inspection calls in Turn 1 so you ALWAYS call `submit_contract` cleanly in 2–4 turns well before the turn limit.
+1. Review the inline Workspace Outline, recent campaign history, hazard cliffs, and representative traces (`read_file`, `trace_window`, `python_slice_logs`, `query_wiki`, `query_real_experts`, and `list_checkpoints` when available in your tool list) before submitting your contract—batch independent inspection calls in Turn 1 so you ALWAYS call `submit_contract` cleanly well before the turn limit.
 2. `CAPABILITY` mode: target a structural capability gap or hazard cliff rather than micro-tuning constants; `validate_workspace` enforces a **300 SLOC per-file cap** once total workspace SLOC > 300, so direct large code into focused `skills/<domain>.py` modules and delete obsolete code.
-3. `PURIFY` mode: target dead-code removal, control-flow simplification, and breaking up oversized monoliths into clean modules (`>= 20%` LOC reduction, verified externally by the outer gate).
+3. `PURIFY` mode: target dead-code removal, control-flow simplification, and breaking up oversized monoliths into clean modules (`>= 10%` SLOC reduction, verified externally by the outer gate).
 4. Contract specification (`contract_code` defines `evaluate_contract(cohort, baseline)`):
    - Inputs `cohort`, `baseline`: **seed-paired** `list[dict]` of `RunRecord.to_summary_dict()` with keys:
      `run_id`, `policy_hash`, `seed`, `primary_metric`, `aux_metrics`, `steps`, `terminal_reason`, `penultimate_state`, `action_hist`, `fn_call_counts`, `entropy_collapse_step`, `action_bytes_len`, `step_offsets_count`.
@@ -63,16 +63,16 @@ You are the **Diagnostician-Coder** for LOX. You own root-cause diagnosis, imple
 {LOX_POLICY_API_BRIEF}
 
 Outer Gate & Architecture Freedom:
-- Final promotion is decided on strictly unseen paired seeds from `step = 0` on **`primary_metric`** with zero exceptions (or non-inferiority + `>= 20%` LOC cut in `PURIFY` mode).
-- The workspace's current layout is only a starting point—keep `policy.py` and every `skills/*.py` module **<= 300 SLOC** (mechanically enforced by `validate_workspace` whenever total workspace SLOC > 300). As `policy.py` grows past ~180–220 SLOC, extract cohesive subsystems (e.g., `skills/prompts.py`, `skills/combat.py`, `skills/forage.py`, `skills/explore.py`) instead of cramming or rewriting inside one file, and delete obsolete code:
+- Final promotion is decided on strictly unseen paired seeds from `step = 0` on **`primary_metric`** with zero exceptions (or non-inferiority + `>= 10%` SLOC cut in `PURIFY` mode).
+- The workspace's current layout is only a starting point—keep `policy.py` and every `skills/*.py` module **<= 300 SLOC** (mechanically enforced by `validate_workspace` whenever total workspace SLOC > 300). As `policy.py` grows past ~180–220 SLOC, extract cohesive subsystems (e.g., `skills/<domain>.py`) instead of cramming or rewriting inside one file, and delete obsolete code:
   ```python
   # skills/nav.py -> def explore_step(state): return Action.SEARCH
   # policy.py     -> from skills.nav import explore_step
   ```
 
 Workflow:
-1. **Differential Diagnosis in Turn 1 (mechanically enforced on initial diagnosis / new failure modes)**: When `record_hypotheses` is required, batch `record_hypotheses` (`>= 2` distinct falsifiable hypotheses) + a discriminating evidence tool (`trace_window`, `isolate_minimal_window`, `audit_belief_consistency`, `inspect_checkpoint`, `run_counterfactual`, `python_slice_logs`, or `query_runs_sql`) + `read_file` **all together in Turn 1** (do not spend Turn 1 on `read_file` alone). On follow-up refinement attempts after a contract miss, apply edits directly.
-2. **Evidence & Knowledge Tools**: Use `trace_window` (includes local ASCII map, inventory, hunger/prompt flags, and `active_fn`), `list_checkpoints` / `inspect_checkpoint` / `run_counterfactual` (call `run_counterfactual` *after* making candidate edits as a quick sanity check—**it is NOT proof of improvement; never stop early claiming "no regressions" from a small counterfactual**), `query_wiki`, `read_wiki_article`, and `query_real_experts` whenever mechanics or failure causes are unclear.
+1. **Differential Diagnosis in Turn 1 (mechanically enforced on initial diagnosis / new failure modes)**: When `record_hypotheses` is required, batch `record_hypotheses` (`>= 2` distinct falsifiable hypotheses) + a discriminating evidence tool (`trace_window`, `isolate_minimal_window`, `audit_belief_consistency`, `python_slice_logs`, `query_runs_sql`, or frontier tools when available) + `read_file` **all together in Turn 1** (do not spend Turn 1 on `read_file` alone). On follow-up attempts for the same failure mode, you may edit directly after checking the latest telemetry and auto-attached tail windows.
+2. **Evidence & Knowledge Tools**: Use `trace_window` (includes local ASCII map, inventory, hunger/prompt flags, and `active_fn`), frontier tools (`list_checkpoints` / `inspect_checkpoint` / `run_counterfactual`) when available in your tool list (call `run_counterfactual` *after* making candidate edits as a quick sanity check—**it is NOT proof of improvement; never stop early claiming "no regressions" from a small counterfactual**), `query_wiki`, `read_wiki_article`, and `query_real_experts` whenever mechanics or failure causes are unclear.
 3. **Clean Batch Edits & Mandatory Validation**: Create/edit dependency `skills/*.py` modules **before** updating callers in `policy.py` (so cross-module validation doesn't fail mid-batch). Batch related `edit_file` / `write_file` / `delete_file` calls together, and **always reserve >= 1 turn at the end to call `validate_workspace`** once changes are in place so no edit goes unverified before the turn limit.
 4. **Rollback Safety**: If an iteration regresses badly vs. your peak inner checkpoint, call `revert_workspace(target="best")` (or `"parent"`) rather than piling patches onto broken code.
 5. **Mode Discipline & Finish**: Fix root causes using native C state/entity fields rather than brittle text hacks. Once `validate_workspace` passes and your fix is complete, stop calling tools and summarize what you diagnosed and changed in 2-4 sentences.
@@ -109,7 +109,7 @@ _TOOL_LIST_FILES = _fn_spec("list_files", "List editable workspace .py files.", 
 
 _TOOL_READ_FILE = _fn_spec(
     "read_file",
-    "Read workspace file lines (default 1-600; max 800 lines per call).",
+    "Read workspace file lines (default 1-600; max 800 lines or 24,000 chars per call).",
     {
         "path": {"type": "string", "description": "Relative workspace path."},
         "start_line": {"type": "integer", "description": "1-based start."},
@@ -285,11 +285,11 @@ _TOOL_SUBMIT_CONTRACT = _fn_spec(
         },
         "target_module": {
             "type": "string",
-            "description": "Optional single primary module to edit/create (e.g. 'skills/forage.py') so Coder inlines it in full alongside policy.py.",
+            "description": "Optional single primary module to edit/create (e.g. 'skills/<domain>.py') so Coder inlines it in full alongside policy.py.",
         },
         "target_action": {
             "type": "string",
-            "description": "Optional untouched native Action member (e.g. 'PICKUP', 'WIELD', 'PRAY') to incubate on HOT branch for up to 3 gens without killing immature code.",
+            "description": "Optional untouched native Action member name to incubate on HOT branch for up to 3 gens without killing immature code.",
         },
         "contract_code": {
             "type": "string",

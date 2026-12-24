@@ -655,7 +655,7 @@ class Orchestrator:
                         ex_rows = con_ex.execute(
                             """
                             SELECT role, max_depth, turns, score, end_reason,
-                                   substr(coalesce(summary_digest,''), 1, 120)
+                                   substr(coalesce(summary_digest,''), 1, 260)
                             FROM expert_runs
                             WHERE source != 'nle_reference'
                               AND run_id NOT LIKE 'nle_ref_trace_%'
@@ -669,18 +669,20 @@ class Orchestrator:
                         con_ex.close()
                     if ex_rows:
                         ex_lines = [
-                            "\n### Real Human Reference Contrast (stalled >=2 gens; next depth tier)"
+                            "### Real Human Reference Contrast (stalled >=2 gens; next depth tier)"
                         ]
                         for rl, md, tn, sc, er, dig in ex_rows:
                             ex_lines.append(
                                 f"- {rl} depth={md} turns={tn} score={sc} end={er} | {dig.replace(chr(10), ' ')}"
                             )
-                        recent_history = (recent_history + "\n" + "\n".join(ex_lines)).strip()
+                        recent_history = (
+                            recent_history + "\n\n" + "\n".join(ex_lines)
+                        ).strip()
                 except Exception as exc:
                     _LOG.warning("Failed loading expert_runs stall contrast: %s", exc)
             archive_summary = self.archive.format_summary()
             frontier_summary = self._resolve_frontier_summary()
-            schema_md = get_schema_markdown()
+            schema_md = get_schema_markdown(db_path=self.run_store.db_path)
 
             # 3. Role 1: ProactiveStrategist
             ui.phase(
@@ -800,7 +802,9 @@ class Orchestrator:
             promoted_verdict: EValueVerdict | None = None
             non_promoted: list[tuple[InnerCheckpoint, EValueVerdict]] = []
 
-            for ckpt in top_ckpts:
+            n_finalists = max(1, len(top_ckpts))
+            per_finalist_alpha = cfg.evalue_alpha / float(n_finalists)
+            for finalist_idx, ckpt in enumerate(top_ckpts):
                 if (
                     self.frontier_store is not None
                     and self.checkpoint_adapter is not None
@@ -828,10 +832,13 @@ class Orchestrator:
                     ckpt.policy,
                     cold_snap,
                     self.eval_pool,
-                    unseen_seeds(gen_idx, start_offset=0),
+                    unseen_seeds(
+                        gen_idx,
+                        start_offset=finalist_idx * max(1, int(cfg.evalue_max_n)),
+                    ),
                     mode=mode,
                     gate_method=cfg.evalue_gate_method,
-                    alpha=cfg.evalue_alpha,
+                    alpha=per_finalist_alpha,
                     beta=cfg.evalue_beta,
                     batch_size=cfg.evalue_batch_size,
                     max_n=cfg.evalue_max_n,
@@ -909,6 +916,8 @@ class Orchestrator:
                             best_hot_ckpt.policy, best_hot_v, generation=gen_idx
                         )
                         hot_updated = True
+                        self._incubation_action = ""
+                        self._incubation_gens_left = 0
                 # Option B: Protected FEATURE incubation branch for untouched native actions.
                 # Lets an orthogonal new capability (e.g. PICKUP, WIELD, PRAY) mature on
                 # hot_replica for up to `feature_incubation_gens` gens if it executes the

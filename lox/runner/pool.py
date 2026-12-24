@@ -222,8 +222,9 @@ def run_single_episode(task: EvalTaskSpec | dict[str, Any]) -> RunRecord:
     max_primary = _primary_from_state(st)
     raw_d0 = getattr(st, "depth", None)
     max_depth = int(raw_d0) if raw_d0 is not None and not isinstance(raw_d0, bool) else 1
+    raw_dn0 = getattr(st, "dungeon_num", None)
     visited_dnums: set[int] = {
-        int(getattr(st, "dungeon_num", 0) or 0)
+        0 if raw_dn0 is None or isinstance(raw_dn0, bool) else int(raw_dn0)
     }
 
     action_hist: Counter[str] = Counter()
