@@ -787,6 +787,11 @@ class Orchestrator:
             ):
                 top_ckpts = []
             else:
+                paired_baseline_mean = (
+                    float(np.mean([float(r.primary_metric) for r in base_diag_runs]))
+                    if base_diag_runs
+                    else baseline_mean
+                )
                 top_ckpts = select_top_checkpoints(
                     inner_out.checkpoints,
                     k=cfg.top_checkpoints_k,
@@ -794,7 +799,7 @@ class Orchestrator:
                     incumbent_loc=self.archive.cold_trunk.total_loc,
                     incumbent_sloc=cold_snap.total_sloc,
                     min_purify_loc_reduction=cfg.purify_min_loc_reduction,
-                    baseline_mean=baseline_mean,
+                    baseline_mean=paired_baseline_mean,
                 )
 
             self._prune_incumbent_cache(cold_hash)
