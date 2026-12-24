@@ -665,7 +665,15 @@ class DiagnosticianCoderSession:
             msgs_for_llm, compact_anchor = compact_messages_blockwise(
                 self.messages, prev_compact_asst_idx=compact_anchor
             )
-            resp = self.llm_fn(msgs_for_llm, tool_specs, True, eff_role)
+            try:
+                resp = self.llm_fn(msgs_for_llm, tool_specs, True, eff_role)
+            except ReasoningExhaustedError as exc:
+                ui.warn(
+                    f"[{eff_role}] ReasoningExhaustedError on turn {turn + 1} ({exc}); ending iteration gracefully."
+                )
+                final_notes = f"Aborted turn {turn + 1}: ReasoningExhaustedError ({exc})"
+                hit_turn_limit = True
+                break
             content = str(resp.get("content") or "")
             tool_calls = _extract_tool_calls(resp)
             if content.strip():
