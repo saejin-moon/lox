@@ -177,7 +177,7 @@ class ModelConfig:
     model: str = "deepseek/deepseek-v4.1-flash-1214"
     api_key: str | None = None
     base_url: str | None = None
-    max_tokens: int = 16384
+    max_tokens: int = 262144
     reasoning_effort: str = "medium"
     temperature: float = 0.3
 

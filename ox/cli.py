@@ -44,7 +44,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--base-url", default=None)
     p.add_argument("--api-key", default=None)
     p.add_argument("--reasoning-effort", default="medium")
-    p.add_argument("--max-tokens", type=int, default=16384)
+    p.add_argument("--max-tokens", type=int, default=262144)
 
     # Optional Architect overrides
     p.add_argument("--architect-provider", default=None)
@@ -52,7 +52,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--architect-base-url", default=None)
     p.add_argument("--architect-api-key", default=None)
     p.add_argument("--architect-reasoning-effort", default="high")
-    p.add_argument("--architect-max-tokens", type=int, default=32768)
+    p.add_argument("--architect-max-tokens", type=int, default=262144)
     return p.parse_args(argv)
 
 
