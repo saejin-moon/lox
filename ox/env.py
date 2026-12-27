@@ -70,10 +70,26 @@ _STAIR_DOWN_CHAR = ord(">")
 _STAIR_UP_CHAR = ord("<")
 
 _DEATH_RE = re.compile(
-    r"(killed by [^.,!]+|died of [^.,!]+|poisoned by [^.,!]+|starved|petrified by [^.,!]+|"
-    r"turned to stone[^.,!]*|chok(?:ed|e) on [^.,!]+|drowned[^.,!]*|fell [^.,!]+|you die[^.,!]*)",
+    r"(killed by [^.,!|]+|died of [^.,!|]+|you die from [^.,!|]+|poisoned by [^.,!|]+|"
+    r"starved|starvation|petrified by [^.,!|]+|turned to stone[^.,!|]*|"
+    r"chok(?:ed|e) on [^.,!|]+|drowned[^.,!|]*|fell [^.,!|]+|you die[^.,!|]*)",
     re.IGNORECASE,
 )
+
+
+def _extract_death_cause(messages: list[str], *, hp: int) -> str:
+    """Finds the most specific NetHack death phrase across recent messages."""
+    generic = ""
+    for text in messages:
+        for m_hit in _DEATH_RE.finditer(text):
+            cand = m_hit.group(1).strip().lower()
+            if cand and cand != "you die":
+                return cand
+            if cand:
+                generic = cand
+    if generic:
+        return generic
+    return "died" if hp <= 0 else ""
 
 _DIRS8: tuple[tuple[int, int], ...] = (
     (-1, 0),
@@ -682,6 +698,7 @@ class NetHackEnv:
         self._last_tuple: tuple[Any, ...] | None = None
         self._last_turn = 0
         self._last_msg = ""
+        self._recent_msgs: deque[str] = deque(maxlen=12)
 
     def close(self) -> None:
         self.nh.close()
@@ -711,6 +728,9 @@ class NetHackEnv:
         self._last_tuple = tup
         self._last_turn = int(tup[OBS_IDX["blstats"]][BL_TIME])
         self._last_msg = _decode_cstr(tup[OBS_IDX["message"]])
+        self._recent_msgs.clear()
+        if self._last_msg:
+            self._recent_msgs.append(self._last_msg)
         bl = tup[OBS_IDX["blstats"]]
         self.mem.update(
             level_key=(int(bl[BL_DNUM]), int(bl[BL_DLEVEL])),
@@ -750,6 +770,8 @@ class NetHackEnv:
             m = _decode_cstr(tup[OBS_IDX["message"]])
             if m and (not msgs or msgs[-1] != m):
                 msgs.append(m)
+            if m and (not self._recent_msgs or self._recent_msgs[-1] != m):
+                self._recent_msgs.append(m)
             # Auto-dismiss --More-- (internal[3], NOT internal[2] text prompt!) on live steps only
             if auto_more and not self.done and bool(tup[OBS_IDX["internal"]][3]):
                 self.action_bytes.append(int(Action.MORE))
@@ -761,6 +783,8 @@ class NetHackEnv:
                 m2 = _decode_cstr(tup[OBS_IDX["message"]])
                 if m2 and (not msgs or msgs[-1] != m2):
                     msgs.append(m2)
+                if m2 and (not self._recent_msgs or self._recent_msgs[-1] != m2):
+                    self._recent_msgs.append(m2)
 
         assert tup is not None
         self.step_count += 1
@@ -789,11 +813,9 @@ class NetHackEnv:
 
         death_cause = ""
         if self.done and not truncated and not stalled:
-            m_hit = _DEATH_RE.search(joined_msg)
-            if m_hit:
-                death_cause = m_hit.group(1).strip().lower()
-            elif int(bl[BL_HP]) <= 0:
-                death_cause = "died"
+            death_cause = _extract_death_cause(
+                [joined_msg, *reversed(self._recent_msgs)], hp=int(bl[BL_HP])
+            )
 
         obs = Obs(tup, step_count=self.step_count, memory=self.mem, message_override=joined_msg)
         return obs, self.done, {

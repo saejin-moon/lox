@@ -650,3 +650,125 @@ def test_llm_compaction_and_distill_guards(tmp_path: Path) -> None:
     assert d_res.promoted is False
     assert d_res.gate is None  # Filtered out by depth non-inferiority floor before gate
     assert arch.trunk.policy_hash == big_b.policy_hash
+
+
+def test_bootstrap_tiebreaker_death_cause_and_architect_last_turn(tmp_path: Path) -> None:
+    from ox.env import _extract_death_cause
+    from ox.prompts import OX_API_BRIEF
+
+    assert "-1" in OX_API_BRIEF and "bfs_distances" in OX_API_BRIEF
+
+    # Death cause survives subsequent end-of-game prompts
+    cause = _extract_death_cause(
+        [
+            "Do you want your possessions identified? [ynq] (n)",
+            "You die from starvation. | Do you want your possessions identified? [ynq] (n)",
+            "You faint from lack of food.",
+        ],
+        hp=0,
+    )
+    assert cause == "you die from starvation"
+
+    # Bootstrap gate promotes strictly significant score gain when all depth pairs tie at 1.0
+    base_b = PolicyBundle(policy_code=STARTER_POLICY)
+    xp_b = PolicyBundle(policy_code=STARTER_POLICY + "\n# SCORE_WIN\n")
+
+    class _TieDepthPool:
+        def evaluate(
+            self,
+            bundle: PolicyBundle,
+            seeds: list[int],
+            *,
+            cohort_id: str,
+            store_replay: bool = False,
+            max_steps: int | None = None,
+        ) -> list[EpisodeRecord]:
+            _ = (store_replay, max_steps)
+            win = "SCORE_WIN" in bundle.policy_code
+            return [
+                EpisodeRecord(
+                    run_id=f"{cohort_id}_{s}",
+                    policy_hash=bundle.policy_hash,
+                    seed=s,
+                    depth=1.0,
+                    score=float(50 + (s % 7)) if win else 0.0,
+                    xp_level=2 if win else 1,
+                    dungeons_seen=1,
+                    steps=100,
+                    turns=95,
+                    terminal_reason="death",
+                )
+                for s in seeds
+            ]
+
+    tv = run_adaptive_gate(
+        xp_b,
+        base_b,
+        _TieDepthPool(),  # type: ignore[arg-type]
+        seed_start=9000,
+        screen_n=12,
+        confirm_n=24,
+    )
+    assert tv.promoted is True
+    assert tv.metric == "score"
+    assert tv.mean_delta > 0.0
+
+    # Architect's final turn restricts tools to submit_plan only
+    store = OxStore(str(tmp_path / "arch_last.duckdb"))
+    arch = ParetoArchive(store, base_b)
+    seen_turn_tools: list[list[str]] = []
+
+    def _chatty_arch(msgs: Any, tools: Any, role: str) -> dict[str, Any]:
+        _ = (msgs, role)
+        names = [t["function"]["name"] for t in tools]
+        seen_turn_tools.append(names)
+        if len(seen_turn_tools) == 1:
+            return {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "lf1",
+                        "type": "function",
+                        "function": {"name": "list_files", "arguments": "{}"},
+                    }
+                ],
+            }
+        return {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "sp1",
+                    "type": "function",
+                    "function": {
+                        "name": "submit_plan",
+                        "arguments": json.dumps(
+                            {"mode": "PATCH", "parent_slot": "trunk", "target_module": "", "brief": "Final turn plan"}
+                        ),
+                    },
+                }
+            ],
+        }
+
+    cfg = OxConfig(
+        workspace_dir=str(tmp_path / "al_ws"),
+        db_path=str(tmp_path / "arch_last.duckdb"),
+        dev_seeds_n=4,
+        screen_n=4,
+        confirm_n=4,
+        bench_seeds_n=4,
+        architect_turns=2,
+        builder_iters=1,
+        builder_turns=1,
+        smoke_steps=10,
+    )
+    eng = OxEngine(
+        cfg=cfg,
+        store=store,
+        archive=arch,
+        pool=_TieDepthPool(),  # type: ignore[arg-type]
+        architect_llm=_chatty_arch,
+        builder_llm=lambda m, t, r: {"role": "assistant", "content": "No edit."},
+    )
+    res = eng.run_generation(1)
+    assert res.gen_idx == 1
+    assert seen_turn_tools[-1] == ["submit_plan"]

@@ -178,9 +178,25 @@ class OxEngine:
             {"role": "system", "content": ARCHITECT_PROMPT},
             {"role": "user", "content": user_msg},
         ]
-        for turn in range(max(1, self.cfg.architect_turns)):
+        max_turns = max(1, self.cfg.architect_turns)
+        submit_only = [
+            t for t in ARCHITECT_TOOLS if (t.get("function") or {}).get("name") == "submit_plan"
+        ]
+        for turn in range(max_turns):
+            is_last = turn == max_turns - 1
+            if is_last and turn > 0:
+                msgs.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Turn budget reached: call `submit_plan(mode, parent_slot, target_module, brief)` "
+                            "now using the evidence already gathered."
+                        ),
+                    }
+                )
+            tools_for_turn = submit_only if is_last else ARCHITECT_TOOLS
             try:
-                resp = self.architect_llm(msgs, ARCHITECT_TOOLS, "architect")
+                resp = self.architect_llm(msgs, tools_for_turn, "architect")
             except ReasoningOverflowError as exc:
                 _LOG.warning("Architect reasoning overflow on turn %d: %s", turn + 1, exc)
                 break

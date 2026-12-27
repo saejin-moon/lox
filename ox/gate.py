@@ -33,11 +33,13 @@ class GateVerdict:
     reason: str
     cand_episodes: list[EpisodeRecord] = field(default_factory=list)
     inc_episodes: list[EpisodeRecord] = field(default_factory=list)
+    metric: str = "depth"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "promoted": self.promoted,
             "status": self.status,
+            "metric": self.metric,
             "n_pairs": self.n_pairs,
             "wins": self.wins,
             "losses": self.losses,
@@ -73,12 +75,20 @@ def _one_sided_t_p(deltas: list[float]) -> tuple[float, float, float]:
 
 
 def _stats_for_pairs(
-    cand: list[EpisodeRecord], inc: list[EpisodeRecord]
+    cand: list[EpisodeRecord],
+    inc: list[EpisodeRecord],
+    *,
+    metric: str = "depth",
 ) -> tuple[int, int, int, list[float]]:
     wins = losses = ties = 0
     deltas: list[float] = []
     for c, i in zip(cand, inc):
-        d = float(c.depth) - float(i.depth)
+        if metric == "score":
+            d = float(c.score) - float(i.score)
+        elif metric == "xp_level":
+            d = float(c.xp_level) - float(i.xp_level)
+        else:
+            d = float(c.depth) - float(i.depth)
         deltas.append(d)
         if d > 1e-9:
             wins += 1
@@ -272,9 +282,57 @@ def run_adaptive_gate(
         )
 
     ok = (mean_d > 0.0) and (p_val <= float(alpha))
+    if ok:
+        return GateVerdict(
+            True,
+            "PROMOTE",
+            len(cand_eps),
+            wins,
+            losses,
+            ties,
+            mean_d,
+            t_stat,
+            p_val,
+            cand_vec,
+            inc_vec,
+            f"confirm(depth) n={len(cand_eps)} d={mean_d:+.3f} t={t_stat:.2f} p={p_val:.4f} (alpha={alpha:.2f})",
+            cand_eps,
+            inc_eps,
+            metric="depth",
+        )
+
+    # Bootstrap tie-breaker: when EVERY unseen pair is strictly tied on depth
+    # (e.g., both policies stay on depth=1.0), promote strictly significant paired
+    # gains in score or xp_level so OX can climb off a flat starter stub.
+    if wins == 0 and losses == 0:
+        for tie_metric in ("score", "xp_level"):
+            tw, tl, tt, td = _stats_for_pairs(cand_eps, inc_eps, metric=tie_metric)
+            t_md, t_st, t_pv = _one_sided_t_p(td)
+            if t_md > 0.0 and t_pv <= float(alpha):
+                return GateVerdict(
+                    True,
+                    "PROMOTE",
+                    len(cand_eps),
+                    tw,
+                    tl,
+                    tt,
+                    t_md,
+                    t_st,
+                    t_pv,
+                    cand_vec,
+                    inc_vec,
+                    (
+                        f"confirm({tie_metric}) n={len(cand_eps)} d={t_md:+.3f} "
+                        f"t={t_st:.2f} p={t_pv:.4f} (depth tied, alpha={alpha:.2f})"
+                    ),
+                    cand_eps,
+                    inc_eps,
+                    metric=tie_metric,
+                )
+
     return GateVerdict(
-        ok,
-        "PROMOTE" if ok else "REJECT_NO_SIG",
+        False,
+        "REJECT_NO_SIG",
         len(cand_eps),
         wins,
         losses,
@@ -287,4 +345,5 @@ def run_adaptive_gate(
         f"confirm n={len(cand_eps)} d={mean_d:+.3f} t={t_stat:.2f} p={p_val:.4f} (alpha={alpha:.2f})",
         cand_eps,
         inc_eps,
+        metric="depth",
     )
