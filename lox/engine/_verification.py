@@ -433,11 +433,19 @@ def build_pilot_failure_finding(
     ]
     if exc_runs:
         r0 = exc_runs[0]
+        ps = r0.penultimate_state or {}
+        exc_detail = str(
+            ps.get("exception_msg") or ps.get("terminal_message") or ""
+        ).strip()
+        detail_suffix = f" Example (seed={r0.seed}): {exc_detail[:320]}" if exc_detail else ""
         return AuditFinding(
             seed=r0.seed,
             start_step=0,
             end_step=max(0, r0.steps - 1),
-            observed_behavior=f"Tier-1 pilot raised policy exception(s) on {len(exc_runs)}/{len(pilot_runs)} seed(s).",
+            observed_behavior=(
+                f"Tier-1 pilot raised policy exception(s) on {len(exc_runs)}/{len(pilot_runs)} seed(s)."
+                f"{detail_suffix}"
+            ),
             affected_run_fraction=len(exc_runs) / float(max(1, len(pilot_runs))),
             kind="pilot_exception",
         )

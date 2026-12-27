@@ -3540,3 +3540,72 @@ def test_feature_incubation_and_scoped_focus_inlining(tmp_path: Path) -> None:
     assert arch.hot_replica.policy_hash == compute_policy_hash(pol_feat)
     assert arch.cold_trunk.policy_hash == compute_policy_hash(POLICY_BASE)
     assert orch._incubation_gens_left == 1
+
+
+def test_pilot_exception_msg_and_hot_frontier_quality_floor(tmp_path: Path) -> None:
+    from lox.engine._verification import build_pilot_failure_finding
+
+    exc_run = RunRecord(
+        run_id="p_exc_1",
+        policy_hash="abc",
+        seed=105001,
+        primary_metric=1.0,
+        steps=12,
+        terminal_reason="exception",
+        penultimate_state={"exception_msg": "ValueError: bad mask truth value"},
+    )
+    finding = build_pilot_failure_finding(pilot_runs=[exc_run], reg_result=None)
+    assert finding.kind == "pilot_exception"
+    assert "ValueError: bad mask truth value" in finding.observed_behavior
+    assert "105001" in finding.observed_behavior
+
+    # Verify HOT frontier fallback refuses Gen 0 or <0.75 * cold_trunk slots
+    arch = TemperingArchive(
+        PolicySnapshot(policy_code=POLICY_BASE),
+        db_path=str(tmp_path / "floor.duckdb"),
+        initial_primary=3.2,
+    )
+    low_pol = PolicySnapshot(policy_code=POLICY_BASE + "\n# LOW_FRONTIER\n")
+    arch.maybe_insert_diverse_frontier(
+        low_pol,
+        EValueVerdict(
+            status="REJECT_MAX_N",
+            wealth=0.0,
+            reverse_wealth=0.0,
+            n_pairs=10,
+            wins=0,
+            losses=0,
+            ties=10,
+            mean_delta=-1.4,
+            cand_mean_primary=1.8,
+            inc_mean_primary=3.2,
+            cand_exceptions=0,
+            inc_exceptions=0,
+            reason="old gen1",
+        ),
+        generation=1,
+    )
+    arch.gens_since_promotion = 4
+    assert arch.get_parent("HOT").policy_hash == arch.hot_replica.policy_hash
+
+    good_pol = PolicySnapshot(policy_code=POLICY_BASE + "\n# GOOD_FRONTIER\n")
+    arch.maybe_insert_diverse_frontier(
+        good_pol,
+        EValueVerdict(
+            status="REJECT_MAX_N",
+            wealth=0.0,
+            reverse_wealth=0.0,
+            n_pairs=10,
+            wins=0,
+            losses=0,
+            ties=10,
+            mean_delta=-0.2,
+            cand_mean_primary=2.8,
+            inc_mean_primary=3.2,
+            cand_exceptions=0,
+            inc_exceptions=0,
+            reason="strong alt",
+        ),
+        generation=3,
+    )
+    assert arch.get_parent("HOT").policy_hash == compute_policy_hash(good_pol.policy_code)

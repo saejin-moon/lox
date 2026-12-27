@@ -141,8 +141,15 @@ class TemperingArchive:
                     self.cold_trunk.policy_hash,
                     self.hot_replica.policy_hash,
                 }
+                min_frontier_primary = 0.75 * max(
+                    1.0, float(self.cold_trunk.primary_metric)
+                )
                 candidates = [
-                    e for e in self.frontier_archive if e.policy_hash not in excluded
+                    e
+                    for e in self.frontier_archive
+                    if e.policy_hash not in excluded
+                    and e.generation > 0
+                    and float(e.primary_metric) >= min_frontier_primary
                 ]
                 if candidates:
                     return max(

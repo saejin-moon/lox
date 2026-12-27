@@ -307,11 +307,13 @@ def run_single_episode(task: EvalTaskSpec | dict[str, Any]) -> RunRecord:
             death_cause = str(info.get("death_cause") or "")
             break
 
+    exc_msg = ""
     if runner.policy_exceptions > 0:
         terminal_reason = "exception"
+        exc_msg = str(getattr(runner, "last_exception_msg", "") or "").strip()[:500]
 
     steps_taken = int(getattr(harness, "step_count", len(act_seq)))
-    term_msg = str(getattr(st, "message", "") or "")[:240]
+    term_msg = exc_msg[:240] if exc_msg else str(getattr(st, "message", "") or "")[:240]
     penult = _snapshot_penultimate_state(
         penult_state_obj,
         last_messages=last_messages,
@@ -319,6 +321,8 @@ def run_single_episode(task: EvalTaskSpec | dict[str, Any]) -> RunRecord:
         how_done=how_done_str,
         death_cause=death_cause,
     )
+    if exc_msg:
+        penult["exception_msg"] = exc_msg
 
     def _safe_num(val: Any, default: float) -> float:
         if val is None or isinstance(val, bool):
