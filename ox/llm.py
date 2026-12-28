@@ -191,6 +191,136 @@ def compact_messages(messages: list[dict[str, Any]], *, max_chars: int = 240_000
     return out
 
 
+def _record_usage(usage: UsageStats | None, role: str, u: dict[str, Any]) -> int:
+    """Extracts token/cost counts from an OpenAI/OpenRouter usage dict and returns completion_tokens."""
+    p_raw = u.get("prompt_tokens")
+    c_raw = u.get("completion_tokens")
+    p_tok = 0 if p_raw is None else int(p_raw)
+    c_tok = 0 if c_raw is None else int(c_raw)
+    p_det = u.get("prompt_tokens_details") or {}
+    c_det = u.get("completion_tokens_details") or {}
+    ca_raw = p_det.get("cached_tokens")
+    if ca_raw is None:
+        ca_raw = u.get("cached_tokens")
+    r_raw = c_det.get("reasoning_tokens")
+    if r_raw is None:
+        r_raw = u.get("reasoning_tokens")
+    ca_tok = 0 if ca_raw is None else int(ca_raw)
+    r_tok = 0 if r_raw is None else int(r_raw)
+    cost_raw = u.get("cost")
+    cost = 0.0 if cost_raw is None else float(cost_raw)
+    if usage is not None:
+        usage.add(role, prompt=p_tok, cached=ca_tok, completion=c_tok, reasoning=r_tok, cost=cost)
+    return c_tok
+
+
+def _consume_sse_stream(
+    resp: httpx.Response,
+    *,
+    rmax: int,
+    usage: UsageStats | None,
+    role: str,
+) -> dict[str, Any]:
+    """Reads an OpenAI/OpenRouter SSE stream and aborts immediately if reasoning exceeds `rmax`."""
+    char_limit = max(1, int(rmax)) * 4
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    reasoning_details: list[Any] = []
+    reasoning_chars = 0
+    tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+    finish = ""
+    last_usage: dict[str, Any] = {}
+
+    for raw_line in resp.iter_lines():
+        line = raw_line.strip()
+        if not line or line.startswith(":"):
+            continue
+        if not line.startswith("data:"):
+            continue
+        data_s = line[5:].strip()
+        if data_s == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data_s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        if "error" in chunk and chunk["error"]:
+            raise RuntimeError(f"LLM stream error: {chunk['error']}")
+        cu = chunk.get("usage")
+        if isinstance(cu, dict) and cu:
+            last_usage = cu
+        choices = chunk.get("choices") or []
+        if not choices:
+            continue
+        ch = choices[0] or {}
+        fr = ch.get("finish_reason")
+        if fr:
+            finish = str(fr)
+        delta = ch.get("delta") or {}
+        if not isinstance(delta, dict):
+            continue
+
+        r_chunk = delta.get("reasoning_content")
+        if r_chunk is None:
+            r_chunk = delta.get("reasoning")
+        if isinstance(r_chunk, str) and r_chunk:
+            reasoning_parts.append(r_chunk)
+            reasoning_chars += len(r_chunk)
+
+        rd_chunk = delta.get("reasoning_details")
+        if isinstance(rd_chunk, list) and rd_chunk:
+            reasoning_details.extend(rd_chunk)
+
+        c_chunk = delta.get("content")
+        if isinstance(c_chunk, str) and c_chunk:
+            content_parts.append(c_chunk)
+
+        tc_deltas = delta.get("tool_calls")
+        if isinstance(tc_deltas, list):
+            for tc_d in tc_deltas:
+                if not isinstance(tc_d, dict):
+                    continue
+                idx_raw = tc_d.get("index")
+                idx = 0 if idx_raw is None else int(idx_raw)
+                slot = tool_calls_by_idx.setdefault(
+                    idx,
+                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                )
+                if tc_d.get("id"):
+                    slot["id"] = str(tc_d["id"])
+                if tc_d.get("type"):
+                    slot["type"] = str(tc_d["type"])
+                fn_d = tc_d.get("function")
+                if isinstance(fn_d, dict):
+                    if fn_d.get("name"):
+                        slot["function"]["name"] += str(fn_d["name"])
+                    if fn_d.get("arguments"):
+                        slot["function"]["arguments"] += str(fn_d["arguments"])
+
+        has_visible = bool("".join(content_parts).strip() or tool_calls_by_idx)
+        if not has_visible and reasoning_chars > char_limit:
+            est_tok = max(int(rmax) + 1, reasoning_chars // 4)
+            if usage is not None:
+                usage.add(role, prompt=0, cached=0, completion=est_tok, reasoning=est_tok, cost=0.0)
+            raise ReasoningOverflowError(
+                f"Aborted stream: reasoning exceeded ~{rmax} tokens ({reasoning_chars} chars) before any output."
+            )
+
+    msg: dict[str, Any] = {
+        "role": "assistant",
+        "content": "".join(content_parts) if content_parts else None,
+    }
+    if reasoning_parts:
+        msg["reasoning_content"] = "".join(reasoning_parts)
+    if reasoning_details:
+        msg["reasoning_details"] = reasoning_details
+    if tool_calls_by_idx:
+        msg["tool_calls"] = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
+    return {"choices": [{"message": msg, "finish_reason": finish}], "usage": last_usage}
+
+
 @dataclass(frozen=True)
 class ModelConfig:
     provider: str = "openrouter"
@@ -199,6 +329,7 @@ class ModelConfig:
     base_url: str | None = None
     max_tokens: int = 262144
     reasoning_effort: str = "medium"
+    reasoning_max_tokens: int | None = 32768
     temperature: float = 0.3
 
     def make_caller(self, usage: UsageStats | None = None) -> Any:
@@ -206,6 +337,11 @@ class ModelConfig:
         key = resolve_key(self.provider, self.api_key)
         prov = self.provider.strip().lower()
         is_local = prov in ("polystrata", "local")
+        rmax = (
+            int(self.reasoning_max_tokens)
+            if self.reasoning_max_tokens is not None and int(self.reasoning_max_tokens) > 0
+            else None
+        )
 
         def _call(
             messages: list[dict[str, Any]],
@@ -224,12 +360,22 @@ class ModelConfig:
                 payload["tools"] = tools
                 payload["tool_choice"] = "auto"
             eff = self.reasoning_effort.strip().lower()
-            if prov == "openrouter" and eff and eff != "none":
-                payload["reasoning"] = {"effort": eff}
+            if prov == "openrouter":
+                # OpenRouter rejects sending `max_tokens` and `effort` together inside `reasoning`.
+                if rmax is not None:
+                    payload["reasoning"] = {"max_tokens": rmax}
+                elif eff and eff != "none":
+                    payload["reasoning"] = {"effort": eff}
             elif prov == "polystrata" and eff:
                 payload["reasoning_effort"] = "off" if eff == "none" else eff
             elif prov in ("openai", "gemini", "local") and eff and eff != "none":
                 payload["reasoning_effort"] = eff
+
+            use_stream = rmax is not None
+            if use_stream:
+                payload["stream"] = True
+                if prov in ("openrouter", "openai", "gemini"):
+                    payload["stream_options"] = {"include_usage": True}
 
             headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
             timeout = httpx.Timeout(connect=10.0, read=600.0 if is_local else 180.0, write=30.0, pool=30.0)
@@ -239,23 +385,42 @@ class ModelConfig:
             for attempt in range(4):
                 try:
                     with httpx.Client(timeout=timeout) as client:
-                        resp = client.post(url, headers=headers, json=payload)
+                        if use_stream:
+                            assert rmax is not None
+                            with client.stream("POST", url, headers=headers, json=payload) as resp:
+                                if resp.status_code in (429, 500, 502, 503, 504):
+                                    last_err = httpx.HTTPStatusError(
+                                        f"HTTP {resp.status_code}", request=resp.request, response=resp
+                                    )
+                                    if attempt < 3:
+                                        time.sleep(min(20.0, 2.0**attempt))
+                                    continue
+                                resp.raise_for_status()
+                                ctype = str(resp.headers.get("content-type") or "").lower()
+                                if "text/event-stream" in ctype:
+                                    data = _consume_sse_stream(resp, rmax=rmax, usage=usage, role=role)
+                                else:
+                                    resp.read()
+                                    data = resp.json()
+                                break
+                        else:
+                            resp = client.post(url, headers=headers, json=payload)
+                            if resp.status_code in (429, 500, 502, 503, 504):
+                                last_err = httpx.HTTPStatusError(
+                                    f"HTTP {resp.status_code}", request=resp.request, response=resp
+                                )
+                                if attempt < 3:
+                                    time.sleep(min(20.0, 2.0**attempt))
+                                continue
+                            # Fail fast on non-retryable 4xx (400/401/403/404, etc.).
+                            resp.raise_for_status()
+                            data = resp.json()
+                            break
                 except (httpx.RequestError, httpx.TimeoutException) as exc:
                     last_err = exc
                     if attempt < 3:
                         time.sleep(min(20.0, 2.0**attempt))
                     continue
-                if resp.status_code in (429, 500, 502, 503, 504):
-                    last_err = httpx.HTTPStatusError(
-                        f"HTTP {resp.status_code}", request=resp.request, response=resp
-                    )
-                    if attempt < 3:
-                        time.sleep(min(20.0, 2.0**attempt))
-                    continue
-                # Fail fast on non-retryable 4xx (400/401/403/404, etc.).
-                resp.raise_for_status()
-                data = resp.json()
-                break
             else:
                 raise RuntimeError(f"LLM call failed after retries ({self.provider}/{self.model}): {last_err}")
 
@@ -263,24 +428,7 @@ class ModelConfig:
             msg = choice.get("message") or {}
             finish = str(choice.get("finish_reason") or "")
             u = data.get("usage") or {}
-            p_raw = u.get("prompt_tokens")
-            c_raw = u.get("completion_tokens")
-            p_tok = 0 if p_raw is None else int(p_raw)
-            c_tok = 0 if c_raw is None else int(c_raw)
-            p_det = u.get("prompt_tokens_details") or {}
-            c_det = u.get("completion_tokens_details") or {}
-            ca_raw = p_det.get("cached_tokens")
-            if ca_raw is None:
-                ca_raw = u.get("cached_tokens")
-            r_raw = c_det.get("reasoning_tokens")
-            if r_raw is None:
-                r_raw = u.get("reasoning_tokens")
-            ca_tok = 0 if ca_raw is None else int(ca_raw)
-            r_tok = 0 if r_raw is None else int(r_raw)
-            cost_raw = u.get("cost")
-            cost = 0.0 if cost_raw is None else float(cost_raw)
-            if usage is not None:
-                usage.add(role, prompt=p_tok, cached=ca_tok, completion=c_tok, reasoning=r_tok, cost=cost)
+            c_tok = _record_usage(usage, role, u)
 
             content = str(msg.get("content") or "")
             tcalls = msg.get("tool_calls") or []

@@ -504,7 +504,9 @@ def test_llm_compaction_and_distill_guards(tmp_path: Path) -> None:
     orig_client = httpx.Client
     httpx.Client = _FakeClient  # type: ignore[misc]
     try:
-        caller = ModelConfig(provider="openrouter", api_key="sk-test").make_caller()
+        caller = ModelConfig(
+            provider="openrouter", api_key="sk-test", reasoning_max_tokens=0
+        ).make_caller()
         with pytest.raises(httpx.HTTPStatusError):
             caller([{"role": "user", "content": "hi"}], None, "test")
         assert calls["n"] == 1
@@ -940,3 +942,90 @@ def test_ox_kink_fixes_batch2(tmp_path: Path) -> None:
     finally:
         con.close()
     assert notes is not None and "Applied CAND_1." in str(notes[0])
+
+
+def test_reasoning_max_tokens_and_sse_abort() -> None:
+    import httpx
+    import pytest
+
+    from ox.llm import ReasoningOverflowError, UsageStats
+
+    seen_payloads: list[dict[str, Any]] = []
+
+    class _FakeStreamResp:
+        def __init__(self, lines: list[str], status_code: int = 200) -> None:
+            self._lines = lines
+            self.status_code = status_code
+            self.headers = {"content-type": "text/event-stream"}
+            self.request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+
+        def __enter__(self) -> _FakeStreamResp:
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError("err", request=self.request, response=httpx.Response(self.status_code))
+
+        def iter_lines(self) -> Any:
+            yield from self._lines
+
+        def read(self) -> bytes:
+            return b""
+
+    next_lines: list[str] = []
+
+    class _FakeStreamClient:
+        def __init__(self, timeout: Any = None) -> None:
+            _ = timeout
+
+        def __enter__(self) -> _FakeStreamClient:
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+        def stream(self, method: str, url: str, headers: Any = None, json: Any = None) -> _FakeStreamResp:
+            _ = (method, url, headers)
+            seen_payloads.append(dict(json))
+            return _FakeStreamResp(list(next_lines))
+
+    orig_client = httpx.Client
+    httpx.Client = _FakeStreamClient  # type: ignore[misc]
+    try:
+        usage = UsageStats()
+        caller = ModelConfig(
+            provider="openrouter", api_key="sk-test", reasoning_effort="high", reasoning_max_tokens=10
+        ).make_caller(usage)
+
+        # 1. Sends reasoning.max_tokens WITHOUT effort (mutually exclusive on OpenRouter),
+        #    and reassembles reasoning + streamed tool call cleanly.
+        next_lines = [
+            ": keep-alive",
+            'data: {"choices":[{"delta":{"reasoning":"plan"}}]}',
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_","arguments":"{\\"path\\":\\""}}]}}]}',
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"file","arguments":"policy.py\\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"cost":0.001}}',
+            "data: [DONE]",
+        ]
+        msg = caller([{"role": "user", "content": "hi"}], None, "builder_it1")
+        assert seen_payloads[-1]["reasoning"] == {"max_tokens": 10}
+        assert seen_payloads[-1]["stream"] is True
+        assert msg["reasoning_content"] == "plan"
+        assert msg["tool_calls"][0]["function"]["name"] == "read_file"
+        assert msg["tool_calls"][0]["function"]["arguments"] == '{"path":"policy.py"}'
+        assert abs(usage.cost_usd - 0.001) < 1e-6
+
+        # 2. Aborts runaway reasoning immediately (> rmax * 4 = 40 chars) before any output
+        next_lines = [
+            'data: {"choices":[{"delta":{"reasoning":"' + ("x" * 25) + '"}}]}',
+            'data: {"choices":[{"delta":{"reasoning":"' + ("y" * 25) + '"}}]}',
+            'data: {"choices":[{"delta":{"content":"too late"}}]}',
+            "data: [DONE]",
+        ]
+        with pytest.raises(ReasoningOverflowError):
+            caller([{"role": "user", "content": "hi"}], None, "builder_it3")
+        assert usage.reasoning_tokens >= 11
+    finally:
+        httpx.Client = orig_client  # type: ignore[misc]

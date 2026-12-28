@@ -44,6 +44,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--base-url", default=None)
     p.add_argument("--api-key", default=None)
     p.add_argument("--reasoning-effort", default="medium")
+    p.add_argument("--reasoning-max-tokens", type=int, default=32768)
     p.add_argument("--max-tokens", type=int, default=262144)
 
     # Optional Architect overrides
@@ -52,6 +53,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--architect-base-url", default=None)
     p.add_argument("--architect-api-key", default=None)
     p.add_argument("--architect-reasoning-effort", default="high")
+    p.add_argument("--architect-reasoning-max-tokens", type=int, default=32768)
     p.add_argument("--architect-max-tokens", type=int, default=262144)
     return p.parse_args(argv)
 
@@ -85,6 +87,8 @@ def main(argv: list[str] | None = None) -> int:
         load_existing=not bool(args.fresh),
     )
     usage = UsageStats() if bool(args.fresh) else UsageStats.from_dict(store.load_last_usage())
+    b_rmax = int(args.reasoning_max_tokens)
+    a_rmax = int(args.architect_reasoning_max_tokens)
     builder_cfg = ModelConfig(
         provider=str(args.provider),
         model=str(args.model),
@@ -92,6 +96,7 @@ def main(argv: list[str] | None = None) -> int:
         api_key=args.api_key,
         max_tokens=int(args.max_tokens),
         reasoning_effort=str(args.reasoning_effort),
+        reasoning_max_tokens=b_rmax if b_rmax > 0 else None,
     )
     arch_prov = args.architect_provider or args.provider
     same_prov = arch_prov.strip().lower() == str(args.provider).strip().lower()
@@ -102,6 +107,7 @@ def main(argv: list[str] | None = None) -> int:
         api_key=args.architect_api_key if args.architect_api_key is not None else (args.api_key if same_prov else None),
         max_tokens=int(args.architect_max_tokens),
         reasoning_effort=str(args.architect_reasoning_effort),
+        reasoning_max_tokens=a_rmax if a_rmax > 0 else None,
     )
 
     start_gen = int(args.start_gen) if args.start_gen is not None else (1 if args.fresh else store.next_gen_idx())
@@ -120,6 +126,7 @@ def main(argv: list[str] | None = None) -> int:
             f"[OX boot] start_gen={start_gen} gens={args.generations} "
             f"builder={builder_cfg.provider}:{builder_cfg.model} "
             f"architect={architect_cfg.provider}:{architect_cfg.model} "
+            f"rmax={builder_cfg.reasoning_max_tokens}/{architect_cfg.reasoning_max_tokens} "
             f"workers={cfg.workers} screen={cfg.screen_n} confirm={cfg.confirm_n}"
         )
         engine.run_campaign(start_gen=start_gen, generations=int(args.generations))
