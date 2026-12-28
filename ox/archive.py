@@ -1,11 +1,11 @@
-"""True multi-slot Pareto / MAP-Elites archive for OX.
+"""Behavioral MAP-Elites archive for OX v2.
 
-Niches (zero game heuristics — derived purely from `VectorScore`):
-- `trunk`: primary best verified policy (updated ONLY on outer-gate promotion)
-- `deepest`: highest `mean_depth` (with `exception_rate == 0`)
-- `highest_xp_score`: highest `(mean_xp, mean_score)` (rewards survival + progression, not suicidal diving!)
-- `broadest`: highest `mean_dungeons` while keeping `>= 0.75 * trunk.mean_depth`
-- `leanest`: lowest `total_sloc` while keeping `>= 0.85 * trunk.mean_depth`
+Niches (zero game heuristics — keyed on behavioral descriptors + quality floors):
+- `trunk`: primary best unseen-seed verified policy (updated ONLY by outer gate)
+- `deepest`: highest `(mean_depth, p90_depth)`
+- `explorer`: highest `(branch_coverage, action_entropy)` while `>= 0.75 * trunk`
+- `fighter`: highest `(mean_xp, mean_score)` while `>= 0.75 * trunk`
+- `leanest`: lowest `total_sloc` while `>= 0.85 * trunk`
 """
 
 from __future__ import annotations
@@ -14,9 +14,9 @@ import json
 from dataclasses import dataclass
 
 from ox.store import OxStore
-from ox.types import PolicyBundle, VectorScore
+from ox.types import BehavioralDescriptor, PolicyBundle, VectorScore
 
-NICHE_SLOTS: tuple[str, ...] = ("trunk", "deepest", "highest_xp_score", "broadest", "leanest")
+NICHE_SLOTS: tuple[str, ...] = ("trunk", "deepest", "explorer", "fighter", "leanest")
 
 
 @dataclass
@@ -24,6 +24,7 @@ class ArchiveEntry:
     slot_key: str
     bundle: PolicyBundle
     vector: VectorScore
+    descriptor: BehavioralDescriptor
     generation: int
     label: str = ""
 
@@ -33,7 +34,7 @@ class ArchiveEntry:
 
 
 class ParetoArchive:
-    """Persistent multi-niche Pareto archive backed by DuckDB `archive` table."""
+    """Persistent behavioral MAP-Elites archive backed by DuckDB `archive` table."""
 
     def __init__(
         self,
@@ -48,11 +49,13 @@ class ParetoArchive:
         self.promotions_since_distill: int = 0
 
         if not (load_existing and self._load()):
-            zero_vec = VectorScore(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, initial_bundle.total_sloc, 0)
+            zero_vec = VectorScore(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, initial_bundle.total_sloc, 0)
+            zero_desc = BehavioralDescriptor(0.0, 0.0, 0.0, 0.0, initial_bundle.total_sloc)
             self.slots["trunk"] = ArchiveEntry(
                 slot_key="trunk",
                 bundle=initial_bundle,
                 vector=zero_vec,
+                descriptor=zero_desc,
                 generation=0,
                 label="init_trunk",
             )
@@ -67,8 +70,8 @@ class ParetoArchive:
         try:
             rows = con.execute(
                 """
-                SELECT slot_key, policy_code, skills_json, vector_json,
-                       generation, gens_since_promotion, promotions_since_distill, label
+                SELECT slot_key, policy_code, skills_json, params_json, vector_json,
+                       descriptor_json, generation, gens_since_promotion, promotions_since_distill, label
                 FROM archive
                 """
             ).fetchall()
@@ -76,10 +79,12 @@ class ParetoArchive:
             con.close()
         if not rows:
             return False
-        for sk, pcode, sk_j, v_j, gen, gsp, psd, lbl in rows:
+        for sk, pcode, sk_j, pr_j, v_j, d_j, gen, gsp, psd, lbl in rows:
             skills = json.loads(str(sk_j or "{}"))
+            params = json.loads(str(pr_j or "{}"))
             vd = json.loads(str(v_j or "{}"))
-            bundle = PolicyBundle(policy_code=str(pcode or ""), skills=skills)
+            dd = json.loads(str(d_j or "{}"))
+            bundle = PolicyBundle(policy_code=str(pcode or ""), skills=skills, params=params)
             vec = VectorScore(
                 mean_depth=float(vd.get("mean_depth", 0.0)),
                 p90_depth=float(vd.get("p90_depth", 0.0)),
@@ -87,14 +92,23 @@ class ParetoArchive:
                 mean_xp=float(vd.get("mean_xp", 0.0)),
                 mean_dungeons=float(vd.get("mean_dungeons", 0.0)),
                 stall_rate=float(vd.get("stall_rate", 0.0)),
+                osc_rate=float(vd.get("osc_rate", 0.0)),
                 exception_rate=float(vd.get("exception_rate", 0.0)),
                 total_sloc=int(vd.get("total_sloc", bundle.total_sloc)),
                 n_episodes=int(vd.get("n_episodes", 0)),
+            )
+            desc = BehavioralDescriptor(
+                branch_coverage=float(dd.get("branch_coverage", vec.mean_dungeons)),
+                action_entropy=float(dd.get("action_entropy", 0.0)),
+                xp_per_depth=float(dd.get("xp_per_depth", 0.0)),
+                osc_rate=float(dd.get("osc_rate", vec.osc_rate)),
+                sloc=int(dd.get("sloc", bundle.total_sloc)),
             )
             self.slots[str(sk)] = ArchiveEntry(
                 slot_key=str(sk),
                 bundle=bundle,
                 vector=vec,
+                descriptor=desc,
                 generation=int(gen),
                 label=str(lbl or ""),
             )
@@ -109,17 +123,16 @@ class ParetoArchive:
             keep = list(self.slots.keys())
             if keep:
                 placeholders = ",".join("?" for _ in keep)
-                con.execute(
-                    f"DELETE FROM archive WHERE slot_key NOT IN ({placeholders})",
-                    keep,
-                )
+                con.execute(f"DELETE FROM archive WHERE slot_key NOT IN ({placeholders})", keep)
             rows = [
                 (
                     entry.slot_key,
                     entry.policy_hash,
                     entry.bundle.policy_code,
                     json.dumps(entry.bundle.skills),
+                    json.dumps(entry.bundle.params, sort_keys=True),
                     json.dumps(entry.vector.to_dict()),
+                    json.dumps(entry.descriptor.to_dict()),
                     entry.bundle.total_sloc,
                     entry.generation,
                     self.gens_since_promotion,
@@ -131,26 +144,35 @@ class ParetoArchive:
             con.executemany(
                 """
                 INSERT OR REPLACE INTO archive (
-                    slot_key, policy_hash, policy_code, skills_json, vector_json,
-                    total_sloc, generation, gens_since_promotion, promotions_since_distill, label
-                ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                    slot_key, policy_hash, policy_code, skills_json, params_json,
+                    vector_json, descriptor_json, total_sloc, generation,
+                    gens_since_promotion, promotions_since_distill, label
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 rows,
             )
         finally:
             con.close()
 
-    def update_trunk_vector(self, vec: VectorScore) -> None:
+    def update_trunk_vector(self, vec: VectorScore, descriptor: BehavioralDescriptor) -> None:
         self.slots["trunk"].vector = vec
+        self.slots["trunk"].descriptor = descriptor
         self._persist()
 
     def promote_trunk(
-        self, bundle: PolicyBundle, vec: VectorScore, *, generation: int, mode: str
+        self,
+        bundle: PolicyBundle,
+        vec: VectorScore,
+        descriptor: BehavioralDescriptor,
+        *,
+        generation: int,
+        mode: str,
     ) -> list[str]:
         self.slots["trunk"] = ArchiveEntry(
             slot_key="trunk",
             bundle=bundle,
             vector=vec,
+            descriptor=descriptor,
             generation=generation,
             label=f"promoted_{mode}_g{generation}",
         )
@@ -159,26 +181,26 @@ class ParetoArchive:
             self.promotions_since_distill = 0
         else:
             self.promotions_since_distill += 1
-        # Prune stale non-trunk niches that fell below their quality floor vs new trunk.
         trunk_d = max(1.0, float(vec.mean_depth))
-        if (
-            "broadest" in self.slots
-            and self.slots["broadest"].vector.mean_depth < 0.75 * trunk_d
-        ):
-            del self.slots["broadest"]
-        if (
-            "leanest" in self.slots
-            and self.slots["leanest"].vector.mean_depth < 0.85 * trunk_d
-        ):
+        if "explorer" in self.slots and self.slots["explorer"].vector.mean_depth < 0.75 * trunk_d:
+            del self.slots["explorer"]
+        if "fighter" in self.slots and self.slots["fighter"].vector.mean_depth < 0.75 * trunk_d:
+            del self.slots["fighter"]
+        if "leanest" in self.slots and self.slots["leanest"].vector.mean_depth < 0.85 * trunk_d:
             del self.slots["leanest"]
-        inserted = self.maybe_insert_niches(bundle, vec, generation=generation, persist=False)
+        inserted = self.maybe_insert_niches(bundle, vec, descriptor, generation=generation, persist=False)
         self._persist()
         return inserted
 
     def maybe_insert_niches(
-        self, bundle: PolicyBundle, vec: VectorScore, *, generation: int, persist: bool = True
+        self,
+        bundle: PolicyBundle,
+        vec: VectorScore,
+        descriptor: BehavioralDescriptor,
+        *,
+        generation: int,
+        persist: bool = True,
     ) -> list[str]:
-        """Inserts an exception-free policy into any Pareto niche it strictly improves."""
         if vec.exception_rate > 0.0:
             return []
         trunk_d = max(1.0, float(self.trunk.vector.mean_depth))
@@ -190,6 +212,7 @@ class ParetoArchive:
                     slot_key=slot,
                     bundle=bundle,
                     vector=vec,
+                    descriptor=descriptor,
                     generation=generation,
                     label=f"niche_{slot}_g{generation}",
                 )
@@ -203,20 +226,19 @@ class ParetoArchive:
             > (cur_deep.vector.mean_depth, cur_deep.vector.p90_depth, -cur_deep.vector.total_sloc),
         )
 
-        cur_xp = self.slots.get("highest_xp_score")
-        _try(
-            "highest_xp_score",
-            cur_xp is None
-            or (vec.mean_xp, vec.mean_score) > (cur_xp.vector.mean_xp, cur_xp.vector.mean_score),
-        )
-
         if vec.mean_depth >= 0.75 * trunk_d:
-            cur_br = self.slots.get("broadest")
+            cur_exp = self.slots.get("explorer")
             _try(
-                "broadest",
-                cur_br is None
-                or (vec.mean_dungeons, vec.mean_depth)
-                > (cur_br.vector.mean_dungeons, cur_br.vector.mean_depth),
+                "explorer",
+                cur_exp is None
+                or (descriptor.branch_coverage, descriptor.action_entropy, vec.mean_depth)
+                > (cur_exp.descriptor.branch_coverage, cur_exp.descriptor.action_entropy, cur_exp.vector.mean_depth),
+            )
+            cur_fgt = self.slots.get("fighter")
+            _try(
+                "fighter",
+                cur_fgt is None
+                or (vec.mean_xp, vec.mean_score) > (cur_fgt.vector.mean_xp, cur_fgt.vector.mean_score),
             )
 
         if vec.mean_depth >= 0.85 * trunk_d:
@@ -242,7 +264,6 @@ class ParetoArchive:
         self._persist()
 
     def choose_parent(self, slot_name: str | None = None) -> ArchiveEntry:
-        """Selects parent slot cleanly, refusing low-quality stale slots (< 0.75 * trunk)."""
         if slot_name and slot_name in self.slots:
             cand = self.slots[slot_name]
             if (
@@ -256,14 +277,18 @@ class ParetoArchive:
         lines = [
             f"Stalled gens: {self.gens_since_promotion} | Promotions since distill: {self.promotions_since_distill}"
         ]
+        seen_hashes: dict[str, str] = {}
         for slot in NICHE_SLOTS:
             e = self.slots.get(slot)
             if e is None:
                 continue
             v = e.vector
+            d = e.descriptor
+            dup = f" (same as `{seen_hashes[e.policy_hash]}`)" if e.policy_hash in seen_hashes else ""
+            seen_hashes.setdefault(e.policy_hash, slot)
             lines.append(
-                f"- `{slot}` (g{e.generation}, `{e.policy_hash[:8]}`, {v.total_sloc} SLOC): "
-                f"depth={v.mean_depth:.2f} p90={v.p90_depth:.1f} xp={v.mean_xp:.2f} "
-                f"score={v.mean_score:.0f} dnums={v.mean_dungeons:.2f} stall={v.stall_rate:.1%}"
+                f"- `{slot}` (g{e.generation}, `{e.policy_hash[:8]}`, {v.total_sloc} SLOC, params={len(e.bundle.params)}){dup}: "
+                f"d={v.mean_depth:.2f} p90={v.p90_depth:.1f} xp={v.mean_xp:.2f} sc={v.mean_score:.0f} "
+                f"br={d.branch_coverage:.2f} ent={d.action_entropy:.2f} osc={d.osc_rate:.3f} stall={v.stall_rate:.1%}"
             )
         return "\n".join(lines)

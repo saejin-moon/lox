@@ -1,4 +1,4 @@
-"""CLI entrypoint for OX (`python -m ox.cli` / `scripts/run_ox.py`)."""
+"""CLI entrypoint for OX v2 (`python -m ox.cli` / `scripts/run_ox.py`)."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from ox.types import PolicyBundle
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Run OX autonomous synthesis campaign.")
+    p = argparse.ArgumentParser(description="Run OX v2 autonomous synthesis campaign.")
     p.add_argument("--db-path", default=DEFAULT_DB_PATH)
     p.add_argument("--workspace-dir", default="data/ox_workspace")
     p.add_argument("--role", default="val-hum-law-fem")
@@ -27,18 +27,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--fresh", action="store_true")
     p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) // 2))
     p.add_argument("--max-steps", type=int, default=10_000)
-    p.add_argument("--dev-seeds", type=int, default=48)
-    p.add_argument("--screen-n", type=int, default=48)
+    p.add_argument("--dev-seeds", type=int, default=32)
+    p.add_argument("--screen-n", type=int, default=32)
     p.add_argument("--confirm-n", type=int, default=192)
     p.add_argument("--bench-seeds", type=int, default=128)
     p.add_argument("--alpha", type=float, default=0.10)
-    p.add_argument("--builder-iters", type=int, default=3)
-    p.add_argument("--builder-turns", type=int, default=12)
-    p.add_argument("--architect-turns", type=int, default=8)
+    p.add_argument("--fan-out", type=int, default=3)
+    p.add_argument("--architect-turns", type=int, default=2)
+    p.add_argument("--builder-turns", type=int, default=6)
+    p.add_argument("--tune-evals", type=int, default=12)
+    p.add_argument("--tune-interval", type=int, default=1)
     p.add_argument("--distill-interval", type=int, default=6)
-    p.add_argument("--distill-sloc", type=int, default=900)
+    p.add_argument("--distill-sloc", type=int, default=850)
 
-    # Builder (default) model
+    # Implementer (default) model
     p.add_argument("--provider", default="openrouter")
     p.add_argument("--model", default="deepseek/deepseek-v4.1-flash-1214")
     p.add_argument("--base-url", default=None)
@@ -73,9 +75,11 @@ def main(argv: list[str] | None = None) -> int:
         confirm_n=int(args.confirm_n),
         bench_seeds_n=int(args.bench_seeds),
         alpha=float(args.alpha),
+        fan_out=max(1, int(args.fan_out)),
         architect_turns=int(args.architect_turns),
         builder_turns=int(args.builder_turns),
-        builder_iters=int(args.builder_iters),
+        tune_evals=max(0, int(args.tune_evals)),
+        tune_interval=max(0, int(args.tune_interval)),
         distill_interval=int(args.distill_interval),
         distill_sloc_trigger=int(args.distill_sloc),
     )
@@ -123,10 +127,10 @@ def main(argv: list[str] | None = None) -> int:
             usage=usage,
         )
         print(
-            f"[OX boot] start_gen={start_gen} gens={args.generations} "
+            f"[OX v2 boot] start_gen={start_gen} gens={args.generations} K={cfg.fan_out} "
+            f"tune={cfg.tune_evals} rmax={builder_cfg.reasoning_max_tokens}/{architect_cfg.reasoning_max_tokens} "
             f"builder={builder_cfg.provider}:{builder_cfg.model} "
             f"architect={architect_cfg.provider}:{architect_cfg.model} "
-            f"rmax={builder_cfg.reasoning_max_tokens}/{architect_cfg.reasoning_max_tokens} "
             f"workers={cfg.workers} screen={cfg.screen_n} confirm={cfg.confirm_n}"
         )
         engine.run_campaign(start_gen=start_gen, generations=int(args.generations))

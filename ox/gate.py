@@ -1,10 +1,11 @@
-"""Adaptive 2-stage paired unseen-seed outer gate for OX.
+"""Lexicographic-Pareto adaptive 2-stage paired unseen-seed outer gate for OX v2.
 
-Stage 1 (`screen_n`, default 48): fast screen on strictly unseen paired seeds.
-  - Reject immediately on ANY candidate exception, stall spike (> +5%), or clear drop (< -0.15).
-Stage 2 (`confirm_n`, default 192): auto-expands promising candidates to kill small-sample noise.
-  - `PATCH`/`FEATURE`: requires strictly positive mean_delta AND one-sided paired t p <= alpha.
-  - `DISTILL`: requires SLOC cut >= distill_min_cut, zero exceptions, and non-inferiority.
+Strictly evaluates from `step=0` on unseen paired seeds (ZERO snapshot leakage).
+- Stage 1 (`screen_n`, default 32): fast screen rejecting exceptions, stall spikes, clear drops.
+- Stage 2 (`confirm_n`, default 192): statistical confirmation via Wallace paired Student-t.
+- Metric order: `depth` primary; when ALL pairs tie on `depth`, tie-breaks cleanly on
+  `dungeons_seen` -> `score` -> `xp_level` (same `p <= alpha`).
+- `DISTILL`: requires SLOC cut >= `distill_min_cut`, zero exceptions, depth non-inferiority.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ox.pool import EvalPool
-from ox.types import EpisodeRecord, PolicyBundle, VectorScore
+from ox.types import BehavioralDescriptor, EpisodeRecord, PolicyBundle, VectorScore
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,7 @@ class GateVerdict:
     p_value: float
     cand_vec: VectorScore
     inc_vec: VectorScore
+    cand_desc: BehavioralDescriptor
     reason: str
     cand_episodes: list[EpisodeRecord] = field(default_factory=list)
     inc_episodes: list[EpisodeRecord] = field(default_factory=list)
@@ -65,11 +67,8 @@ def _one_sided_t_p(deltas: list[float]) -> tuple[float, float, float]:
     t = mean_d / se
     if t <= 0.0:
         return mean_d, t, 0.5
-    # Conservative Wallace Student-t upper-tail bound
     nu = float(n - 1)
-    z = ((8.0 * nu + 1.0) / (8.0 * nu + 3.0)) * math.sqrt(
-        nu * math.log1p((t * t) / nu)
-    )
+    z = ((8.0 * nu + 1.0) / (8.0 * nu + 3.0)) * math.sqrt(nu * math.log1p((t * t) / nu))
     p = 0.5 * math.erfc(z / math.sqrt(2.0))
     return mean_d, t, p
 
@@ -83,7 +82,9 @@ def _stats_for_pairs(
     wins = losses = ties = 0
     deltas: list[float] = []
     for c, i in zip(cand, inc):
-        if metric == "score":
+        if metric == "dungeons_seen":
+            d = float(c.dungeons_seen) - float(i.dungeons_seen)
+        elif metric == "score":
             d = float(c.score) - float(i.score)
         elif metric == "xp_level":
             d = float(c.xp_level) - float(i.xp_level)
@@ -106,7 +107,7 @@ def run_adaptive_gate(
     *,
     seed_start: int,
     mode: str = "PATCH",
-    screen_n: int = 48,
+    screen_n: int = 32,
     confirm_n: int = 192,
     alpha: float = 0.10,
     max_stall_increase: float = 0.05,
@@ -114,26 +115,20 @@ def run_adaptive_gate(
     distill_margin: float = 0.20,
     inc_cache: dict[tuple[str, int], EpisodeRecord] | None = None,
 ) -> GateVerdict:
-    """Runs the 2-stage paired unseen-seed outer gate from `step=0`."""
+    empty_v = VectorScore(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, candidate.total_sloc, 0)
+    empty_d = BehavioralDescriptor(0.0, 0.0, 0.0, 0.0, candidate.total_sloc)
+
     if mode == "DISTILL":
         inc_sloc = incumbent.total_sloc
         cand_sloc = candidate.total_sloc
         cut = (inc_sloc - cand_sloc) / float(max(1, inc_sloc))
         if cut < float(distill_min_cut):
-            empty_v = VectorScore(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, cand_sloc, 0)
             return GateVerdict(
-                promoted=False,
-                status="REJECT_DISTILL_SLOC",
-                n_pairs=0,
-                wins=0,
-                losses=0,
-                ties=0,
-                mean_delta=0.0,
-                t_stat=0.0,
-                p_value=1.0,
-                cand_vec=empty_v,
-                inc_vec=empty_v,
-                reason=f"DISTILL SLOC cut {cut:.1%} < required {distill_min_cut:.1%} ({cand_sloc} vs {inc_sloc})",
+                False,
+                "REJECT_DISTILL_SLOC",
+                0, 0, 0, 0, 0.0, 0.0, 1.0,
+                empty_v, empty_v, empty_d,
+                f"DISTILL SLOC cut {cut:.1%} < required {distill_min_cut:.1%} ({inc_sloc}->{cand_sloc})",
             )
 
     def _eval_paired(seeds: list[int]) -> tuple[list[EpisodeRecord], list[EpisodeRecord]]:
@@ -141,13 +136,13 @@ def run_adaptive_gate(
             inc_hash = incumbent.policy_hash
             missing = [s for s in seeds if (inc_hash, s) not in inc_cache]
             if missing:
-                new_inc = pool.evaluate(incumbent, missing, cohort_id="gate_inc")
+                new_inc, _ = pool.evaluate(incumbent, missing, cohort_id="gate_inc")
                 for r in new_inc:
                     inc_cache[(inc_hash, int(r.seed))] = r
             inc_out = [inc_cache[(inc_hash, s)] for s in seeds]
         else:
-            inc_out = pool.evaluate(incumbent, seeds, cohort_id="gate_inc")
-        cand_out = pool.evaluate(candidate, seeds, cohort_id="gate_cand")
+            inc_out, _ = pool.evaluate(incumbent, seeds, cohort_id="gate_inc")
+        cand_out, _ = pool.evaluate(candidate, seeds, cohort_id="gate_cand")
         return cand_out, inc_out
 
     s1_n = max(4, int(screen_n))
@@ -157,66 +152,35 @@ def run_adaptive_gate(
 
     cand_vec = VectorScore.from_episodes(cand_eps, total_sloc=candidate.total_sloc)
     inc_vec = VectorScore.from_episodes(inc_eps, total_sloc=incumbent.total_sloc)
+    cand_desc = BehavioralDescriptor.from_episodes(cand_eps, sloc=candidate.total_sloc)
     wins, losses, ties, deltas = _stats_for_pairs(cand_eps, inc_eps)
     mean_d, t_stat, p_val = _one_sided_t_p(deltas)
 
     if cand_vec.exception_rate > 0.0:
         return GateVerdict(
-            False,
-            "REJECT_EXCEPTION",
-            len(cand_eps),
-            wins,
-            losses,
-            ties,
-            mean_d,
-            t_stat,
-            p_val,
-            cand_vec,
-            inc_vec,
+            False, "REJECT_EXCEPTION", len(cand_eps), wins, losses, ties,
+            mean_d, t_stat, p_val, cand_vec, inc_vec, cand_desc,
             f"candidate raised exceptions ({cand_vec.exception_rate:.1%})",
-            cand_eps,
-            inc_eps,
+            cand_eps, inc_eps,
         )
 
     if cand_vec.stall_rate > inc_vec.stall_rate + float(max_stall_increase) + 1e-9:
         return GateVerdict(
-            False,
-            "REJECT_STALL",
-            len(cand_eps),
-            wins,
-            losses,
-            ties,
-            mean_d,
-            t_stat,
-            p_val,
-            cand_vec,
-            inc_vec,
+            False, "REJECT_STALL", len(cand_eps), wins, losses, ties,
+            mean_d, t_stat, p_val, cand_vec, inc_vec, cand_desc,
             f"stall spike ({cand_vec.stall_rate:.1%} vs {inc_vec.stall_rate:.1%})",
-            cand_eps,
-            inc_eps,
+            cand_eps, inc_eps,
         )
 
-    # Fast screen reject on clearly losing candidates (save Stage 2 compute)
     screen_floor = -float(distill_margin) - 0.10 if mode == "DISTILL" else -0.15
     if mean_d < screen_floor:
         return GateVerdict(
-            False,
-            "REJECT_SCREEN",
-            len(cand_eps),
-            wins,
-            losses,
-            ties,
-            mean_d,
-            t_stat,
-            p_val,
-            cand_vec,
-            inc_vec,
+            False, "REJECT_SCREEN", len(cand_eps), wins, losses, ties,
+            mean_d, t_stat, p_val, cand_vec, inc_vec, cand_desc,
             f"screen reject at n={len(cand_eps)} (d={mean_d:+.3f})",
-            cand_eps,
-            inc_eps,
+            cand_eps, inc_eps,
         )
 
-    # Expand to Stage 2 confirmation for close or winning candidates
     if s2_n > s1_n:
         s2_seeds = [int(seed_start) + i for i in range(s1_n, s2_n)]
         c2, i2 = _eval_paired(s2_seeds)
@@ -224,126 +188,57 @@ def run_adaptive_gate(
         inc_eps.extend(i2)
         cand_vec = VectorScore.from_episodes(cand_eps, total_sloc=candidate.total_sloc)
         inc_vec = VectorScore.from_episodes(inc_eps, total_sloc=incumbent.total_sloc)
+        cand_desc = BehavioralDescriptor.from_episodes(cand_eps, sloc=candidate.total_sloc)
         wins, losses, ties, deltas = _stats_for_pairs(cand_eps, inc_eps)
         mean_d, t_stat, p_val = _one_sided_t_p(deltas)
 
         if cand_vec.exception_rate > 0.0:
             return GateVerdict(
-                False,
-                "REJECT_EXCEPTION",
-                len(cand_eps),
-                wins,
-                losses,
-                ties,
-                mean_d,
-                t_stat,
-                p_val,
-                cand_vec,
-                inc_vec,
+                False, "REJECT_EXCEPTION", len(cand_eps), wins, losses, ties,
+                mean_d, t_stat, p_val, cand_vec, inc_vec, cand_desc,
                 f"candidate raised exceptions in stage-2 ({cand_vec.exception_rate:.1%})",
-                cand_eps,
-                inc_eps,
+                cand_eps, inc_eps,
             )
         if cand_vec.stall_rate > inc_vec.stall_rate + float(max_stall_increase) + 1e-9:
             return GateVerdict(
-                False,
-                "REJECT_STALL",
-                len(cand_eps),
-                wins,
-                losses,
-                ties,
-                mean_d,
-                t_stat,
-                p_val,
-                cand_vec,
-                inc_vec,
+                False, "REJECT_STALL", len(cand_eps), wins, losses, ties,
+                mean_d, t_stat, p_val, cand_vec, inc_vec, cand_desc,
                 f"stall spike in stage-2 ({cand_vec.stall_rate:.1%} vs {inc_vec.stall_rate:.1%})",
-                cand_eps,
-                inc_eps,
+                cand_eps, inc_eps,
             )
 
     if mode == "DISTILL":
         ok = mean_d >= -float(distill_margin)
         return GateVerdict(
-            ok,
-            "PROMOTE" if ok else "REJECT_DISTILL_DROP",
-            len(cand_eps),
-            wins,
-            losses,
-            ties,
-            mean_d,
-            t_stat,
-            p_val,
-            cand_vec,
-            inc_vec,
+            ok, "PROMOTE" if ok else "REJECT_DISTILL_DROP", len(cand_eps), wins, losses, ties,
+            mean_d, t_stat, p_val, cand_vec, inc_vec, cand_desc,
             f"DISTILL {'ok' if ok else 'dropped'} n={len(cand_eps)} d={mean_d:+.3f} sloc={incumbent.total_sloc}->{candidate.total_sloc}",
-            cand_eps,
-            inc_eps,
+            cand_eps, inc_eps,
         )
 
-    ok = (mean_d > 0.0) and (p_val <= float(alpha))
-    if ok:
+    if mean_d > 0.0 and p_val <= float(alpha):
         return GateVerdict(
-            True,
-            "PROMOTE",
-            len(cand_eps),
-            wins,
-            losses,
-            ties,
-            mean_d,
-            t_stat,
-            p_val,
-            cand_vec,
-            inc_vec,
+            True, "PROMOTE", len(cand_eps), wins, losses, ties,
+            mean_d, t_stat, p_val, cand_vec, inc_vec, cand_desc,
             f"confirm(depth) n={len(cand_eps)} d={mean_d:+.3f} t={t_stat:.2f} p={p_val:.4f} (alpha={alpha:.2f})",
-            cand_eps,
-            inc_eps,
-            metric="depth",
+            cand_eps, inc_eps, metric="depth",
         )
 
-    # Bootstrap tie-breaker: when EVERY unseen pair is strictly tied on depth
-    # (e.g., both policies stay on depth=1.0), promote strictly significant paired
-    # gains in score or xp_level so OX can climb off a flat starter stub.
     if wins == 0 and losses == 0:
-        for tie_metric in ("score", "xp_level"):
+        for tie_metric in ("dungeons_seen", "score", "xp_level"):
             tw, tl, tt, td = _stats_for_pairs(cand_eps, inc_eps, metric=tie_metric)
             t_md, t_st, t_pv = _one_sided_t_p(td)
             if t_md > 0.0 and t_pv <= float(alpha):
                 return GateVerdict(
-                    True,
-                    "PROMOTE",
-                    len(cand_eps),
-                    tw,
-                    tl,
-                    tt,
-                    t_md,
-                    t_st,
-                    t_pv,
-                    cand_vec,
-                    inc_vec,
-                    (
-                        f"confirm({tie_metric}) n={len(cand_eps)} d={t_md:+.3f} "
-                        f"t={t_st:.2f} p={t_pv:.4f} (depth tied, alpha={alpha:.2f})"
-                    ),
-                    cand_eps,
-                    inc_eps,
-                    metric=tie_metric,
+                    True, "PROMOTE", len(cand_eps), tw, tl, tt,
+                    t_md, t_st, t_pv, cand_vec, inc_vec, cand_desc,
+                    f"confirm({tie_metric}) n={len(cand_eps)} d={t_md:+.3f} t={t_st:.2f} p={t_pv:.4f} (depth tied, alpha={alpha:.2f})",
+                    cand_eps, inc_eps, metric=tie_metric,
                 )
 
     return GateVerdict(
-        False,
-        "REJECT_NO_SIG",
-        len(cand_eps),
-        wins,
-        losses,
-        ties,
-        mean_d,
-        t_stat,
-        p_val,
-        cand_vec,
-        inc_vec,
+        False, "REJECT_NO_SIG", len(cand_eps), wins, losses, ties,
+        mean_d, t_stat, p_val, cand_vec, inc_vec, cand_desc,
         f"confirm n={len(cand_eps)} d={mean_d:+.3f} t={t_stat:.2f} p={p_val:.4f} (alpha={alpha:.2f})",
-        cand_eps,
-        inc_eps,
-        metric="depth",
+        cand_eps, inc_eps, metric="depth",
     )

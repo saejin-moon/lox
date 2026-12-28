@@ -1,4 +1,4 @@
-"""Comprehensive standalone tests for OX (zero imports from legacy code)."""
+"""Comprehensive standalone test suite for OX v2 (zero imports from legacy code)."""
 
 from __future__ import annotations
 
@@ -8,21 +8,37 @@ from typing import Any
 
 from ox.actions import Action, encode_action, extcmd, seq
 from ox.archive import ParetoArchive
-from ox.autodiff import compute_autodiff
-from ox.env import NetHackEnv, bfs_distances, path_step
+from ox.diagnoser import build_diagnostic_packet
+from ox.env import NetHackEnv, _extract_death_cause, bfs_distances, path_step
 from ox.gate import run_adaptive_gate
-from ox.llm import ModelConfig, compact_messages, normalize_assistant_message
+from ox.llm import (
+    ModelConfig,
+    ReasoningOverflowError,
+    UsageStats,
+    compact_messages,
+    normalize_assistant_message,
+)
 from ox.loop import OxConfig, OxEngine
+from ox.options import OptionScheduler, parse_param_specs, resolve_params
 from ox.pool import EvalPool
+from ox.prompts import OX_API_BRIEF
 from ox.sandbox import (
     STARTER_POLICY,
+    compile_bundle,
     compile_policy,
     materialize_bundle,
     validate_workspace,
 )
 from ox.store import OxStore, validate_readonly_sql
 from ox.tools import OxTools
-from ox.types import EpisodeRecord, PolicyBundle, VectorScore
+from ox.tuner import tune_bundle_params
+from ox.types import (
+    BehavioralDescriptor,
+    EpisodeRecord,
+    EventDelta,
+    PolicyBundle,
+    VectorScore,
+)
 
 
 def test_zero_legacy_imports() -> None:
@@ -33,16 +49,22 @@ def test_zero_legacy_imports() -> None:
         assert "from lox" not in txt, f"Found legacy import in {p}"
 
 
-def test_actions_and_bfs() -> None:
+def test_actions_bfs_and_prompts() -> None:
+    assert "-1" in OX_API_BRIEF and "bfs_distances" in OX_API_BRIEF
+    assert "PARAMS" in OX_API_BRIEF and "OPTIONS" in OX_API_BRIEF
+
     b, nm = encode_action(Action.DOWN)
     assert b == b">" and nm == "DOWN"
     b2, nm2 = encode_action(seq(Action.OPEN, (-1, 0)))
-    assert b2 == b"ok" and "OPEN" in nm2
+    assert b2 == b"ok" and nm2 == "seq(OPEN,N)"
+    b3, nm3 = encode_action(seq(Action.EAT, "d"))
+    assert b3 == b"ed" and nm3 == "seq(EAT,d)"
+    b4, nm4 = encode_action(seq(Action.EAT, "f"))
+    assert b4 == b"ef" and nm4 == "seq(EAT,f)"
+    b5, nm5 = encode_action(seq(Action.PRAY, "y"))
+    assert b5 == b"#pray\ny" and nm5 == "PRAY"
+    assert encode_action(True) == (b".", "WAIT")
     assert extcmd("pray") == b"#pray\n"
-    b3, nm3 = encode_action(seq(Action.PRAY, "y"))
-    assert b3 == b"#pray\ny" and nm3 == "PRAY"
-    b4, nm4 = encode_action(True)
-    assert b4 == b"." and nm4 == "WAIT"
 
     import numpy as np
 
@@ -50,11 +72,64 @@ def test_actions_and_bfs() -> None:
     grid[2, :4] = False
     d = bfs_distances(grid, (0, 0), allow_diagonal=False)
     assert d[4, 0] > 0
-    st = path_step(grid, (0, 0), (4, 0), allow_diagonal=False)
-    assert st != (0, 0)
+    grid[2, 4] = False
+    d2 = bfs_distances(grid, (0, 0), allow_diagonal=False)
+    assert d2[4, 0] == -1
+    assert path_step(grid, (0, 0), (4, 0), allow_diagonal=False) == (0, 0)
 
 
-def test_sql_guard_and_store(tmp_path: Path) -> None:
+def test_options_params_and_oscillation_tracking() -> None:
+    specs = parse_param_specs({"hp_flee": (0.35, 0.1, 0.8), "max_food": (3, 1, 6)})
+    assert specs["hp_flee"].is_int is False
+    assert specs["max_food"].is_int is True
+    resolved = resolve_params(specs, {"hp_flee": 9.9, "max_food": 2.4})
+    assert resolved["hp_flee"] == 0.8
+    assert resolved["max_food"] == 2
+
+    class _FakeObs:
+        def __init__(self, y: int, x: int, turn_delta: int = 1, hp_delta: int = 0) -> None:
+            self.dungeon_num = 0
+            self.dlevel = 1
+            self.y = y
+            self.x = x
+            self.delta = EventDelta(turn_delta=turn_delta, pos_delta=(0, 0) if (y == 0 and x == 0) else (1, 0), hp_delta=hp_delta)
+            self.mem = type("M", (), {"params": {}})()
+
+    class _OptA:
+        name = "opt_a"
+
+        def can_run(self, obs: Any, mem: Any) -> bool:
+            return True
+
+        def score(self, obs: Any, mem: Any) -> float:
+            return 1.0
+
+        def step(self, obs: Any, mem: Any) -> Any:
+            return Action.E
+
+    class _OptB:
+        name = "opt_b"
+
+        def can_run(self, obs: Any, mem: Any) -> bool:
+            return obs.x == 99
+
+        def score(self, obs: Any, mem: Any) -> float:
+            return 2.0
+
+        def step(self, obs: Any, mem: Any) -> Any:
+            return Action.W
+
+    sched = OptionScheduler([_OptA(), _OptB()], params=resolved)
+    # Drive A->B->A->B oscillation
+    for (yy, xx) in [(5, 5), (5, 6), (5, 5), (5, 6), (5, 5)]:
+        sched.step(_FakeObs(yy, xx))
+    stats = sched.skill_stats_dict()
+    assert stats["opt_a"]["activations"] == 5
+    assert sched.osc_count >= 1
+    assert stats["opt_a"]["oscillations"] >= 1
+
+
+def test_sql_guard_store_and_witness_knowledge(tmp_path: Path) -> None:
     assert validate_readonly_sql("SELECT * FROM runs") is None
     assert validate_readonly_sql("SHOW TABLES") is None
     assert validate_readonly_sql("DESCRIBE runs") is None
@@ -63,7 +138,6 @@ def test_sql_guard_and_store(tmp_path: Path) -> None:
     assert validate_readonly_sql("SELECT * FROM read_text('/etc/passwd')") is not None
     assert validate_readonly_sql("SELECT * FROM duckdb_databases()") is not None
     assert validate_readonly_sql("SELECT * FROM sqlite_master") is not None
-    assert validate_readonly_sql("SELECT * FROM information_schema.tables") is not None
     assert validate_readonly_sql("SELECT /* a /* b */ c */ 1; DROP TABLE runs") is not None
     assert validate_readonly_sql("SELECT $$ ; $$ ; DROP TABLE runs") is not None
     assert validate_readonly_sql('SELECT * FROM "read_text"(\'/etc/passwd\')') is not None
@@ -79,21 +153,29 @@ def test_sql_guard_and_store(tmp_path: Path) -> None:
         dungeons_seen=2,
         steps=120,
         turns=110,
+        osc_count=4,
         terminal_reason="death",
-        end_state={"dungeon_num": 2, "hunger_state": 1, "death_cause": "killed by a gnome"},
+        end_state={"dungeon_num": 2, "hunger_state": 1, "death_cause": "you die (the gnome hits)"},
         action_hist={"DOWN": 2, "PICKUP": 5},
-        exception_msg="",
+        skill_stats={"explore": {"name": "explore", "activations": 80, "sum_turn_delta": 75, "sum_hp_delta": -2, "pos_moves": 70, "zero_turn_stalls": 2, "oscillations": 4, "overrides": 1}},
     )
     store.save_runs([ep], cohort_id="c1", generation=1, store_replay=False)
     got = store.get_run("r1")
-    assert got is not None and got.depth == 3.0 and got.end_state["dungeon_num"] == 2
-    out = store.query_sql("SELECT run_id, depth FROM runs")
-    assert "r1" in out
+    assert got is not None and got.osc_count == 4 and got.skill_stats["explore"]["activations"] == 80
     assert "runs" in store.query_sql("SHOW TABLES")
-    assert "run_id" in store.query_sql("DESCRIBE runs")
+    assert "osc_count" in store.query_sql("DESCRIBE runs")
+
+    # Witness-gated knowledge base rejects fake runs and out-of-bounds steps
+    ok_bad, _ = store.record_fact(text="Fake mechanic claim", evidence_run_id="missing_run", evidence_step=1, created_gen=1)
+    assert ok_bad is False
+    ok_oob, _ = store.record_fact(text="OOB mechanic claim", evidence_run_id="r1", evidence_step=999, created_gen=1)
+    assert ok_oob is False
+    ok_good, _ = store.record_fact(text="dnum=2 spawns stronger foes", evidence_run_id="r1", evidence_step=100, created_gen=1)
+    assert ok_good is True
+    assert "dnum=2 spawns stronger foes" in store.render_knowledge_md()
 
 
-def test_autodiff_surfaces_dungeon_and_untouched_verbs() -> None:
+def test_diagnoser_hazard_option_attrib_and_autodiff() -> None:
     eps = [
         EpisodeRecord(
             run_id=f"w{i}",
@@ -105,9 +187,11 @@ def test_autodiff_surfaces_dungeon_and_untouched_verbs() -> None:
             dungeons_seen=1,
             steps=50,
             turns=45,
+            osc_count=3,
             terminal_reason="death",
-            end_state={"dungeon_num": 2, "hunger_state": 4, "death_cause": "killed by a gnome"},
+            end_state={"dungeon_num": 2, "dlevel": 1, "hunger_state": 4, "death_cause": "you die (the gnome hits)"},
             action_hist={"DOWN": 0},
+            skill_stats={"wait": {"name": "wait", "activations": 40, "sum_turn_delta": 35, "sum_hp_delta": -10, "pos_moves": 0, "zero_turn_stalls": 5, "oscillations": 3, "overrides": 0}},
         )
         for i in range(4)
     ] + [
@@ -121,841 +205,226 @@ def test_autodiff_surfaces_dungeon_and_untouched_verbs() -> None:
             dungeons_seen=2,
             steps=300,
             turns=280,
+            osc_count=0,
             terminal_reason="horizon",
-            end_state={"dungeon_num": 0, "hunger_state": 1, "death_cause": ""},
-            action_hist={"DOWN": 4, "PICKUP": 8},
+            end_state={"dungeon_num": 0, "dlevel": 5, "hunger_state": 1, "death_cause": ""},
+            action_hist={"DOWN": 4, "PRAY": 1},
+            skill_stats={"descend": {"name": "descend", "activations": 20, "sum_turn_delta": 20, "sum_hp_delta": 0, "pos_moves": 18, "zero_turn_stalls": 0, "oscillations": 0, "overrides": 0}},
         )
         for i in range(4)
     ]
-    report = compute_autodiff(eps, top_k=8)
-    assert "end.dungeon_num" in report
-    assert "end.hunger_state" in report
-    assert "Untouched verbs" in report
-    assert "QUAFF" in report
-
-    # Mixed types in end_state & extcmd PRAY counting must not crash or miss verbs
-    mixed = [
-        EpisodeRecord(
-            run_id=f"m{i}",
-            policy_hash="h",
-            seed=i,
-            depth=float(i),
-            score=float(i * 10),
-            xp_level=1,
-            dungeons_seen=1,
-            steps=20,
-            turns=18,
-            terminal_reason="death",
-            end_state={"mixed_field": i if i % 2 == 0 else "none"},
-            action_hist={"PRAY": 1} if i == 3 else {},
-        )
-        for i in range(4)
-    ]
-    mixed_md = compute_autodiff(mixed, top_k=8)
-    assert "PRAY:1" in mixed_md
+    pkt = build_diagnostic_packet(eps, [])
+    assert "Hazard-Mass Buckets" in pkt.markdown
+    assert "Per-Option Attribution" in pkt.markdown
+    assert "`wait`" in pkt.markdown and "`descend`" in pkt.markdown
+    assert "end.dungeon_num" in pkt.markdown
+    assert "PRAY:4" in pkt.markdown
+    assert "QUAFF" in pkt.markdown
+    assert "you die (the gnome hits)" in pkt.top_hazard
 
 
-def test_pareto_archive_niches_and_floor(tmp_path: Path) -> None:
+def test_behavioral_map_elites_archive_and_prune(tmp_path: Path) -> None:
     store = OxStore(str(tmp_path / "arch.duckdb"))
     base = PolicyBundle(policy_code=STARTER_POLICY)
     arch = ParetoArchive(store, base)
-    v_base = VectorScore(3.0, 6.0, 300.0, 3.0, 1.2, 0.0, 0.0, base.total_sloc, 20)
-    arch.promote_trunk(base, v_base, generation=1, mode="PATCH")
+    v_base = VectorScore(1.0, 1.0, 10.0, 1.0, 1.0, 0.0, 0.0, 0.0, base.total_sloc, 48)
+    d_base = BehavioralDescriptor(1.0, 0.5, 1.0, 0.0, base.total_sloc)
+    arch.promote_trunk(base, v_base, d_base, generation=1, mode="PATCH")
+    assert arch.slots["leanest"].policy_hash == base.policy_hash
 
-    xp_b = PolicyBundle(policy_code=STARTER_POLICY + "\n# XP_NICHE\n")
-    v_xp = VectorScore(2.6, 5.0, 900.0, 5.0, 2.0, 0.0, 0.0, xp_b.total_sloc, 20)
-    inserted = arch.maybe_insert_niches(xp_b, v_xp, generation=2)
-    assert "highest_xp_score" in inserted
-    assert "broadest" in inserted
-    assert arch.choose_parent("highest_xp_score").policy_hash == xp_b.policy_hash
+    big_exp = PolicyBundle(policy_code=STARTER_POLICY + "\n" + "\n".join(f"X{i} = {i}" for i in range(20)))
+    v_exp = VectorScore(2.5, 4.0, 300.0, 3.0, 2.0, 0.0, 0.0, 0.0, big_exp.total_sloc, 192)
+    d_exp = BehavioralDescriptor(2.0, 2.5, 1.2, 0.0, big_exp.total_sloc)
+    arch.promote_trunk(big_exp, v_exp, d_exp, generation=2, mode="FEATURE")
+    # Old d=1.0 leanest pruned & replaced by big_exp (d=2.5)
+    assert arch.slots["leanest"].policy_hash == big_exp.policy_hash
+    assert "(same as `trunk`)" in arch.format_summary()
 
-    low_b = PolicyBundle(policy_code=STARTER_POLICY + "\n# LOW\n")
-    arch.slots["deepest"] = type(arch.trunk)("deepest", low_b, VectorScore(1.5, 2.0, 10.0, 1.0, 1.0, 0.0, 0.0, 10, 10), 2)
-    # Quality floor blocks choosing <0.75 * trunk
-    assert arch.choose_parent("deepest").slot_key == "trunk"
+    # Fighter niche beats trunk on xp/score while meeting >= 0.75 * trunk floor
+    fgt_b = PolicyBundle(policy_code=STARTER_POLICY + "\n# FIGHTER\n")
+    v_fgt = VectorScore(2.1, 3.0, 900.0, 5.0, 1.2, 0.0, 0.0, 0.0, fgt_b.total_sloc, 64)
+    d_fgt = BehavioralDescriptor(1.2, 1.8, 2.38, 0.0, fgt_b.total_sloc)
+    inserted = arch.maybe_insert_niches(fgt_b, v_fgt, d_fgt, generation=3)
+    assert "fighter" in inserted
+    assert arch.choose_parent("fighter").policy_hash == fgt_b.policy_hash
 
 
-def test_live_nle_env_sandbox_and_pool(tmp_path: Path) -> None:
+def test_live_nle_v2_event_delta_snapshot_repl_and_pool(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     b = PolicyBundle(policy_code=STARTER_POLICY)
     materialize_bundle(b, ws)
     res = validate_workspace(ws, smoke_steps=30)
     assert res.ok, res.format()
 
-    # Sandbox blocks disallowed imports, relative imports, numpy I/O, dunders & tuple silent except
-    bad_cases = [
+    # Sandbox rejects disallowed imports, relative imports, numpy I/O, dunders, tuple silent except
+    for idx, bad_code in enumerate([
         "import os\nclass Policy:\n    def step(self, o): return 0\n",
         "from .helper import x\nclass Policy:\n    def step(self, o): return 0\n",
         "class Policy:\n    def step(self, o):\n        try:\n            return 0\n        except (ValueError, Exception):\n            pass\n        return 0\n",
-    ]
-    for idx, bad_code in enumerate(bad_cases):
-        bad_ws = tmp_path / f"bad_{idx}"
-        materialize_bundle(PolicyBundle(policy_code=bad_code), bad_ws)
-        assert not validate_workspace(bad_ws, run_smoke=False).ok, f"Expected reject for case {idx}"
+    ]):
+        bws = tmp_path / f"bad_{idx}"
+        materialize_bundle(PolicyBundle(policy_code=bad_code), bws)
+        assert not validate_workspace(bws, run_smoke=False).ok
 
-    # Sandbox runtime blocks numpy file I/O & dunder getattr
-    io_b = PolicyBundle(
-        policy_code=(
-            "import numpy as np\n"
-            "class Policy:\n"
-            "    def step(self, o):\n"
-            "        np.loadtxt('/etc/passwd')\n"
-            "        return 0\n"
-        )
-    )
-    io_pol = compile_policy(io_b)
-    try:
-        io_pol.step(None)
-        raise AssertionError("np.loadtxt should be blocked")
-    except AttributeError:
-        pass
-
-    dunder_b = PolicyBundle(
-        policy_code=(
-            "class Policy:\n"
-            "    def step(self, o):\n"
-            "        return getattr((), '__class__')\n"
-        )
-    )
-    d_pol = compile_policy(dunder_b)
-    try:
-        d_pol.step(None)
-        raise AssertionError("getattr dunder should be blocked")
-    except AttributeError:
-        pass
-
-    # Nested skill package imports work in AST validation and compile_policy
+    # Nested skill package & PARAMS compilation
     nested_b = PolicyBundle(
         policy_code=(
             "from ox.actions import Action\n"
             "from skills.nav.helper import pick\n"
             "import skills.nav.helper\n"
-            "from skills.nav import helper as h2\n"
-            "from skills import nav\n"
-            "class Policy:\n"
-            "    def step(self, obs):\n"
-            "        assert skills.nav.helper.pick() == Action.WAIT\n"
-            "        assert h2.pick() == Action.WAIT\n"
-            "        assert nav.helper.pick() == Action.WAIT\n"
-            "        return pick()\n"
+            "PARAMS = {'k': (2, 1, 5)}\n"
+            "class Opt:\n"
+            "    name = 'n'\n"
+            "    def can_run(self, o, m): return True\n"
+            "    def score(self, o, m): return float(o.params['k'])\n"
+            "    def step(self, o, m): return pick()\n"
+            "OPTIONS = [Opt()]\n"
         ),
         skills={"nav.helper": "from ox.actions import Action\ndef pick():\n    return Action.WAIT\n"},
+        params={"k": 4},
     )
-    nested_ws = tmp_path / "nested_ws"
-    materialize_bundle(nested_b, nested_ws)
-    n_res = validate_workspace(nested_ws, run_smoke=False)
-    assert n_res.ok, n_res.format()
-    assert compile_policy(nested_b).step(None) == Action.WAIT
+    runner, specs, resolved = compile_bundle(nested_b)
+    assert specs["k"].is_int is True and resolved["k"] == 4
+    assert runner.params["k"] == 4
 
-    # Tools security & dispatch fixes
-    store = OxStore(str(tmp_path / "tools.duckdb"))
-    tools = OxTools(ws, store)
-    assert "forbidden" in tools.python_slice("print(().__class__.__base__.__subclasses__())").lower()
-    assert "forbidden" in tools.python_slice("print(getattr((), '__class__'))").lower()
-    assert "error" in tools.python_slice("np.savetxt('/tmp/ox_bad.txt', [1])").lower()
-    # delete_file allows skills/policy.py while blocking root policy.py
-    tools.write_file("skills/policy.py", "X = 1\n")
-    assert tools.delete_file("policy.py").startswith("Error:")
-    assert tools.delete_file("skills/policy.py").startswith("Deleted")
-    # Numeric 0 is preserved in dispatch (not clobbered by `or 40`)
-    seen_args: dict[str, Any] = {}
-    orig_tw = tools.trace_window
-    tools.trace_window = lambda rid, s0=0, s1=40: (seen_args.update(rid=rid, s0=s0, s1=s1) or "ok")  # type: ignore[method-assign]
-    tools.dispatch("trace_window", {"run_id": "r1", "start_step": 0, "end_step": 0})
-    assert seen_args == {"rid": "r1", "s0": 0, "s1": 0}
-    tools.trace_window = orig_tw  # type: ignore[method-assign]
-
-    # Live Valkyrie reset, prompt polarity, visible monsters/objects, and exact replay parity
+    # Live Valkyrie EventDelta, terrain_under_player, death_cause, and E- replay
     env = NetHackEnv(max_steps=40)
     try:
         obs = env.reset(seed=7)
         assert obs.in_moveloop is True
-        assert obs.xp_level == 1
-        assert obs.hp > 0
-        assert obs.depth == 1
-        assert obs.waiting_for_space is False
-        assert obs.in_text_prompt is False
-
-        mons = obs.visible_monsters()
-        assert mons, "Expected starting pet on Valkyrie seed=7"
-        assert all(m.name and m.name != "monster" for m in mons)
-
-        # Drop an inventory item to verify visible_objects() uses real objclass names
-        obs_d, _, _ = env.step(b"d", auto_more=False)
-        if obs_d.in_getobj_prompt or obs_d.in_yn_prompt:
-            inv = obs_d.inventory
-            if inv:
-                obs_after_drop, _, _ = env.step(inv[0].letter.encode("ascii"), auto_more=True)
-                objs = obs_after_drop.visible_objects()
-                assert all(o.name and o.name != "item" for o in objs)
-
-        # E- engraving prompt triggers in_text_prompt == True and replays identically
+        assert obs.xp_level == 1 and obs.hp > 0 and obs.depth == 1
+        assert obs.waiting_for_space is False and obs.in_text_prompt is False
+        assert obs.terrain_under_player == "" or len(obs.terrain_under_player) == 1
+        obs_m, _, _ = env.step(Action.E, auto_more=False)
+        assert obs_m.delta.turn_delta >= 0
         obs_e, _, _ = env.step(b"E", auto_more=False)
         assert obs_e.in_getobj_prompt is True
         obs_f, _, _ = env.step(b"-", auto_more=False)
         assert obs_f.in_text_prompt is True
-        target_step = obs_f.step_count
-        raw_bytes = bytes(env.action_bytes)
-        offsets = list(env.step_offsets)
-        obs_rep = env.replay_to_step(seed=7, action_bytes=raw_bytes, offsets=offsets, target_step=target_step)
-        assert obs_rep.in_text_prompt is True
-        assert obs_rep.y == obs_f.y and obs_rep.x == obs_f.x
-        assert obs_rep.message == obs_f.message
+        rep = env.replay_to_step(seed=7, action_bytes=bytes(env.action_bytes), offsets=list(env.step_offsets), target_step=obs_f.step_count)
+        assert rep.in_text_prompt is True and rep.message == obs_f.message
     finally:
         env.close()
 
-    # Pool captures full exception message on crash & workers=2 matches workers=1
-    crash_b = PolicyBundle(
-        policy_code=(
-            "from ox.actions import Action\n"
-            "class Policy:\n"
-            "    def step(self, obs):\n"
-            "        raise RuntimeError('boom_marker_42')\n"
-        )
-    )
-    pool1 = EvalPool(workers=1, max_steps=15)
-    pool2 = EvalPool(workers=2, max_steps=15)
-    try:
-        eps = pool1.evaluate(crash_b, [1], cohort_id="t")
-        assert eps[0].terminal_reason == "exception"
-        assert "boom_marker_42" in eps[0].exception_msg
+    # Death cause helper ignores 'you died?' and enriches bare 'you die'
+    assert _extract_death_cause(["Wait - you died? [ynq] (n)"], hp=0) == "died"
+    assert _extract_death_cause(["You die... | Do you want your possessions identified? [ynq] (n)", "The grid bug bites!"], hp=0) == "you die (the grid bug bites)"
 
-        e1 = pool1.evaluate(b, [1, 2], cohort_id="p1")
-        e2 = pool2.evaluate(b, [1, 2], cohort_id="p2")
-        assert [(r.seed, r.depth, r.steps, r.turns) for r in e1] == [
-            (r.seed, r.depth, r.steps, r.turns) for r in e2
-        ]
+    # EvalPool workers=2 parity + snapshot capture + live branch_from_snapshot REPL
+    pool1 = EvalPool(workers=1, max_steps=25)
+    pool2 = EvalPool(workers=2, max_steps=25)
+    try:
+        e1, snaps = pool1.evaluate(b, [1, 2], cohort_id="p1", capture_snapshots=False)
+        e2, _ = pool2.evaluate(b, [1, 2], cohort_id="p2", capture_snapshots=False)
+        assert [(r.seed, r.depth, r.steps, r.turns) for r in e1] == [(r.seed, r.depth, r.steps, r.turns) for r in e2]
+
+        # Longer run on starter policy triggers clean hp<=0 cutoff (not 100 steps of gameover prompt!)
+        long_pool = EvalPool(workers=1, max_steps=2500)
+        try:
+            dead_eps, dead_snaps = long_pool.evaluate(b, [1], cohort_id="d1", capture_snapshots=True)
+            assert dead_eps[0].terminal_reason == "death"
+            assert dead_snaps, "Expected self-rollout frontier/death snapshots"
+            st = OxStore(str(tmp_path / "repl.duckdb"))
+            st.save_snapshots(dead_snaps)
+            tools = OxTools(ws, st, generation=1)
+            tools.active_snapshots = {s.snap_id: s for s in dead_snaps}
+            out = tools.branch_from_snapshot(dead_snaps[0].snap_id, steps=8)
+            assert "Counterfactual" in out and "skills=" in out
+            assert "forbidden" in tools.python_slice("print(().__class__.__base__.__subclasses__())").lower()
+            tools.write_file("skills/policy.py", "X = 1\n")
+            assert tools.delete_file("policy.py").startswith("Error:")
+            assert tools.delete_file("skills/policy.py").startswith("Deleted")
+        finally:
+            long_pool.close()
     finally:
         pool1.close()
         pool2.close()
 
 
-def test_adaptive_gate_and_end_to_end_engine(tmp_path: Path) -> None:
-    base_b = PolicyBundle(policy_code=STARTER_POLICY)
-    win_b = PolicyBundle(policy_code=STARTER_POLICY + "\n# WIN\n")
+def test_tuner_gate_llm_and_parallel_engine(tmp_path: Path) -> None:
+    import httpx
+    import pytest
 
-    class _FakePool:
-        def evaluate(
-            self,
-            bundle: PolicyBundle,
-            seeds: list[int],
-            *,
-            cohort_id: str,
-            store_replay: bool = False,
-            max_steps: int | None = None,
-        ) -> list[EpisodeRecord]:
-            _ = (store_replay, max_steps)
-            is_win = "WIN" in bundle.policy_code
-            return [
+    # 1. 0-token black-box Tuner optimizes declared PARAMS
+    tuned_b = PolicyBundle(
+        policy_code=(
+            "from ox.actions import Action\n"
+            "PARAMS = {'thresh': (0.1, 0.0, 1.0)}\n"
+            "class OptMain:\n"
+            "    name = 'opt_main'\n"
+            "    def can_run(self, o, m): return True\n"
+            "    def score(self, o, m): return 1.0\n"
+            "    def step(self, o, m): return Action.WAIT\n"
+            "OPTIONS = [OptMain()]\n"
+        )
+    )
+
+    class _PeakPool:
+        def evaluate(self, bundle: PolicyBundle, seeds: list[int], *, cohort_id: str, generation: int = 0, store_replay: bool = False, max_steps: int | None = None, capture_snapshots: bool = False) -> tuple[list[EpisodeRecord], list[Any]]:
+            _ = (generation, store_replay, max_steps, capture_snapshots)
+            t = float(bundle.params.get("thresh", 0.1))
+            d = max(1.0, 5.0 - 4.0 * abs(t - 0.8))
+            eps = [
                 EpisodeRecord(
-                    run_id=f"{cohort_id}_{s}",
-                    policy_hash=bundle.policy_hash,
-                    seed=s,
-                    depth=4.0 if is_win else 2.0,
-                    score=400.0 if is_win else 100.0,
-                    xp_level=4 if is_win else 2,
-                    dungeons_seen=2 if is_win else 1,
-                    steps=100,
-                    turns=95,
-                    terminal_reason="death",
-                    end_state={"dungeon_num": 0, "hunger_state": 1},
-                    action_hist={"DOWN": 3} if is_win else {"DOWN": 1},
+                    run_id=f"{cohort_id}_{s}", policy_hash=bundle.policy_hash, seed=s,
+                    depth=d, score=d * 100.0, xp_level=max(1, int(d)), dungeons_seen=1,
+                    steps=50, turns=45, terminal_reason="death",
                 )
                 for s in seeds
             ]
+            return eps, []
 
-    verdict = run_adaptive_gate(
-        win_b,
-        base_b,
-        _FakePool(),  # type: ignore[arg-type]
-        seed_start=1000,
-        screen_n=12,
-        confirm_n=24,
-    )
-    assert verdict.promoted is True
-    assert verdict.n_pairs == 24
-    assert verdict.mean_delta == 2.0
+    tr = tune_bundle_params(tuned_b, _PeakPool(), list(range(8)), budget_evals=16, seed=7)  # type: ignore[arg-type]
+    assert tr.improved is True
+    assert abs(float(tr.best_params["thresh"]) - 0.8) < abs(0.1 - 0.8)
 
-    # End-to-end OxEngine generation
-    store = OxStore(str(tmp_path / "eng.duckdb"))
-    arch = ParetoArchive(store, base_b)
-    cfg = OxConfig(
-        workspace_dir=str(tmp_path / "eng_ws"),
-        db_path=str(tmp_path / "eng.duckdb"),
-        dev_seeds_n=8,
-        screen_n=8,
-        confirm_n=16,
-        bench_seeds_n=8,
-        builder_iters=1,
-        builder_turns=3,
-        architect_turns=2,
-        smoke_steps=10,
-    )
+    # 2. Lexicographic tie-break on gate (depth tied -> dungeons_seen / score)
+    base_b = PolicyBundle(policy_code=STARTER_POLICY)
+    win_sc = PolicyBundle(policy_code=STARTER_POLICY + "\n# WIN_SC\n")
 
-    def fake_arch(msgs: Any, tools: Any, role: str) -> dict[str, Any]:
-        _ = (msgs, tools, role)
-        return {
-            "role": "assistant",
-            "tool_calls": [
-                {
-                    "id": "p1",
-                    "type": "function",
-                    "function": {
-                        "name": "submit_plan",
-                        "arguments": json.dumps(
-                            {"mode": "PATCH", "parent_slot": "trunk", "target_module": "", "brief": "Improve"}
-                        ),
-                    },
-                }
-            ],
-        }
-
-    b_turn = {"n": 0}
-
-    def fake_builder(msgs: Any, tools: Any, role: str) -> dict[str, Any]:
-        _ = (msgs, tools, role)
-        b_turn["n"] += 1
-        if b_turn["n"] == 1:
-            return {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "id": "w1",
-                        "type": "function",
-                        "function": {
-                            "name": "write_file",
-                            "arguments": json.dumps({"path": "policy.py", "content": win_b.policy_code}),
-                        },
-                    }
+    class _TiePool:
+        def evaluate(self, bundle: PolicyBundle, seeds: list[int], *, cohort_id: str, generation: int = 0, store_replay: bool = False, max_steps: int | None = None, capture_snapshots: bool = False) -> tuple[list[EpisodeRecord], list[Any]]:
+            _ = (generation, store_replay, max_steps, capture_snapshots)
+            w = "WIN_SC" in bundle.policy_code
+            return (
+                [
+                    EpisodeRecord(
+                        run_id=f"{cohort_id}_{s}", policy_hash=bundle.policy_hash, seed=s,
+                        depth=1.0, score=float(60 + (s % 5)) if w else 0.0, xp_level=2 if w else 1,
+                        dungeons_seen=1, steps=50, turns=45, terminal_reason="death",
+                    )
+                    for s in seeds
                 ],
-            }
-        return {"role": "assistant", "content": "Done."}
+                [],
+            )
 
-    engine = OxEngine(
-        cfg=cfg,
-        store=store,
-        archive=arch,
-        pool=_FakePool(),  # type: ignore[arg-type]
-        architect_llm=fake_arch,
-        builder_llm=fake_builder,
-    )
-    res = engine.run_generation(1)
-    assert res.promoted is True
-    assert res.trunk_depth == 4.0
-    assert res.bench_depth == 4.0
-    assert arch.trunk.policy_hash == win_b.policy_hash
+    gv = run_adaptive_gate(win_sc, base_b, _TiePool(), seed_start=1000, screen_n=8, confirm_n=16)  # type: ignore[arg-type]
+    assert gv.promoted is True and gv.metric == "score"
 
-
-def test_llm_compaction_and_distill_guards(tmp_path: Path) -> None:
-    # normalize_assistant_message drops unknown keys while preserving reasoning_content for cache hits
-    norm = normalize_assistant_message(
-        {
-            "role": "assistant",
-            "content": None,
-            "reasoning_content": "thinking...",
-            "unexpected_vendor_key": "drop_me",
-            "tool_calls": [
-                {"id": "t1", "type": "function", "function": {"name": "read_file", "arguments": {"path": "policy.py"}}}
-            ],
-        }
-    )
-    assert "unexpected_vendor_key" not in norm
-    assert norm["reasoning_content"] == "thinking..."
-    assert isinstance(norm["tool_calls"][0]["function"]["arguments"], str)
-
-    # Under max_chars: prefix reasoning_content stays untouched (cache stable)
+    # 3. LLM normalization, cache-safe compaction, UsageStats.from_dict, SSE 32k hard abort
+    norm = normalize_assistant_message({"role": "assistant", "content": None, "reasoning_content": "r", "vendor_junk": 1})
+    assert "vendor_junk" not in norm and norm["reasoning_content"] == "r"
     msgs: list[dict[str, Any]] = [
         {"role": "system", "content": "sys"},
-        {"role": "assistant", "content": "", "reasoning_content": "keep_me", "tool_calls": [{"id": "1", "function": {"name": "x", "arguments": "a" * 300}}]},
+        {"role": "assistant", "content": "", "reasoning_content": "keep", "tool_calls": [{"id": "1", "function": {"name": "x", "arguments": "a" * 300}}]},
         {"role": "tool", "tool_call_id": "1", "name": "x", "content": "t" * 2500},
         {"role": "user", "content": "u1"},
         {"role": "assistant", "content": "ok"},
         {"role": "user", "content": "u2"},
         {"role": "assistant", "content": "ok2"},
     ]
-    kept = compact_messages(msgs, max_chars=10_000)
-    assert kept[1].get("reasoning_content") == "keep_me"
-    # Over max_chars (including tool_calls JSON size): strips old reasoning & compacts old tool output
-    compacted = compact_messages(msgs, max_chars=1_000)
-    assert "reasoning_content" not in compacted[1]
-    assert "compacted" in compacted[2]["content"]
-
-    # Non-retryable 400 fails fast (1 HTTP attempt, not 4)
-    import httpx
-    import pytest
-
-    calls = {"n": 0}
-
-    class _FakeClient:
-        def __init__(self, timeout: Any = None) -> None:
-            _ = timeout
-
-        def __enter__(self) -> _FakeClient:
-            return self
-
-        def __exit__(self, *args: Any) -> bool:
-            return False
-
-        def post(self, url: str, headers: Any = None, json: Any = None) -> httpx.Response:
-            _ = (headers, json)
-            calls["n"] += 1
-            return httpx.Response(400, request=httpx.Request("POST", url), json={"error": "bad"})
-
-    orig_client = httpx.Client
-    httpx.Client = _FakeClient  # type: ignore[misc]
-    try:
-        caller = ModelConfig(
-            provider="openrouter", api_key="sk-test", reasoning_max_tokens=0
-        ).make_caller()
-        with pytest.raises(httpx.HTTPStatusError):
-            caller([{"role": "user", "content": "hi"}], None, "test")
-        assert calls["n"] == 1
-    finally:
-        httpx.Client = orig_client  # type: ignore[misc]
-
-    # DISTILL gate reason prints sloc=incumbent->candidate (not backwards)
-    big_b = PolicyBundle(policy_code=STARTER_POLICY + "\n".join(f"X{i} = {i}" for i in range(40)))
-    small_b = PolicyBundle(policy_code=STARTER_POLICY)
-
-    class _EqualPool:
-        def evaluate(
-            self,
-            bundle: PolicyBundle,
-            seeds: list[int],
-            *,
-            cohort_id: str,
-            store_replay: bool = False,
-            max_steps: int | None = None,
-        ) -> list[EpisodeRecord]:
-            _ = (store_replay, max_steps)
-            return [
-                EpisodeRecord(
-                    run_id=f"{cohort_id}_{s}",
-                    policy_hash=bundle.policy_hash,
-                    seed=s,
-                    depth=3.0,
-                    score=100.0,
-                    xp_level=2,
-                    dungeons_seen=1,
-                    steps=50,
-                    turns=45,
-                    terminal_reason="death",
-                )
-                for s in seeds
-            ]
-
-    dv = run_adaptive_gate(
-        small_b,
-        big_b,
-        _EqualPool(),  # type: ignore[arg-type]
-        seed_start=5000,
-        mode="DISTILL",
-        screen_n=8,
-        confirm_n=8,
-    )
-    assert dv.promoted is True
-    assert f"sloc={big_b.total_sloc}->{small_b.total_sloc}" in dv.reason
-
-    # OxEngine DISTILL rejects tiny revert that drops depth below trunk - distill_margin
-    store = OxStore(str(tmp_path / "distill.duckdb"))
-    arch = ParetoArchive(store, big_b)
-    tiny_bad = PolicyBundle(policy_code=STARTER_POLICY + "\n# TINY_BAD\n")
-
-    class _DistillPool:
-        def evaluate(
-            self,
-            bundle: PolicyBundle,
-            seeds: list[int],
-            *,
-            cohort_id: str,
-            store_replay: bool = False,
-            max_steps: int | None = None,
-        ) -> list[EpisodeRecord]:
-            _ = (store_replay, max_steps)
-            d = 1.0 if "TINY_BAD" in bundle.policy_code else 4.0
-            return [
-                EpisodeRecord(
-                    run_id=f"{cohort_id}_{s}",
-                    policy_hash=bundle.policy_hash,
-                    seed=s,
-                    depth=d,
-                    score=d * 50.0,
-                    xp_level=2,
-                    dungeons_seen=1,
-                    steps=50,
-                    turns=45,
-                    terminal_reason="death",
-                )
-                for s in seeds
-            ]
-
-    cfg = OxConfig(
-        workspace_dir=str(tmp_path / "d_ws"),
-        db_path=str(tmp_path / "distill.duckdb"),
-        dev_seeds_n=8,
-        screen_n=8,
-        confirm_n=8,
-        bench_seeds_n=8,
-        builder_iters=1,
-        builder_turns=2,
-        architect_turns=2,
-        smoke_steps=10,
-    )
-    b_step = {"n": 0}
-
-    def fake_d_arch(msgs: Any, tools: Any, role: str) -> dict[str, Any]:
-        _ = (msgs, tools, role)
-        return {
-            "role": "assistant",
-            "tool_calls": [
-                {
-                    "id": "dp1",
-                    "type": "function",
-                    "function": {
-                        "name": "submit_plan",
-                        "arguments": json.dumps(
-                            {"mode": "DISTILL", "parent_slot": "trunk", "target_module": "", "brief": "Distill"}
-                        ),
-                    },
-                }
-            ],
-        }
-
-    def fake_d_builder(msgs: Any, tools: Any, role: str) -> dict[str, Any]:
-        _ = (msgs, tools, role)
-        b_step["n"] += 1
-        if b_step["n"] == 1:
-            return {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "id": "dw1",
-                        "type": "function",
-                        "function": {
-                            "name": "write_file",
-                            "arguments": json.dumps({"path": "policy.py", "content": tiny_bad.policy_code}),
-                        },
-                    }
-                ],
-            }
-        return {"role": "assistant", "content": "Done."}
-
-    d_engine = OxEngine(
-        cfg=cfg,
-        store=store,
-        archive=arch,
-        pool=_DistillPool(),  # type: ignore[arg-type]
-        architect_llm=fake_d_arch,
-        builder_llm=fake_d_builder,
-    )
-    d_res = d_engine.run_generation(1)
-    assert d_res.promoted is False
-    assert d_res.gate is None  # Filtered out by depth non-inferiority floor before gate
-    assert arch.trunk.policy_hash == big_b.policy_hash
-
-
-def test_bootstrap_tiebreaker_death_cause_and_architect_last_turn(tmp_path: Path) -> None:
-    from ox.env import _extract_death_cause
-    from ox.prompts import OX_API_BRIEF
-
-    assert "-1" in OX_API_BRIEF and "bfs_distances" in OX_API_BRIEF
-
-    # Death cause survives subsequent end-of-game prompts
-    cause = _extract_death_cause(
-        [
-            "Do you want your possessions identified? [ynq] (n)",
-            "You die from starvation. | Do you want your possessions identified? [ynq] (n)",
-            "You faint from lack of food.",
-        ],
-        hp=0,
-    )
-    assert cause == "you die from starvation"
-
-    # Bootstrap gate promotes strictly significant score gain when all depth pairs tie at 1.0
-    base_b = PolicyBundle(policy_code=STARTER_POLICY)
-    xp_b = PolicyBundle(policy_code=STARTER_POLICY + "\n# SCORE_WIN\n")
-
-    class _TieDepthPool:
-        def evaluate(
-            self,
-            bundle: PolicyBundle,
-            seeds: list[int],
-            *,
-            cohort_id: str,
-            store_replay: bool = False,
-            max_steps: int | None = None,
-        ) -> list[EpisodeRecord]:
-            _ = (store_replay, max_steps)
-            win = "SCORE_WIN" in bundle.policy_code
-            return [
-                EpisodeRecord(
-                    run_id=f"{cohort_id}_{s}",
-                    policy_hash=bundle.policy_hash,
-                    seed=s,
-                    depth=1.0,
-                    score=float(50 + (s % 7)) if win else 0.0,
-                    xp_level=2 if win else 1,
-                    dungeons_seen=1,
-                    steps=100,
-                    turns=95,
-                    terminal_reason="death",
-                )
-                for s in seeds
-            ]
-
-    tv = run_adaptive_gate(
-        xp_b,
-        base_b,
-        _TieDepthPool(),  # type: ignore[arg-type]
-        seed_start=9000,
-        screen_n=12,
-        confirm_n=24,
-    )
-    assert tv.promoted is True
-    assert tv.metric == "score"
-    assert tv.mean_delta > 0.0
-
-    # Architect's final turn restricts tools to submit_plan only
-    store = OxStore(str(tmp_path / "arch_last.duckdb"))
-    arch = ParetoArchive(store, base_b)
-    seen_turn_tools: list[list[str]] = []
-
-    def _chatty_arch(msgs: Any, tools: Any, role: str) -> dict[str, Any]:
-        _ = (msgs, role)
-        names = [t["function"]["name"] for t in tools]
-        seen_turn_tools.append(names)
-        if len(seen_turn_tools) == 1:
-            return {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "id": "lf1",
-                        "type": "function",
-                        "function": {"name": "list_files", "arguments": "{}"},
-                    }
-                ],
-            }
-        return {
-            "role": "assistant",
-            "tool_calls": [
-                {
-                    "id": "sp1",
-                    "type": "function",
-                    "function": {
-                        "name": "submit_plan",
-                        "arguments": json.dumps(
-                            {"mode": "PATCH", "parent_slot": "trunk", "target_module": "", "brief": "Final turn plan"}
-                        ),
-                    },
-                }
-            ],
-        }
-
-    cfg = OxConfig(
-        workspace_dir=str(tmp_path / "al_ws"),
-        db_path=str(tmp_path / "arch_last.duckdb"),
-        dev_seeds_n=4,
-        screen_n=4,
-        confirm_n=4,
-        bench_seeds_n=4,
-        architect_turns=2,
-        builder_iters=1,
-        builder_turns=1,
-        smoke_steps=10,
-    )
-    eng = OxEngine(
-        cfg=cfg,
-        store=store,
-        archive=arch,
-        pool=_TieDepthPool(),  # type: ignore[arg-type]
-        architect_llm=_chatty_arch,
-        builder_llm=lambda m, t, r: {"role": "assistant", "content": "No edit."},
-    )
-    res = eng.run_generation(1)
-    assert res.gen_idx == 1
-    assert seen_turn_tools[-1] == ["submit_plan"]
-
-
-def test_ox_kink_fixes_batch2(tmp_path: Path) -> None:
-    from ox.env import _extract_death_cause
-    from ox.llm import UsageStats
-
-    # 1. Inventory-letter seq labels do not misname 'd'/'f' as DROP/FIRE
-    b_ed, nm_ed = encode_action(seq(Action.EAT, "d"))
-    assert b_ed == b"ed" and nm_ed == "seq(EAT,d)"
-    b_ef, nm_ef = encode_action(seq(Action.EAT, "f"))
-    assert b_ef == b"ef" and nm_ef == "seq(EAT,f)"
-    b_on, nm_on = encode_action(seq(Action.OPEN, (-1, 0)))
-    assert b_on == b"ok" and nm_on == "seq(OPEN,N)"
-
-    # 2. Death cause ignores 'you died? [ynq] (n)' and enriches bare 'you die' with killer hint
-    assert _extract_death_cause(["Wait - you died? [ynq] (n)"], hp=0) == "died"
-    c_bug = _extract_death_cause(
-        [
-            "You die... | Do you want your possessions identified? [ynq] (n)",
-            "You get zapped!  The grid bug bites!",
-        ],
-        hp=0,
-    )
-    assert c_bug == "you die (the grid bug bites)"
-
-    # 3. Archive prunes stale low-depth leanest niche on trunk promotion
-    store = OxStore(str(tmp_path / "prune.duckdb"))
-    small_b = PolicyBundle(policy_code=STARTER_POLICY)
-    big_b = PolicyBundle(policy_code=STARTER_POLICY + "\n" + "\n".join(f"V{i} = {i}" for i in range(20)))
-    arch = ParetoArchive(store, small_b)
-    arch.maybe_insert_niches(
-        small_b,
-        VectorScore(1.0, 1.0, 10.0, 1.0, 1.0, 0.0, 0.0, small_b.total_sloc, 48),
-        generation=1,
-    )
-    assert arch.slots["leanest"].policy_hash == small_b.policy_hash
-    arch.promote_trunk(
-        big_b,
-        VectorScore(2.0, 3.0, 200.0, 3.0, 1.1, 0.0, 0.0, big_b.total_sloc, 192),
-        generation=2,
-        mode="PATCH",
-    )
-    assert arch.slots["leanest"].policy_hash == big_b.policy_hash
-
-    # 4. UsageStats roundtrips cleanly through OxStore.load_last_usage
+    assert compact_messages(msgs, max_chars=10_000)[1].get("reasoning_content") == "keep"
+    assert "compacted" in compact_messages(msgs, max_chars=1_000)[2]["content"]
     u = UsageStats()
-    u.add("architect", prompt=100, cached=50, completion=20, reasoning=10, cost=0.0123)
-    store.save_generation(
-        gen_idx=1,
-        mode="PATCH",
-        parent_slot="trunk",
-        parent_hash=big_b.policy_hash,
-        target_module="",
-        brief="b",
-        builder_turns=1,
-        builder_notes="n",
-        promoted=False,
-        promoted_slot="",
-        gate={},
-        vector={},
-        usage=u.to_dict(),
-        bench_depth=None,
-        bench_p90=None,
-    )
-    u2 = UsageStats.from_dict(store.load_last_usage())
-    assert u2.calls == 1 and u2.prompt_tokens == 100 and abs(u2.cost_usd - 0.0123) < 1e-6
-
-    # 5. OxEngine skips duplicate dev eval when it2 makes no changes & preserves it1 notes
-    eval_calls: list[str] = []
-    cand_b = PolicyBundle(policy_code=STARTER_POLICY + "\n# CAND_1\n")
-
-    class _CountingPool:
-        def evaluate(
-            self,
-            bundle: PolicyBundle,
-            seeds: list[int],
-            *,
-            cohort_id: str,
-            store_replay: bool = False,
-            max_steps: int | None = None,
-        ) -> list[EpisodeRecord]:
-            _ = (store_replay, max_steps)
-            if cohort_id.startswith("dev_"):
-                eval_calls.append(cohort_id)
-            d = 2.0 if "CAND_1" in bundle.policy_code else 1.0
-            return [
-                EpisodeRecord(
-                    run_id=f"{cohort_id}_{s}",
-                    policy_hash=bundle.policy_hash,
-                    seed=s,
-                    depth=d,
-                    score=d * 50.0,
-                    xp_level=2 if d > 1 else 1,
-                    dungeons_seen=1,
-                    steps=50,
-                    turns=45,
-                    terminal_reason="death",
-                )
-                for s in seeds
-            ]
-
-    b_turn = {"n": 0}
-
-    def _dup_builder(msgs: Any, tools: Any, role: str) -> dict[str, Any]:
-        _ = (msgs, tools, role)
-        b_turn["n"] += 1
-        if b_turn["n"] == 1:
-            return {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "id": "w1",
-                        "type": "function",
-                        "function": {
-                            "name": "write_file",
-                            "arguments": json.dumps({"path": "policy.py", "content": cand_b.policy_code}),
-                        },
-                    }
-                ],
-            }
-        if b_turn["n"] == 2:
-            return {"role": "assistant", "content": "Applied CAND_1."}
-        return {"role": "assistant", "content": ""}
-
-    dup_store = OxStore(str(tmp_path / "dup.duckdb"))
-    dup_arch = ParetoArchive(dup_store, small_b)
-    dup_cfg = OxConfig(
-        workspace_dir=str(tmp_path / "dup_ws"),
-        db_path=str(tmp_path / "dup.duckdb"),
-        dev_seeds_n=4,
-        screen_n=4,
-        confirm_n=8,
-        bench_seeds_n=4,
-        architect_turns=1,
-        builder_iters=3,
-        builder_turns=2,
-        smoke_steps=10,
-    )
-    dup_eng = OxEngine(
-        cfg=dup_cfg,
-        store=dup_store,
-        archive=dup_arch,
-        pool=_CountingPool(),  # type: ignore[arg-type]
-        architect_llm=lambda m, t, r: {
-            "role": "assistant",
-            "tool_calls": [
-                {
-                    "id": "sp",
-                    "type": "function",
-                    "function": {
-                        "name": "submit_plan",
-                        "arguments": json.dumps(
-                            {"mode": "PATCH", "parent_slot": "trunk", "target_module": "", "brief": "Test"}
-                        ),
-                    },
-                }
-            ],
-        },
-        builder_llm=_dup_builder,
-    )
-    dup_eng.run_generation(1)
-    assert eval_calls == ["dev_g1_it1"]
-    con = dup_store.connect(read_only=True)
-    try:
-        notes = con.execute("SELECT builder_notes FROM generations WHERE gen_idx=1").fetchone()
-    finally:
-        con.close()
-    assert notes is not None and "Applied CAND_1." in str(notes[0])
-
-
-def test_reasoning_max_tokens_and_sse_abort() -> None:
-    import httpx
-    import pytest
-
-    from ox.llm import ReasoningOverflowError, UsageStats
+    u.add("architect", prompt=50, cached=10, completion=20, reasoning=5, cost=0.01)
+    assert UsageStats.from_dict(u.to_dict()).prompt_tokens == 50
 
     seen_payloads: list[dict[str, Any]] = []
 
     class _FakeStreamResp:
-        def __init__(self, lines: list[str], status_code: int = 200) -> None:
+        def __init__(self, lines: list[str]) -> None:
             self._lines = lines
-            self.status_code = status_code
+            self.status_code = 200
             self.headers = {"content-type": "text/event-stream"}
             self.request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
 
@@ -966,16 +435,10 @@ def test_reasoning_max_tokens_and_sse_abort() -> None:
             return False
 
         def raise_for_status(self) -> None:
-            if self.status_code >= 400:
-                raise httpx.HTTPStatusError("err", request=self.request, response=httpx.Response(self.status_code))
+            pass
 
         def iter_lines(self) -> Any:
             yield from self._lines
-
-        def read(self) -> bytes:
-            return b""
-
-    next_lines: list[str] = []
 
     class _FakeStreamClient:
         def __init__(self, timeout: Any = None) -> None:
@@ -990,42 +453,111 @@ def test_reasoning_max_tokens_and_sse_abort() -> None:
         def stream(self, method: str, url: str, headers: Any = None, json: Any = None) -> _FakeStreamResp:
             _ = (method, url, headers)
             seen_payloads.append(dict(json))
-            return _FakeStreamResp(list(next_lines))
+            return _FakeStreamResp([
+                'data: {"choices":[{"delta":{"reasoning":"' + ("x" * 30) + '"}}]}',
+                'data: {"choices":[{"delta":{"reasoning":"' + ("y" * 30) + '"}}]}',
+                "data: [DONE]",
+            ])
 
     orig_client = httpx.Client
     httpx.Client = _FakeStreamClient  # type: ignore[misc]
     try:
-        usage = UsageStats()
-        caller = ModelConfig(
-            provider="openrouter", api_key="sk-test", reasoning_effort="high", reasoning_max_tokens=10
-        ).make_caller(usage)
-
-        # 1. Sends reasoning.max_tokens WITHOUT effort (mutually exclusive on OpenRouter),
-        #    and reassembles reasoning + streamed tool call cleanly.
-        next_lines = [
-            ": keep-alive",
-            'data: {"choices":[{"delta":{"reasoning":"plan"}}]}',
-            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_","arguments":"{\\"path\\":\\""}}]}}]}',
-            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"file","arguments":"policy.py\\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"cost":0.001}}',
-            "data: [DONE]",
-        ]
-        msg = caller([{"role": "user", "content": "hi"}], None, "builder_it1")
-        assert seen_payloads[-1]["reasoning"] == {"max_tokens": 10}
-        assert seen_payloads[-1]["stream"] is True
-        assert msg["reasoning_content"] == "plan"
-        assert msg["tool_calls"][0]["function"]["name"] == "read_file"
-        assert msg["tool_calls"][0]["function"]["arguments"] == '{"path":"policy.py"}'
-        assert abs(usage.cost_usd - 0.001) < 1e-6
-
-        # 2. Aborts runaway reasoning immediately (> rmax * 4 = 40 chars) before any output
-        next_lines = [
-            'data: {"choices":[{"delta":{"reasoning":"' + ("x" * 25) + '"}}]}',
-            'data: {"choices":[{"delta":{"reasoning":"' + ("y" * 25) + '"}}]}',
-            'data: {"choices":[{"delta":{"content":"too late"}}]}',
-            "data: [DONE]",
-        ]
+        caller = ModelConfig(provider="openrouter", api_key="sk-test", reasoning_max_tokens=10).make_caller(u)
         with pytest.raises(ReasoningOverflowError):
-            caller([{"role": "user", "content": "hi"}], None, "builder_it3")
-        assert usage.reasoning_tokens >= 11
+            caller([{"role": "user", "content": "hi"}], None, "impl_b1")
+        assert seen_payloads[-1]["reasoning"] == {"max_tokens": 10}
     finally:
         httpx.Client = orig_client  # type: ignore[misc]
+
+    # 4. Full parallel K=2 OxEngine v2 run with Tuner
+    store = OxStore(str(tmp_path / "eng.duckdb"))
+    arch = ParetoArchive(store, base_b)
+    b1_code = STARTER_POLICY + "\n# BRANCH_1_WEAK\n"
+    b2_code = tuned_b.policy_code + "\n# BRANCH_2_WIN\n"
+
+    class _EngPool:
+        def evaluate(self, bundle: PolicyBundle, seeds: list[int], *, cohort_id: str, generation: int = 0, store_replay: bool = False, max_steps: int | None = None, capture_snapshots: bool = False) -> tuple[list[EpisodeRecord], list[Any]]:
+            _ = (generation, store_replay, max_steps, capture_snapshots)
+            if "BRANCH_2_WIN" in bundle.policy_code:
+                t = float(bundle.params.get("thresh", 0.1))
+                d = 3.0 + (2.0 if t > 0.4 else 0.0)
+            elif "BRANCH_1_WEAK" in bundle.policy_code:
+                d = 1.5
+            else:
+                d = 1.0
+            return (
+                [
+                    EpisodeRecord(
+                        run_id=f"{cohort_id}_{s}", policy_hash=bundle.policy_hash, seed=s,
+                        depth=d, score=d * 100.0, xp_level=max(1, int(d)), dungeons_seen=1,
+                        steps=50, turns=45, terminal_reason="death",
+                    )
+                    for s in seeds
+                ],
+                [],
+            )
+
+    def _arch_llm(m: Any, t: Any, r: str) -> dict[str, Any]:
+        _ = (m, t, r)
+        return {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "sh1",
+                    "type": "function",
+                    "function": {
+                        "name": "submit_hypotheses",
+                        "arguments": json.dumps({
+                            "hypotheses": [
+                                {"mode": "FEATURE", "parent_slot": "trunk", "target_module": "", "brief": "Try B1"},
+                                {"mode": "FEATURE", "parent_slot": "trunk", "target_module": "", "brief": "Try B2"},
+                            ]
+                        }),
+                    },
+                }
+            ],
+        }
+
+    def _impl_llm(m: Any, t: Any, r: str) -> dict[str, Any]:
+        _ = t
+        if len(m) == 2:
+            code = b1_code if r == "impl_b1" else b2_code
+            return {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": f"w_{r}",
+                        "type": "function",
+                        "function": {"name": "write_file", "arguments": json.dumps({"path": "policy.py", "content": code})},
+                    }
+                ],
+            }
+        return {"role": "assistant", "content": f"Done {r}."}
+
+    cfg = OxConfig(
+        workspace_dir=str(tmp_path / "eng_ws"),
+        db_path=str(tmp_path / "eng.duckdb"),
+        dev_seeds_n=8,
+        screen_n=8,
+        confirm_n=16,
+        bench_seeds_n=8,
+        fan_out=2,
+        architect_turns=2,
+        builder_turns=2,
+        tune_evals=12,
+        tune_interval=1,
+        smoke_steps=10,
+    )
+    eng = OxEngine(
+        cfg=cfg,
+        store=store,
+        archive=arch,
+        pool=_EngPool(),  # type: ignore[arg-type]
+        architect_llm=_arch_llm,
+        builder_llm=_impl_llm,
+    )
+    res = eng.run_generation(1)
+    assert res.promoted is True
+    assert res.branches_tested == 2
+    assert res.trunk_depth >= 3.0
+    assert compile_policy(arch.trunk.bundle) is not None

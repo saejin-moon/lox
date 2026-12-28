@@ -1,4 +1,4 @@
-"""Minimal, high-signal tool surface for OX Architect & Builder."""
+"""Implementer & Architect tool surface for OX v2 (includes live Snapshot Counterfactual REPL)."""
 
 from __future__ import annotations
 
@@ -7,15 +7,24 @@ import io
 import json
 import re
 import statistics
+import threading
+import traceback
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
 from ox.actions import format_action_bytes
 from ox.env import NetHackEnv
-from ox.sandbox import _SAFE_NP, load_bundle_from_dir, validate_workspace
+from ox.sandbox import (
+    _SAFE_NP,
+    compile_policy,
+    load_bundle_from_dir,
+    validate_workspace,
+)
 from ox.store import OxStore
-from ox.types import EpisodeRecord, count_sloc, unpack_offsets
+from ox.types import EpisodeRecord, SnapshotRecord, count_sloc, unpack_offsets
+
+_ENV_LOCK = threading.Lock()
 
 
 def _render_ascii_map(obs: Any, *, ry: int = 5, rx: int = 16) -> str:
@@ -31,7 +40,7 @@ def _render_ascii_map(obs: Any, *, ry: int = 5, rx: int = 16) -> str:
 
 
 class OxTools:
-    """Shared workspace + diagnostic tools (zero hardcoded strategy)."""
+    """Shared workspace, diagnostic, snapshot REPL, and witness-gated knowledge tools."""
 
     def __init__(
         self,
@@ -40,13 +49,16 @@ class OxTools:
         *,
         role: str = "val-hum-law-fem",
         smoke_steps: int = 200,
+        generation: int = 0,
     ) -> None:
         self.ws_dir = Path(ws_dir).resolve()
         self.ws_dir.mkdir(parents=True, exist_ok=True)
         self.store = store
         self.role = role
         self.smoke_steps = int(smoke_steps)
+        self.generation = int(generation)
         self.active_episodes: list[EpisodeRecord] = []
+        self.active_snapshots: dict[str, SnapshotRecord] = {}
         self._last_pass_hash: str | None = None
 
     def _safe_path(self, rel: str) -> Path:
@@ -61,25 +73,26 @@ class OxTools:
         return resolved
 
     def list_files(self) -> list[str]:
-        return [
-            p.relative_to(self.ws_dir).as_posix()
-            for p in sorted(self.ws_dir.rglob("*.py"))
-            if "__pycache__" not in p.parts and p.name != "__init__.py"
-        ]
+        out: list[str] = []
+        for p in sorted(self.ws_dir.rglob("*.py")):
+            if "__pycache__" in p.parts or p.name == "__init__.py":
+                continue
+            out.append(p.relative_to(self.ws_dir).as_posix())
+        if (self.ws_dir / "params.json").is_file():
+            out.append("params.json")
+        return out
 
     def describe_workspace(
         self,
         *,
         focus_files: set[str] | None = None,
-        inline_cap_sloc: int = 550,
-        inline_cap_chars: int = 22_000,
+        inline_cap_sloc: int = 500,
+        inline_cap_chars: int = 20_000,
     ) -> str:
-        files = self.list_files()
+        files = [f for f in self.list_files() if f.endswith(".py")]
         if not files:
             return "(empty workspace)"
         entries: list[tuple[str, str, int, list[str], list[str]]] = []
-        defined: list[tuple[str, str]] = []
-        refs: dict[str, int] = {}
         tot_sloc = 0
         tot_chars = 0
         for rel in files:
@@ -91,16 +104,12 @@ class OxTools:
             edges: list[str] = []
             try:
                 tree = ast.parse(src)
-                for sub in ast.walk(tree):
-                    if isinstance(sub, ast.Name):
-                        refs[sub.id] = refs.get(sub.id, 0) + 1
-                    elif isinstance(sub, ast.Attribute):
-                        refs[sub.attr] = refs.get(sub.attr, 0) + 1
                 for node in tree.body:
                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         syms.append(f"{node.name}@L{node.lineno}")
-                        if rel != "policy.py" and not node.name.startswith("__"):
-                            defined.append((rel, node.name))
+                    elif isinstance(node, ast.ClassDef):
+                        ms = [m.name for m in node.body if isinstance(m, ast.FunctionDef)]
+                        syms.append(f"class {node.name}({','.join(ms[:8])})")
                         called = sorted(
                             {
                                 s.func.id
@@ -110,22 +119,20 @@ class OxTools:
                         )
                         if called:
                             edges.append(f"{node.name}->[{','.join(called[:6])}]")
-                    elif isinstance(node, ast.ClassDef):
-                        ms = [m.name for m in node.body if isinstance(m, ast.FunctionDef)]
-                        syms.append(f"class {node.name}({','.join(ms[:8])})")
             except SyntaxError:
                 pass
             entries.append((rel, src, sloc, syms, edges))
 
-        dead = [f"{r}:{fn}" for r, fn in defined if refs.get(fn, 0) == 0]
         out = [f"Workspace: {tot_sloc} SLOC across {len(entries)} file(s)"]
         for rel, _src, sloc, syms, edges in entries:
-            warn = " [>=270 SLOC: split soon]" if sloc >= 270 else ""
+            warn = " [>=190 SLOC: keep Options small]" if sloc >= 190 else ""
             out.append(f"- `{rel}` ({sloc} SLOC){warn} | {', '.join(syms[:12])}")
             if tot_sloc > inline_cap_sloc and edges:
-                out.append(f"  calls: {'; '.join(edges[:8])}")
-        if dead:
-            out.append(f"Unreferenced defs (0 Name/Attr refs, excl policy.py): {', '.join(dead[:20])}")
+                out.append(f"  calls: {'; '.join(edges[:6])}")
+
+        p_path = self.ws_dir / "params.json"
+        if p_path.is_file():
+            out.append(f"- `params.json`: {p_path.read_text(encoding='utf-8').strip()[:600]}")
 
         if tot_sloc <= inline_cap_sloc and tot_chars <= inline_cap_chars:
             out.append("")
@@ -221,10 +228,79 @@ class OxTools:
         cur_hash = load_bundle_from_dir(self.ws_dir).policy_hash
         if self._last_pass_hash is not None and cur_hash == self._last_pass_hash:
             return "Validation PASSED (ok=True, unchanged workspace)."
-        res = validate_workspace(self.ws_dir, role=self.role, smoke_steps=self.smoke_steps)
+        with _ENV_LOCK:
+            res = validate_workspace(self.ws_dir, role=self.role, smoke_steps=self.smoke_steps)
         if res.ok:
             self._last_pass_hash = cur_hash
         return res.format()
+
+    def _resolve_snapshot(self, snap_id: str) -> SnapshotRecord | None:
+        s = self.active_snapshots.get(snap_id)
+        if s is not None:
+            return s
+        return self.store.get_snapshot(snap_id)
+
+    def list_snapshots(self) -> str:
+        snaps = list(self.active_snapshots.values()) or self.store.list_snapshots(limit=16)
+        if not snaps:
+            return "(no snapshots available yet)"
+        lines = ["snap_id | reason | seed | step | dnum:dlvl | depth | hp | hng"]
+        for s in snaps[:20]:
+            lines.append(
+                f"{s.snap_id} | {s.reason} | {s.seed} | {s.step} | {s.dnum}:{s.dlevel} | {s.depth:.0f} | {s.hp_frac:.0%} | {s.hunger_state}"
+            )
+        return "\n".join(lines)
+
+    def branch_from_snapshot(self, snap_id: str, steps: int = 35) -> str:
+        """Live counterfactual REPL: runs current workspace policy directly from `snap_id` (~50ms)."""
+        snap = self._resolve_snapshot(snap_id)
+        if snap is None:
+            return f"Error: snapshot `{snap_id}` not found."
+        if not snap.action_bytes or not snap.step_offsets:
+            return f"Error: snapshot `{snap_id}` has no replay bytes."
+        bundle = load_bundle_from_dir(self.ws_dir)
+        try:
+            runner = compile_policy(bundle)
+        except Exception as exc:
+            return f"Error compiling workspace policy: {type(exc).__name__}: {exc}"
+
+        offsets = unpack_offsets(snap.step_offsets)
+        n_steps = max(1, min(60, int(steps)))
+        with _ENV_LOCK:
+            env = NetHackEnv(role=self.role, max_steps=max(snap.step + n_steps + 32, 500))
+            try:
+                obs = env.replay_to_step(
+                    seed=snap.seed, action_bytes=snap.action_bytes, offsets=offsets, target_step=snap.step
+                )
+                lines = [
+                    f"### Counterfactual `{snap.snap_id}` ({snap.reason}, seed={snap.seed}, start_step={snap.step}, hp={obs.hp}/{obs.max_hp}, hng={obs.hunger_state})",
+                    f"```text\n{_render_ascii_map(obs)}\n```",
+                    "| +step | turn | dnum:dlvl | pos | hp | hng | action | delta | msg |",
+                    "| ---: | ---: | --- | --- | --- | ---: | --- | --- | --- |",
+                ]
+                end_note = "running"
+                for i in range(1, n_steps + 1):
+                    try:
+                        act = runner.step(obs)
+                    except Exception as exc:
+                        tb_last = [ln.strip() for ln in traceback.format_exc().splitlines() if ln.strip()][-2:]
+                        lines.append(f"EXCEPTION at +{i}: {type(exc).__name__}: {exc} ({' | '.join(tb_last)})")
+                        end_note = "exception"
+                        break
+                    obs, done, info = env.step(act)
+                    msg = str(obs.message).replace("|", "/")[:64]
+                    lines.append(
+                        f"| +{i} | {obs.turn} | {obs.dungeon_num}:{obs.dlevel} | {obs.y},{obs.x} | "
+                        f"{obs.hp}/{obs.max_hp} | {obs.hunger_state} | {info.get('action_name')} | "
+                        f"{obs.delta.to_compact()} | {msg} |"
+                    )
+                    if done:
+                        end_note = f"done({info.get('death_cause') or 'stop'})"
+                        break
+                lines.append(f"\nOutcome: {end_note} | skills={runner.skill_stats_dict()} | osc={runner.osc_count}")
+                return "\n".join(lines)[:12_000]
+            finally:
+                env.close()
 
     def trace_window(self, run_id: str, start_step: int = 0, end_step: int = 40) -> str:
         ep = next((e for e in self.active_episodes if e.run_id == run_id), None)
@@ -238,33 +314,34 @@ class OxTools:
         total = max(0, len(offsets) - 1)
         s0 = max(0, int(start_step))
         s1 = min(total - 1, max(s0, int(end_step)), s0 + 59)
-        env = NetHackEnv(role=self.role, max_steps=max(total + 32, 500))
-        try:
-            obs = env.replay_to_step(seed=ep.seed, action_bytes=ep.action_bytes, offsets=offsets, target_step=s0)
-            lines = [
-                f"### Trace `{ep.run_id}` (seed={ep.seed}, steps={s0}..{s1}/{total}, depth={ep.depth}, end={ep.terminal_reason})",
-                f"```text\n{_render_ascii_map(obs)}\n```",
-                "| step | turn | dnum:dlvl | pos | hp | hng | action | msg |",
-                "| ---: | ---: | --- | --- | --- | ---: | --- | --- |",
-            ]
-            for st in range(s0, s1 + 1):
-                b0 = offsets[st]
-                b1 = offsets[st + 1] if st + 1 < len(offsets) else len(ep.action_bytes)
-                raw = ep.action_bytes[b0:b1]
-                obs, done, _info = env.step(raw)
-                msg = str(obs.message).replace("|", "/")[:80]
-                lines.append(
-                    f"| {st} | {obs.turn} | {obs.dungeon_num}:{obs.dlevel} | {obs.y},{obs.x} | "
-                    f"{obs.hp}/{obs.max_hp} | {obs.hunger_state} | {format_action_bytes(raw)} | {msg} |"
-                )
-                if done:
-                    break
-            return "\n".join(lines)[:12_000]
-        finally:
-            env.close()
+        with _ENV_LOCK:
+            env = NetHackEnv(role=self.role, max_steps=max(total + 32, 500))
+            try:
+                obs = env.replay_to_step(seed=ep.seed, action_bytes=ep.action_bytes, offsets=offsets, target_step=s0)
+                lines = [
+                    f"### Trace `{ep.run_id}` (seed={ep.seed}, steps={s0}..{s1}/{total}, depth={ep.depth}, end={ep.terminal_reason})",
+                    f"```text\n{_render_ascii_map(obs)}\n```",
+                    "| step | turn | dnum:dlvl | pos | hp | hng | action | delta | msg |",
+                    "| ---: | ---: | --- | --- | --- | ---: | --- | --- | --- |",
+                ]
+                for st in range(s0, s1 + 1):
+                    b0 = offsets[st]
+                    b1 = offsets[st + 1] if st + 1 < len(offsets) else len(ep.action_bytes)
+                    raw = ep.action_bytes[b0:b1]
+                    obs, done, _info = env.step(raw)
+                    msg = str(obs.message).replace("|", "/")[:68]
+                    lines.append(
+                        f"| {st} | {obs.turn} | {obs.dungeon_num}:{obs.dlevel} | {obs.y},{obs.x} | "
+                        f"{obs.hp}/{obs.max_hp} | {obs.hunger_state} | {format_action_bytes(raw)} | "
+                        f"{obs.delta.to_compact()} | {msg} |"
+                    )
+                    if done:
+                        break
+                return "\n".join(lines)[:12_000]
+            finally:
+                env.close()
 
     def python_slice(self, code: str) -> str:
-        """Read-only python analytics snippet over `runs` (list of summary dicts)."""
         try:
             tree = ast.parse(str(code))
         except SyntaxError as exc:
@@ -275,39 +352,17 @@ class OxTools:
             if isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
                 return f"Error: access to dunder attribute `{node.attr}` is forbidden inside python_slice."
             if isinstance(node, ast.Name) and node.id in (
-                "getattr",
-                "setattr",
-                "delattr",
-                "eval",
-                "exec",
-                "compile",
-                "open",
-                "__import__",
+                "getattr", "setattr", "delattr", "eval", "exec", "compile", "open", "__import__",
             ):
                 return f"Error: `{node.id}` is forbidden inside python_slice."
         buf = io.StringIO()
         ns: dict[str, Any] = {
             "__builtins__": {
-                "len": len,
-                "sum": sum,
-                "min": min,
-                "max": max,
-                "sorted": sorted,
-                "list": list,
-                "dict": dict,
-                "set": set,
-                "tuple": tuple,
-                "float": float,
-                "int": int,
-                "str": str,
-                "bool": bool,
-                "enumerate": enumerate,
-                "zip": zip,
-                "range": range,
-                "abs": abs,
-                "round": round,
-                "any": any,
-                "all": all,
+                "len": len, "sum": sum, "min": min, "max": max, "sorted": sorted,
+                "list": list, "dict": dict, "set": set, "tuple": tuple,
+                "float": float, "int": int, "str": str, "bool": bool,
+                "enumerate": enumerate, "zip": zip, "range": range,
+                "abs": abs, "round": round, "any": any, "all": all,
                 "print": lambda *a, **k: print(*a, file=buf, **k),
             },
             "runs": [e.to_summary_dict() for e in self.active_episodes],
@@ -328,29 +383,30 @@ class OxTools:
             out = repr(ns["result"])
         return (out or "(no output)")[:10_000]
 
+    def record_fact(self, text: str, evidence_run_id: str, evidence_step: int) -> str:
+        _ok, msg = self.store.record_fact(
+            text=text,
+            evidence_run_id=evidence_run_id,
+            evidence_step=evidence_step,
+            created_gen=self.generation,
+        )
+        return msg
+
     def dispatch(self, name: str, args: dict[str, Any]) -> str:
         if name == "list_files":
             return "\n".join(self.list_files()) or "(empty)"
         if name == "read_file":
-            s_raw = args.get("start_line")
-            e_raw = args.get("end_line")
-            p_raw = args.get("path")
+            s_raw, e_raw, p_raw = args.get("start_line"), args.get("end_line"), args.get("path")
             return self.read_file(
                 "" if p_raw is None else str(p_raw),
                 1 if s_raw is None else int(s_raw),
                 600 if e_raw is None else int(e_raw),
             )
         if name == "write_file":
-            p_raw = args.get("path")
-            c_raw = args.get("content")
-            return self.write_file(
-                "" if p_raw is None else str(p_raw),
-                "" if c_raw is None else str(c_raw),
-            )
+            p_raw, c_raw = args.get("path"), args.get("content")
+            return self.write_file("" if p_raw is None else str(p_raw), "" if c_raw is None else str(c_raw))
         if name == "edit_file":
-            p_raw = args.get("path")
-            o_raw = args.get("old_str")
-            n_raw = args.get("new_str")
+            p_raw, o_raw, n_raw = args.get("path"), args.get("old_str"), args.get("new_str")
             return self.edit_file(
                 "" if p_raw is None else str(p_raw),
                 "" if o_raw is None else str(o_raw),
@@ -364,10 +420,16 @@ class OxTools:
             return self.grep_code("" if pat is None else str(pat))
         if name == "validate_workspace":
             return self.validate()
+        if name == "list_snapshots":
+            return self.list_snapshots()
+        if name == "branch_from_snapshot":
+            sid_raw, st_raw = args.get("snap_id"), args.get("steps")
+            return self.branch_from_snapshot(
+                "" if sid_raw is None else str(sid_raw),
+                35 if st_raw is None else int(st_raw),
+            )
         if name == "trace_window":
-            r_raw = args.get("run_id")
-            s_raw = args.get("start_step")
-            e_raw = args.get("end_step")
+            r_raw, s_raw, e_raw = args.get("run_id"), args.get("start_step"), args.get("end_step")
             return self.trace_window(
                 "" if r_raw is None else str(r_raw),
                 0 if s_raw is None else int(s_raw),
@@ -379,4 +441,11 @@ class OxTools:
         if name == "query_sql":
             s_raw = args.get("sql")
             return self.store.query_sql("" if s_raw is None else str(s_raw))
+        if name == "record_fact":
+            t_raw, r_raw, st_raw = args.get("text"), args.get("evidence_run_id"), args.get("evidence_step")
+            return self.record_fact(
+                "" if t_raw is None else str(t_raw),
+                "" if r_raw is None else str(r_raw),
+                0 if st_raw is None else int(st_raw),
+            )
         return f"Error: unknown tool `{name}`."

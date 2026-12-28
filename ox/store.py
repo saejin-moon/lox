@@ -1,11 +1,12 @@
-"""Minimal DuckDB persistence store (zero `ticks` table) + read-only SQL guard."""
+"""Lean DuckDB persistence store for OX v2 (runs, archive, generations, snapshots, knowledge, tuning)."""
 
 from __future__ import annotations
 
+import hashlib
 import json
-import logging
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -13,11 +14,12 @@ import duckdb
 
 from ox.types import (
     EpisodeRecord,
+    FactRecord,
+    SnapshotRecord,
     compress_blob,
     decompress_blob,
 )
 
-_LOG = logging.getLogger(__name__)
 DEFAULT_DB_PATH = "data/ox.duckdb"
 
 _SCHEMA_SQL = """\
@@ -33,11 +35,12 @@ CREATE TABLE IF NOT EXISTS runs (
     dungeons_seen INTEGER,
     steps INTEGER,
     turns INTEGER,
+    osc_count INTEGER DEFAULT 0,
     terminal_reason TEXT,
     end_state_json TEXT,
     action_hist_json TEXT,
+    skill_stats_json TEXT,
     exception_msg TEXT,
-    collapse_step INTEGER,
     action_bytes BLOB,
     step_offsets BLOB,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -48,7 +51,9 @@ CREATE TABLE IF NOT EXISTS archive (
     policy_hash TEXT,
     policy_code TEXT,
     skills_json TEXT,
+    params_json TEXT,
     vector_json TEXT,
+    descriptor_json TEXT,
     total_sloc INTEGER,
     generation INTEGER,
     gens_since_promotion INTEGER DEFAULT 0,
@@ -62,10 +67,8 @@ CREATE TABLE IF NOT EXISTS generations (
     mode TEXT,
     parent_slot TEXT,
     parent_hash TEXT,
-    target_module TEXT,
-    brief TEXT,
-    builder_turns INTEGER,
-    builder_notes TEXT,
+    hypotheses_json TEXT,
+    selected_summary TEXT,
     promoted BOOLEAN,
     promoted_slot TEXT,
     gate_json TEXT,
@@ -73,6 +76,45 @@ CREATE TABLE IF NOT EXISTS generations (
     usage_json TEXT,
     bench_depth DOUBLE,
     bench_p90 DOUBLE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS snapshots (
+    snap_id TEXT PRIMARY KEY,
+    policy_hash TEXT,
+    generation INTEGER,
+    seed INTEGER,
+    step INTEGER,
+    dnum INTEGER,
+    dlevel INTEGER,
+    depth DOUBLE,
+    hp_frac DOUBLE,
+    hunger_state INTEGER,
+    reason TEXT,
+    action_bytes BLOB,
+    step_offsets BLOB,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS knowledge (
+    fact_id TEXT PRIMARY KEY,
+    text TEXT,
+    evidence_run_id TEXT,
+    evidence_step INTEGER,
+    verified BOOLEAN,
+    created_gen INTEGER,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS tuning_runs (
+    tune_id TEXT PRIMARY KEY,
+    generation INTEGER,
+    policy_hash TEXT,
+    evals INTEGER,
+    base_dev_score DOUBLE,
+    best_dev_score DOUBLE,
+    best_params_json TEXT,
+    promoted BOOLEAN,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 """
@@ -105,10 +147,10 @@ def _strip_sql(sql: str) -> str:
             depth = 1
             i += 2
             while i < n and depth > 0:
-                if i + 1 < n and sql[i] == "/" and sql[i + 1] == "*":
+                if sql[i] == "/" and i + 1 < n and sql[i + 1] == "*":
                     depth += 1
                     i += 2
-                elif i + 1 < n and sql[i] == "*" and sql[i + 1] == "/":
+                elif sql[i] == "*" and i + 1 < n and sql[i + 1] == "/":
                     depth -= 1
                     i += 2
                 else:
@@ -128,27 +170,18 @@ def _strip_sql(sql: str) -> str:
             out.append("''")
             continue
         if ch == '"':
-            i += 1
-            ident: list[str] = []
-            while i < n:
-                if sql[i] == '"':
-                    if i + 1 < n and sql[i + 1] == '"':
-                        ident.append('"')
-                        i += 2
-                        continue
-                    i += 1
-                    break
-                ident.append(sql[i])
-                i += 1
-            raw_id = "".join(ident)
-            out.append(f" {raw_id} " if _FORBIDDEN_FN.search(raw_id) else '""')
+            j = i + 1
+            while j < n and sql[j] != '"':
+                j += 1
+            out.append(sql[i : min(n, j + 1)].replace('"', " "))
+            i = j + 1
             continue
         if ch == "$":
-            m = re.match(r"\$[A-Za-z_0-9]*\$", sql[i:])
-            if m:
-                tag = m.group(0)
-                end_i = sql.find(tag, i + len(tag))
-                i = n if end_i == -1 else end_i + len(tag)
+            m_tag = re.match(r"\$[A-Za-z_0-9]*\$", sql[i:])
+            if m_tag:
+                tag = m_tag.group(0)
+                end = sql.find(tag, i + len(tag))
+                i = n if end < 0 else end + len(tag)
                 out.append("''")
                 continue
         out.append(ch)
@@ -157,35 +190,45 @@ def _strip_sql(sql: str) -> str:
 
 
 def validate_readonly_sql(sql: str) -> str | None:
-    s = str(sql or "").strip()
-    if not s:
-        return "Error: empty SQL query."
-    body = _strip_sql(s).rstrip().removesuffix(";")
-    if ";" in body:
+    clean = str(sql or "").strip()
+    if not clean:
+        return "Error: SQL query is empty."
+    stripped = _strip_sql(clean).strip()
+    if not stripped:
+        return "Error: SQL query is empty."
+    if ";" in stripped.rstrip(";"):
         return "Error: only a single read-only SQL statement is allowed."
-    if not re.match(r"^\s*\(*\s*(select|with|describe|show)\b", body, re.IGNORECASE):
-        return "Error: query must start with SELECT/WITH/DESCRIBE/SHOW."
-    if _FORBIDDEN_SQL.search(body):
-        return "Error: mutative/admin SQL keyword forbidden."
-    if _FORBIDDEN_FN.search(body):
-        return "Error: external/system table or metadata function forbidden."
+    if _FORBIDDEN_SQL.search(stripped):
+        return "Error: mutating or DDL SQL keyword is forbidden."
+    if _FORBIDDEN_FN.search(stripped):
+        return "Error: external-access or catalog function is forbidden."
+    if not re.match(r"^\s*\(*\s*(select|with|show|describe|explain)\b", stripped, re.IGNORECASE):
+        return "Error: only SELECT/WITH/SHOW/DESCRIBE/EXPLAIN queries are allowed."
     return None
 
 
 class OxStore:
-    """Lean DuckDB store for OX runs, archive, and generation history."""
+    """Thin persistent DuckDB store for OX v2."""
 
     def __init__(self, db_path: str = DEFAULT_DB_PATH) -> None:
         self.db_path = str(db_path)
+        self._lock = threading.RLock()
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self.init_schema()
+
+    def connect(self, *, read_only: bool = False) -> duckdb.DuckDBPyConnection:
+        return duckdb.connect(
+            self.db_path,
+            read_only=read_only,
+            config={"enable_external_access": False},
+        )
+
+    def init_schema(self) -> None:
         con = self.connect(read_only=False)
         try:
             con.execute(_SCHEMA_SQL)
         finally:
             con.close()
-
-    def connect(self, *, read_only: bool = False) -> duckdb.DuckDBPyConnection:
-        return duckdb.connect(self.db_path, read_only=read_only)
 
     def save_runs(
         self,
@@ -193,63 +236,67 @@ class OxStore:
         *,
         cohort_id: str,
         generation: int,
-        store_replay: bool = True,
+        store_replay: bool = False,
     ) -> None:
         if not episodes:
             return
-        con = self.connect(read_only=False)
-        try:
-            rows = [
-                (
-                    e.run_id,
-                    str(cohort_id),
-                    int(generation),
-                    e.policy_hash,
-                    int(e.seed),
-                    float(e.depth),
-                    float(e.score),
-                    int(e.xp_level),
-                    int(e.dungeons_seen),
-                    int(e.steps),
-                    int(e.turns),
-                    str(e.terminal_reason),
-                    e.end_state_json(),
-                    e.action_hist_json(),
-                    str(e.exception_msg)[:500],
-                    e.collapse_step,
-                    compress_blob(e.action_bytes) if store_replay else b"",
-                    compress_blob(e.step_offsets) if store_replay else b"",
-                )
-                for e in episodes
-            ]
-            con.executemany(
-                """
-                INSERT OR REPLACE INTO runs (
-                    run_id, cohort_id, generation, policy_hash, seed,
-                    depth, score, xp_level, dungeons_seen, steps, turns,
-                    terminal_reason, end_state_json, action_hist_json,
-                    exception_msg, collapse_step, action_bytes, step_offsets
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """,
-                rows,
+        rows = [
+            (
+                ep.run_id,
+                cohort_id,
+                int(generation),
+                ep.policy_hash,
+                int(ep.seed),
+                float(ep.depth),
+                float(ep.score),
+                int(ep.xp_level),
+                int(ep.dungeons_seen),
+                int(ep.steps),
+                int(ep.turns),
+                int(ep.osc_count),
+                str(ep.terminal_reason),
+                json.dumps(ep.end_state),
+                json.dumps(ep.action_hist),
+                json.dumps(ep.skill_stats),
+                str(ep.exception_msg)[:1000],
+                compress_blob(ep.action_bytes) if store_replay else b"",
+                compress_blob(ep.step_offsets) if store_replay else b"",
             )
-        finally:
-            con.close()
+            for ep in episodes
+        ]
+        with self._lock:
+            con = self.connect(read_only=False)
+            try:
+                con.executemany(
+                    """
+                    INSERT OR REPLACE INTO runs (
+                        run_id, cohort_id, generation, policy_hash, seed, depth, score,
+                        xp_level, dungeons_seen, steps, turns, osc_count, terminal_reason,
+                        end_state_json, action_hist_json, skill_stats_json, exception_msg,
+                        action_bytes, step_offsets
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    rows,
+                )
+            finally:
+                con.close()
 
     def get_run(self, run_id: str) -> EpisodeRecord | None:
-        con = self.connect(read_only=True)
-        try:
-            row = con.execute(
-                """
-                SELECT run_id, policy_hash, seed, depth, score, xp_level, dungeons_seen,
-                       steps, turns, terminal_reason, end_state_json, action_hist_json,
-                       exception_msg, collapse_step, action_bytes, step_offsets
-                FROM runs WHERE run_id = ? LIMIT 1
-                """,
-                [str(run_id)],
-            ).fetchone()
-        finally:
-            con.close()
+        with self._lock:
+            con = self.connect(read_only=True)
+            try:
+                row = con.execute(
+                    """
+                    SELECT run_id, policy_hash, seed, depth, score, xp_level, dungeons_seen,
+                           steps, turns, osc_count, terminal_reason, end_state_json,
+                           action_hist_json, skill_stats_json, exception_msg,
+                           action_bytes, step_offsets
+                    FROM runs WHERE run_id = ?
+                    """,
+                    [str(run_id)],
+                ).fetchone()
+            finally:
+                con.close()
         if row is None:
             return None
         return EpisodeRecord(
@@ -262,14 +309,224 @@ class OxStore:
             dungeons_seen=int(row[6]),
             steps=int(row[7]),
             turns=int(row[8]),
-            terminal_reason=str(row[9]),
-            end_state=json.loads(str(row[10] or "{}")),
-            action_hist=json.loads(str(row[11] or "{}")),
-            exception_msg=str(row[12] or ""),
-            collapse_step=None if row[13] is None else int(row[13]),
-            action_bytes=decompress_blob(bytes(row[14] or b"")),
-            step_offsets=decompress_blob(bytes(row[15] or b"")),
+            osc_count=0 if row[9] is None else int(row[9]),
+            terminal_reason=str(row[10]),
+            end_state=json.loads(str(row[11] or "{}")),
+            action_hist=json.loads(str(row[12] or "{}")),
+            skill_stats=json.loads(str(row[13] or "{}")),
+            exception_msg=str(row[14] or ""),
+            action_bytes=decompress_blob(row[15]),
+            step_offsets=decompress_blob(row[16]),
         )
+
+    def save_snapshots(self, snaps: list[SnapshotRecord]) -> None:
+        if not snaps:
+            return
+        rows = [
+            (
+                s.snap_id,
+                s.policy_hash,
+                int(s.generation),
+                int(s.seed),
+                int(s.step),
+                int(s.dnum),
+                int(s.dlevel),
+                float(s.depth),
+                float(s.hp_frac),
+                int(s.hunger_state),
+                s.reason,
+                compress_blob(s.action_bytes),
+                compress_blob(s.step_offsets),
+            )
+            for s in snaps
+        ]
+        with self._lock:
+            con = self.connect(read_only=False)
+            try:
+                con.executemany(
+                    """
+                    INSERT OR REPLACE INTO snapshots (
+                        snap_id, policy_hash, generation, seed, step, dnum, dlevel,
+                        depth, hp_frac, hunger_state, reason, action_bytes, step_offsets
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    rows,
+                )
+            finally:
+                con.close()
+
+    def get_snapshot(self, snap_id: str) -> SnapshotRecord | None:
+        with self._lock:
+            con = self.connect(read_only=True)
+            try:
+                row = con.execute(
+                    """
+                    SELECT snap_id, policy_hash, generation, seed, step, dnum, dlevel,
+                           depth, hp_frac, hunger_state, reason, action_bytes, step_offsets
+                    FROM snapshots WHERE snap_id = ?
+                    """,
+                    [str(snap_id)],
+                ).fetchone()
+            finally:
+                con.close()
+        if row is None:
+            return None
+        return SnapshotRecord(
+            snap_id=str(row[0]),
+            policy_hash=str(row[1]),
+            generation=int(row[2]),
+            seed=int(row[3]),
+            step=int(row[4]),
+            dnum=int(row[5]),
+            dlevel=int(row[6]),
+            depth=float(row[7]),
+            hp_frac=float(row[8]),
+            hunger_state=int(row[9]),
+            reason=str(row[10]),
+            action_bytes=decompress_blob(row[11]),
+            step_offsets=decompress_blob(row[12]),
+        )
+
+    def list_snapshots(self, *, limit: int = 24, generation: int | None = None) -> list[SnapshotRecord]:
+        con = self.connect(read_only=True)
+        try:
+            if generation is not None:
+                rows = con.execute(
+                    """
+                    SELECT snap_id, policy_hash, generation, seed, step, dnum, dlevel,
+                           depth, hp_frac, hunger_state, reason
+                    FROM snapshots WHERE generation = ? ORDER BY depth DESC, step DESC LIMIT ?
+                    """,
+                    [int(generation), max(1, int(limit))],
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    """
+                    SELECT snap_id, policy_hash, generation, seed, step, dnum, dlevel,
+                           depth, hp_frac, hunger_state, reason
+                    FROM snapshots ORDER BY generation DESC, depth DESC, step DESC LIMIT ?
+                    """,
+                    [max(1, int(limit))],
+                ).fetchall()
+        finally:
+            con.close()
+        return [
+            SnapshotRecord(
+                snap_id=str(r[0]),
+                policy_hash=str(r[1]),
+                generation=int(r[2]),
+                seed=int(r[3]),
+                step=int(r[4]),
+                dnum=int(r[5]),
+                dlevel=int(r[6]),
+                depth=float(r[7]),
+                hp_frac=float(r[8]),
+                hunger_state=int(r[9]),
+                reason=str(r[10]),
+            )
+            for r in rows
+        ]
+
+    def record_fact(
+        self,
+        *,
+        text: str,
+        evidence_run_id: str,
+        evidence_step: int,
+        created_gen: int,
+    ) -> tuple[bool, str]:
+        """Witness-gated persistent fact recorder: verifies `evidence_run_id` exists in DuckDB."""
+        clean = " ".join(str(text or "").strip().split())
+        if not clean or len(clean) < 8:
+            return False, "Error: fact text must be at least 8 characters."
+        run = self.get_run(evidence_run_id)
+        if run is None:
+            return False, f"Error: witness run `{evidence_run_id}` not found in `runs`."
+        if evidence_step < 0 or evidence_step > max(0, run.steps):
+            return False, f"Error: evidence_step={evidence_step} out of bounds [0, {run.steps}]."
+        fid = hashlib.blake2b(clean.lower().encode("utf-8"), digest_size=6).hexdigest()
+        with self._lock:
+            con = self.connect(read_only=False)
+            try:
+                con.execute(
+                    """
+                    INSERT OR REPLACE INTO knowledge (
+                        fact_id, text, evidence_run_id, evidence_step, verified, created_gen
+                    ) VALUES (?,?,?,?,?,?)
+                    """,
+                    [fid, clean[:360], evidence_run_id, int(evidence_step), True, int(created_gen)],
+                )
+            finally:
+                con.close()
+        return True, f"Recorded verified fact `{fid}` (witness: `{evidence_run_id}` @ step {evidence_step})."
+
+    def list_facts(self, *, limit: int = 24) -> list[FactRecord]:
+        con = self.connect(read_only=True)
+        try:
+            rows = con.execute(
+                """
+                SELECT fact_id, text, evidence_run_id, evidence_step, verified, created_gen
+                FROM knowledge ORDER BY created_gen DESC, created_at DESC LIMIT ?
+                """,
+                [max(1, int(limit))],
+            ).fetchall()
+        finally:
+            con.close()
+        return [
+            FactRecord(
+                fact_id=str(r[0]),
+                text=str(r[1]),
+                evidence_run_id=str(r[2]),
+                evidence_step=int(r[3]),
+                verified=bool(r[4]),
+                created_gen=int(r[5]),
+            )
+            for r in rows
+        ]
+
+    def render_knowledge_md(self, *, limit: int = 20) -> str:
+        facts = self.list_facts(limit=limit)
+        if not facts:
+            return "(no verified facts yet — use `record_fact` when you confirm a mechanic via trace/SQL)"
+        return "\n".join(
+            f"- [g{f.created_gen} `{f.evidence_run_id}`@{f.evidence_step}] {f.text}"
+            for f in facts
+        )
+
+    def save_tuning(
+        self,
+        *,
+        tune_id: str,
+        generation: int,
+        policy_hash: str,
+        evals: int,
+        base_dev_score: float,
+        best_dev_score: float,
+        best_params: dict[str, float | int],
+        promoted: bool,
+    ) -> None:
+        con = self.connect(read_only=False)
+        try:
+            con.execute(
+                """
+                INSERT OR REPLACE INTO tuning_runs (
+                    tune_id, generation, policy_hash, evals, base_dev_score,
+                    best_dev_score, best_params_json, promoted
+                ) VALUES (?,?,?,?,?,?,?,?)
+                """,
+                [
+                    tune_id,
+                    int(generation),
+                    policy_hash,
+                    int(evals),
+                    float(base_dev_score),
+                    float(best_dev_score),
+                    json.dumps(best_params, sort_keys=True),
+                    bool(promoted),
+                ],
+            )
+        finally:
+            con.close()
 
     def save_generation(
         self,
@@ -278,37 +535,33 @@ class OxStore:
         mode: str,
         parent_slot: str,
         parent_hash: str,
-        target_module: str,
-        brief: str,
-        builder_turns: int,
-        builder_notes: str,
+        hypotheses: list[dict[str, Any]],
+        selected_summary: str,
         promoted: bool,
         promoted_slot: str,
         gate: dict[str, Any],
         vector: dict[str, Any],
         usage: dict[str, Any],
-        bench_depth: float | None = None,
-        bench_p90: float | None = None,
+        bench_depth: float | None,
+        bench_p90: float | None,
     ) -> None:
         con = self.connect(read_only=False)
         try:
             con.execute(
                 """
                 INSERT OR REPLACE INTO generations (
-                    gen_idx, mode, parent_slot, parent_hash, target_module, brief,
-                    builder_turns, builder_notes, promoted, promoted_slot,
-                    gate_json, vector_json, usage_json, bench_depth, bench_p90
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    gen_idx, mode, parent_slot, parent_hash, hypotheses_json,
+                    selected_summary, promoted, promoted_slot, gate_json,
+                    vector_json, usage_json, bench_depth, bench_p90
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 [
                     int(gen_idx),
-                    str(mode),
-                    str(parent_slot),
-                    str(parent_hash),
-                    str(target_module),
-                    str(brief)[:4000],
-                    int(builder_turns),
-                    str(builder_notes)[:4000],
+                    mode,
+                    parent_slot,
+                    parent_hash,
+                    json.dumps(hypotheses),
+                    str(selected_summary)[:4000],
                     bool(promoted),
                     str(promoted_slot),
                     json.dumps(gate),
@@ -328,8 +581,8 @@ class OxStore:
         try:
             rows = con.execute(
                 """
-                SELECT gen_idx, mode, parent_slot, parent_hash, target_module,
-                       promoted, promoted_slot, gate_json, vector_json, bench_depth, brief
+                SELECT gen_idx, mode, parent_slot, parent_hash, promoted, promoted_slot,
+                       gate_json, vector_json, bench_depth, selected_summary
                 FROM generations ORDER BY gen_idx DESC LIMIT ?
                 """,
                 [max(1, int(limit))],
@@ -338,18 +591,16 @@ class OxStore:
             con.close()
         if not rows:
             return "(no prior generations)"
-        lines = ["gen|mode|parent|mod|outcome|depth|bench|gate|brief"]
-        for gi, md, pslot, ph, tmod, prom, prslot, gj, vj, bd, brief in reversed(rows):
+        lines = ["gen|mode|parent|outcome|depth|bench|gate|summary"]
+        for gi, md, pslot, ph, prom, prslot, gj, vj, bd, summ in reversed(rows):
             g = json.loads(str(gj or "{}"))
             v = json.loads(str(vj or "{}"))
             out = f"PROM({prslot})" if prom else "REJ"
             d_s = f"{v.get('mean_depth', 0.0):.2f}" if isinstance(v, dict) else "-"
             b_s = f"{float(bd):.2f}" if bd is not None else "-"
-            g_s = f"d={g.get('mean_delta', 0.0):+.2f} n={g.get('n_pairs', 0)} {g.get('reason', '')[:40]}"
-            b_short = str(brief or "").replace("\n", " ").replace("|", "/")[:140]
-            lines.append(
-                f"G{gi}|{md}|{pslot}:{str(ph)[:6]}|{tmod or '-'}|{out}|{d_s}|{b_s}|{g_s}|{b_short}"
-            )
+            g_s = f"d={g.get('mean_delta', 0.0):+.2f} n={g.get('n_pairs', 0)} {g.get('reason', '')[:42]}"
+            s_short = str(summ or "").replace("\n", " ").replace("|", "/")[:120]
+            lines.append(f"G{gi}|{md}|{pslot}:{str(ph)[:6]}|{out}|{d_s}|{b_s}|{g_s}|{s_short}")
         return "\n".join(lines)
 
     def query_sql(self, sql: str, max_rows: int = 40) -> str:
@@ -361,33 +612,35 @@ class OxStore:
         is_select = bool(re.match(r"^\s*\(*\s*(select|with)\b", stripped_low))
         if is_select and not re.search(r"\blimit\b", stripped_low):
             clean = f"{clean} LIMIT {int(max_rows)}"
-        con = duckdb.connect(
-            self.db_path, read_only=True, config={"enable_external_access": False}
-        )
-        try:
-            cur = con.execute(clean)
-            cols = [d[0] for d in (cur.description or ())]
-            rows = cur.fetchmany(int(max_rows))
-            if not cols:
-                return "(no columns)"
-            out = [" | ".join(cols), " | ".join("---" for _ in cols)]
-            for r in rows:
-                out.append(" | ".join(str(x)[:120].replace("\n", " ") for x in r))
-            if not rows:
-                out.append("(0 rows)")
-            return "\n".join(out)
-        except Exception as exc:
-            return f"Error: {type(exc).__name__}: {exc}"
-        finally:
-            con.close()
+        with self._lock:
+            con = duckdb.connect(self.db_path, read_only=True, config={"enable_external_access": False})
+            try:
+                cur = con.execute(clean)
+                cols = [d[0] for d in (cur.description or ())]
+                rows = cur.fetchmany(int(max_rows))
+                if not cols:
+                    return "(no columns)"
+                out = [" | ".join(cols), " | ".join("---" for _ in cols)]
+                for r in rows:
+                    out.append(" | ".join(str(x)[:120].replace("\n", " ") for x in r))
+                if not rows:
+                    out.append("(0 rows)")
+                return "\n".join(out)
+            except Exception as exc:
+                return f"Error: {type(exc).__name__}: {exc}"
+            finally:
+                con.close()
 
     def schema_markdown(self) -> str:
         return "\n".join(
             [
-                "### OX DuckDB Schema (`query_sql`)",
-                "- `runs`: run_id, cohort_id, generation, policy_hash, seed, depth, score, xp_level, dungeons_seen, steps, turns, terminal_reason, end_state_json, action_hist_json, exception_msg, collapse_step",
-                "- `archive`: slot_key, policy_hash, total_sloc, generation, label",
-                "- `generations`: gen_idx, mode, parent_slot, parent_hash, target_module, brief, builder_turns, promoted, promoted_slot, gate_json, vector_json, bench_depth",
+                "### OX v2 DuckDB Schema (`query_sql`)",
+                "- `runs`: run_id, cohort_id, generation, policy_hash, seed, depth, score, xp_level, dungeons_seen, steps, turns, osc_count, terminal_reason, end_state_json, action_hist_json, skill_stats_json, exception_msg",
+                "- `archive`: slot_key, policy_hash, total_sloc, generation, label, descriptor_json",
+                "- `snapshots`: snap_id, policy_hash, generation, seed, step, dnum, dlevel, depth, hp_frac, hunger_state, reason",
+                "- `knowledge`: fact_id, text, evidence_run_id, evidence_step, verified, created_gen",
+                "- `tuning_runs`: tune_id, generation, policy_hash, evals, base_dev_score, best_dev_score, promoted",
+                "- `generations`: gen_idx, mode, parent_slot, parent_hash, promoted, promoted_slot, gate_json, vector_json, bench_depth",
             ]
         )
 
@@ -406,9 +659,7 @@ class OxStore:
             return {}
         con = self.connect(read_only=True)
         try:
-            row = con.execute(
-                "SELECT usage_json FROM generations ORDER BY gen_idx DESC LIMIT 1"
-            ).fetchone()
+            row = con.execute("SELECT usage_json FROM generations ORDER BY gen_idx DESC LIMIT 1").fetchone()
             if row is None or not row[0]:
                 return {}
             parsed = json.loads(str(row[0]))

@@ -1,4 +1,4 @@
-"""Clean, zero-heuristic NetHack 3.6.6 environment wrapper, observation object, and numpy BFS."""
+"""Clean zero-heuristic NetHack 3.6.6 environment wrapper with EventDelta & snapshot branching."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import nle.nethack as _nh_mod
 import numpy as np
 
 from ox.actions import Action, encode_action, format_action_bytes
+from ox.types import EventDelta
 
 nh: Any = _nh_mod  # C extension module with dynamic runtime constants
 
@@ -76,68 +77,22 @@ _DEATH_RE = re.compile(
     re.IGNORECASE,
 )
 
-
-def _extract_death_cause(messages: list[str], *, hp: int) -> str:
-    """Finds the most specific NetHack death phrase across recent messages."""
-    generic = ""
-    killer_hint = ""
-    for text in messages:
-        low = text.lower()
-        if not killer_hint and any(
-            k in low
-            for k in (
-                " bites",
-                " hits",
-                " strikes",
-                " kicks",
-                " stings",
-                " claws",
-                " butts",
-                " zapped",
-                " burns",
-                " freezes",
-                " poisons",
-                " drains",
-                " explodes",
-                " crushes",
-                " misses",
-            )
-        ):
-            parts = [p.strip() for p in re.split(r"[|!.]", text) if p.strip()]
-            for p in reversed(parts):
-                pl = p.lower()
-                if any(
-                    v in pl
-                    for v in (
-                        " bites",
-                        " hits",
-                        " strikes",
-                        " kicks",
-                        " stings",
-                        " claws",
-                        " butts",
-                        " zapped",
-                        " burns",
-                        " freezes",
-                        " poisons",
-                        " drains",
-                        " explodes",
-                        " crushes",
-                    )
-                ):
-                    killer_hint = pl[:48]
-                    break
-        for m_hit in _DEATH_RE.finditer(text):
-            cand = m_hit.group(1).strip().lower()
-            if cand and cand != "you die":
-                return cand
-            if cand:
-                generic = cand
-    if generic:
-        return f"{generic} ({killer_hint})" if killer_hint else generic
-    if hp <= 0:
-        return f"died ({killer_hint})" if killer_hint else "died"
-    return ""
+_COMBAT_VERBS = (
+    " bites",
+    " hits",
+    " strikes",
+    " kicks",
+    " stings",
+    " claws",
+    " butts",
+    " zapped",
+    " burns",
+    " freezes",
+    " poisons",
+    " drains",
+    " explodes",
+    " crushes",
+)
 
 _DIRS8: tuple[tuple[int, int], ...] = (
     (-1, 0),
@@ -160,7 +115,212 @@ def _decode_cstr(arr: Any) -> str:
     nul = raw.find(b"\x00")
     if nul >= 0:
         raw = raw[:nul]
-    return raw.decode("latin1", errors="ignore").strip()
+    return raw.decode("latin-1", errors="ignore").strip()
+
+
+def _extract_death_cause(messages: list[str], *, hp: int) -> str:
+    """Finds the most specific NetHack death phrase across recent messages."""
+    generic = ""
+    killer_hint = ""
+    for text in messages:
+        low = text.lower()
+        if not killer_hint and any(k in low for k in _COMBAT_VERBS):
+            parts = [p.strip() for p in re.split(r"[|!.]", text) if p.strip()]
+            for p in reversed(parts):
+                pl = p.lower()
+                if any(v in pl for v in _COMBAT_VERBS):
+                    killer_hint = pl[:48]
+                    break
+        for m_hit in _DEATH_RE.finditer(text):
+            cand = m_hit.group(1).strip().lower()
+            if cand and cand != "you die":
+                return cand
+            if cand:
+                generic = cand
+    if generic:
+        return f"{generic} ({killer_hint})" if killer_hint else generic
+    if hp <= 0:
+        return f"died ({killer_hint})" if killer_hint else "died"
+    return ""
+
+
+def _prompt_type_of(tup: tuple[Any, ...]) -> str:
+    internal = tup[OBS_IDX["internal"]]
+    tty = tup[OBS_IDX["tty_chars"]]
+    if bool(internal[3]):
+        return "more"
+    if bool(internal[2]):
+        return "text"
+    msg = _decode_cstr(tup[OBS_IDX["message"]]).lower()
+    if "possessions identified" in msg or "see your attributes" in msg or "creatures vanquished" in msg or "see your conduct" in msg:
+        return "gameover"
+    if "in what direction" in msg:
+        return "getdir"
+    if any(p in msg for p in ("what do you want to ", "which ", "drop what", "eat what", "quaff what", "read what", "wield what", "wear what")):
+        return "getobj"
+    if bool(internal[1]):
+        return "yn"
+    # Detect popup menus rendered on upper tty rows
+    rows = min(10, int(tty.shape[0]))
+    for r in range(1, rows):
+        line = _decode_cstr(tty[r])
+        if "(end)" in line or "--more--" in line.lower() or " - " in line[:8]:
+            return "menu"
+    return "none"
+
+
+def bfs_distances(
+    walkable: np.ndarray,
+    start: tuple[int, int],
+    *,
+    allow_diagonal: bool = True,
+) -> np.ndarray:
+    """Fast numpy/deque BFS returning int32 distance grid (**-1 = unreachable**)."""
+    h, w = int(walkable.shape[0]), int(walkable.shape[1])
+    dists = np.full((h, w), -1, dtype=np.int32)
+    sy, sx = int(start[0]), int(start[1])
+    if not (0 <= sy < h and 0 <= sx < w):
+        return dists
+    dists[sy, sx] = 0
+    q: deque[tuple[int, int]] = deque([(sy, sx)])
+    dirs = _DIRS8 if allow_diagonal else _DIRS4
+    while q:
+        cy, cx = q.popleft()
+        nd = int(dists[cy, cx]) + 1
+        for dy, dx in dirs:
+            ny, nx = cy + dy, cx + dx
+            if 0 <= ny < h and 0 <= nx < w and dists[ny, nx] == -1 and walkable[ny, nx]:
+                dists[ny, nx] = nd
+                q.append((ny, nx))
+    return dists
+
+
+def path_step(
+    walkable: np.ndarray,
+    start: tuple[int, int],
+    target: tuple[int, int],
+    *,
+    allow_diagonal: bool = True,
+) -> tuple[int, int]:
+    """Returns first relative `(dy, dx)` step from `start` toward `target`, or `(0, 0)` if unreachable."""
+    sy, sx = int(start[0]), int(start[1])
+    ty, tx = int(target[0]), int(target[1])
+    if (sy, sx) == (ty, tx):
+        return (0, 0)
+    h, w = int(walkable.shape[0]), int(walkable.shape[1])
+    if not (0 <= ty < h and 0 <= tx < w):
+        return (0, 0)
+    dists = bfs_distances(walkable, (ty, tx), allow_diagonal=allow_diagonal)
+    dirs = _DIRS8 if allow_diagonal else _DIRS4
+    best_d = 10**9
+    best_step = (0, 0)
+    for dy, dx in dirs:
+        ny, nx = sy + dy, sx + dx
+        if 0 <= ny < h and 0 <= nx < w:
+            dv = int(dists[ny, nx])
+            if 0 <= dv < best_d:
+                best_d = dv
+                best_step = (dy, dx)
+    return best_step
+
+
+class MapMemory:
+    """Minimal per-episode persistent floor memory (fixed object, NOT a dict)."""
+
+    def __init__(self, shape: tuple[int, int] = (21, 79)) -> None:
+        self._shape = shape
+        self.visited_by_level: dict[tuple[int, int], np.ndarray] = {}
+        self.seen_by_level: dict[tuple[int, int], np.ndarray] = {}
+        self.glyphs_by_level: dict[tuple[int, int], np.ndarray] = {}
+        self.stairs_down: dict[tuple[int, int], set[tuple[int, int]]] = {}
+        self.stairs_up: dict[tuple[int, int], set[tuple[int, int]]] = {}
+        self.visit_count: dict[tuple[int, int], np.ndarray] = {}
+        self.under_char: dict[tuple[int, int], str] = {}
+        self.under_glyph: dict[tuple[int, int], int] = {}
+        self.last_level: tuple[int, int] = (0, 1)
+        self.consecutive_stalls: int = 0
+        self.last_turn_advanced: bool = True
+        self.params: dict[str, float | int] = {}
+
+    def _ensure_level(self, level_key: tuple[int, int]) -> None:
+        if level_key not in self.visited_by_level:
+            self.visited_by_level[level_key] = np.zeros(self._shape, dtype=bool)
+            self.seen_by_level[level_key] = np.full(self._shape, ord(" "), dtype=np.int16)
+            self.glyphs_by_level[level_key] = np.full(self._shape, int(nh.GLYPH_CMAP_OFF), dtype=np.int32)
+            self.visit_count[level_key] = np.zeros(self._shape, dtype=np.int32)
+            self.stairs_down[level_key] = set()
+            self.stairs_up[level_key] = set()
+
+    def update(
+        self,
+        *,
+        level_key: tuple[int, int],
+        y: int,
+        x: int,
+        chars: np.ndarray,
+        glyphs: np.ndarray,
+        turn_advanced: bool,
+    ) -> str:
+        """Updates remembered floor arrays and returns remembered terrain char under `(y, x)`."""
+        self._ensure_level(level_key)
+        self.last_level = level_key
+        h, w = self._shape
+        vis = self.visited_by_level[level_key]
+        seen = self.seen_by_level[level_key]
+        mg = self.glyphs_by_level[level_key]
+        vc = self.visit_count[level_key]
+
+        # Capture what was at (y, x) BEFORE overwriting with '@'
+        prev_ch = chr(int(seen[y, x])) if (0 <= y < h and 0 <= x < w and int(seen[y, x]) != ord(" ")) else ""
+        if 0 <= y < h and 0 <= x < w:
+            vis[y, x] = True
+            vc[y, x] += 1
+            if prev_ch and prev_ch != "@":
+                self.under_char[level_key] = prev_ch
+                self.under_glyph[level_key] = int(mg[y, x])
+
+        non_blank = chars != ord(" ")
+        is_self = np.zeros_like(non_blank)
+        if 0 <= y < h and 0 <= x < w:
+            is_self[y, x] = True
+        upd = non_blank & (~is_self)
+        seen[upd] = chars[upd]
+        mg[upd] = glyphs[upd]
+
+        # Update stairs sets from visible cells (skip self tile since '@' masks it).
+        sd = self.stairs_down[level_key]
+        su = self.stairs_up[level_key]
+        ys_d, xs_d = np.nonzero((chars == _STAIR_DOWN_CHAR) & (~is_self))
+        for sy, sx in zip(ys_d.tolist(), xs_d.tolist(), strict=False):
+            sd.add((int(sy), int(sx)))
+        ys_u, xs_u = np.nonzero((chars == _STAIR_UP_CHAR) & (~is_self))
+        for sy, sx in zip(ys_u.tolist(), xs_u.tolist(), strict=False):
+            su.add((int(sy), int(sx)))
+
+        self.last_turn_advanced = bool(turn_advanced)
+        if turn_advanced:
+            self.consecutive_stalls = 0
+        else:
+            self.consecutive_stalls += 1
+        return self.under_char.get(level_key, "")
+
+    @property
+    def visited(self) -> np.ndarray:
+        self._ensure_level(self.last_level)
+        return self.visited_by_level[self.last_level]
+
+    @property
+    def remembered_chars(self) -> np.ndarray:
+        self._ensure_level(self.last_level)
+        return self.seen_by_level[self.last_level]
+
+    @property
+    def current_stairs_down(self) -> list[tuple[int, int]]:
+        return sorted(self.stairs_down.get(self.last_level, set()))
+
+    @property
+    def current_stairs_up(self) -> list[tuple[int, int]]:
+        return sorted(self.stairs_up.get(self.last_level, set()))
 
 
 @dataclass(frozen=True)
@@ -209,165 +369,47 @@ class InvItem:
     is_blessed: bool
 
 
-def bfs_distances(
-    walkable: np.ndarray,
-    start: tuple[int, int],
-    *,
-    allow_diagonal: bool = True,
-) -> np.ndarray:
-    """Fast numpy/deque BFS returning int32 distance grid (-1 = unreachable)."""
-    h, w = int(walkable.shape[0]), int(walkable.shape[1])
-    dists = np.full((h, w), -1, dtype=np.int32)
-    sy, sx = int(start[0]), int(start[1])
-    if not (0 <= sy < h and 0 <= sx < w):
-        return dists
-    dists[sy, sx] = 0
-    q: deque[tuple[int, int]] = deque([(sy, sx)])
-    dirs = _DIRS8 if allow_diagonal else _DIRS4
-    while q:
-        cy, cx = q.popleft()
-        nd = int(dists[cy, cx]) + 1
-        for dy, dx in dirs:
-            ny, nx = cy + dy, cx + dx
-            if 0 <= ny < h and 0 <= nx < w and dists[ny, nx] == -1 and walkable[ny, nx]:
-                dists[ny, nx] = nd
-                q.append((ny, nx))
-    return dists
-
-
-def path_step(
-    walkable: np.ndarray,
-    start: tuple[int, int],
-    target: tuple[int, int],
-    *,
-    allow_diagonal: bool = True,
-) -> tuple[int, int]:
-    """Returns first relative `(dy, dx)` step from `start` toward `target`, or `(0, 0)` if unreachable."""
-    sy, sx = int(start[0]), int(start[1])
-    ty, tx = int(target[0]), int(target[1])
-    if (sy, sx) == (ty, tx):
-        return (0, 0)
-    h, w = int(walkable.shape[0]), int(walkable.shape[1])
-    if not (0 <= ty < h and 0 <= tx < w):
-        return (0, 0)
-    # Reverse BFS from target so first matching neighbor gives shortest path
-    dists = bfs_distances(walkable, (ty, tx), allow_diagonal=allow_diagonal)
-    dirs = _DIRS8 if allow_diagonal else _DIRS4
-    best_d = 10**9
-    best_step = (0, 0)
-    for dy, dx in dirs:
-        ny, nx = sy + dy, sx + dx
-        if 0 <= ny < h and 0 <= nx < w:
-            dv = int(dists[ny, nx])
-            if 0 <= dv < best_d:
-                best_d = dv
-                best_step = (dy, dx)
-    return best_step
-
-
-class MapMemory:
-    """Minimal per-episode persistent floor memory (fixed object, NOT a dict)."""
-
-    def __init__(self, shape: tuple[int, int] = (21, 79)) -> None:
-        self._shape = shape
-        self.visited_by_level: dict[tuple[int, int], np.ndarray] = {}
-        self.seen_by_level: dict[tuple[int, int], np.ndarray] = {}
-        self.glyphs_by_level: dict[tuple[int, int], np.ndarray] = {}
-        self.stairs_down: dict[tuple[int, int], set[tuple[int, int]]] = {}
-        self.stairs_up: dict[tuple[int, int], set[tuple[int, int]]] = {}
-        self.visit_count: dict[tuple[int, int], np.ndarray] = {}
-        self.last_level: tuple[int, int] = (0, 1)
-        self.consecutive_stalls: int = 0
-        self.last_turn_advanced: bool = True
-
-    def update(
-        self,
-        *,
-        level_key: tuple[int, int],
-        y: int,
-        x: int,
-        chars: np.ndarray,
-        glyphs: np.ndarray,
-        turn_advanced: bool,
-    ) -> None:
-        self.last_level = level_key
-        self.last_turn_advanced = bool(turn_advanced)
-        if turn_advanced:
-            self.consecutive_stalls = 0
-        else:
-            self.consecutive_stalls += 1
-        h, w = int(chars.shape[0]), int(chars.shape[1])
-        vis = self.visited_by_level.get(level_key)
-        if vis is None:
-            vis = np.zeros((h, w), dtype=bool)
-            self.visited_by_level[level_key] = vis
-            self.seen_by_level[level_key] = np.full((h, w), ord(" "), dtype=np.int32)
-            self.glyphs_by_level[level_key] = np.full((h, w), int(nh.MAX_GLYPH), dtype=np.int32)
-            self.visit_count[level_key] = np.zeros((h, w), dtype=np.int32)
-            self.stairs_down[level_key] = set()
-            self.stairs_up[level_key] = set()
-        if 0 <= y < h and 0 <= x < w:
-            vis[y, x] = True
-            self.visit_count[level_key][y, x] += 1
-        seen = self.seen_by_level[level_key]
-        g_mem = self.glyphs_by_level[level_key]
-        non_space = chars != ord(" ")
-        seen[non_space] = chars[non_space]
-        g_mem[non_space] = glyphs[non_space]
-        ys_d, xs_d = np.where(chars == _STAIR_DOWN_CHAR)
-        for yy, xx in zip(ys_d.tolist(), xs_d.tolist()):
-            self.stairs_down[level_key].add((yy, xx))
-        ys_u, xs_u = np.where(chars == _STAIR_UP_CHAR)
-        for yy, xx in zip(ys_u.tolist(), xs_u.tolist()):
-            self.stairs_up[level_key].add((yy, xx))
-
-    @property
-    def visited(self) -> np.ndarray:
-        arr = self.visited_by_level.get(self.last_level)
-        return arr if arr is not None else np.zeros(self._shape, dtype=bool)
-
-    @property
-    def remembered_chars(self) -> np.ndarray:
-        arr = self.seen_by_level.get(self.last_level)
-        return arr if arr is not None else np.full(self._shape, ord(" "), dtype=np.int32)
-
-    @property
-    def current_stairs_down(self) -> list[tuple[int, int]]:
-        return sorted(self.stairs_down.get(self.last_level, set()))
-
-    @property
-    def current_stairs_up(self) -> list[tuple[int, int]]:
-        return sorted(self.stairs_up.get(self.last_level, set()))
-
-
 class Obs:
-    """Lazy zero-copy view over one NetHack step observation + MapMemory."""
+    """Lazy zero-copy observation exposed to OX Options/Policies."""
 
     def __init__(
         self,
-        raw_tuple: tuple[Any, ...],
+        tup: tuple[Any, ...],
         *,
         step_count: int,
         memory: MapMemory,
         message_override: str | None = None,
+        delta: EventDelta | None = None,
     ) -> None:
-        self._t = raw_tuple
+        self._t = tup
         self.step_count = int(step_count)
         self.mem = memory
-        self._bl = raw_tuple[OBS_IDX["blstats"]]
-        self.chars: np.ndarray = raw_tuple[OBS_IDX["chars"]]
-        self.glyphs: np.ndarray = raw_tuple[OBS_IDX["glyphs"]]
+        self.delta: EventDelta = delta if delta is not None else EventDelta()
+        self.params: dict[str, float | int] = dict(memory.params)
         self._msg_override = message_override
-        self._inv_cache: list[InvItem] | None = None
         self._passable_cache: np.ndarray | None = None
+        self._inv_cache: list[InvItem] | None = None
+        self._prompt_cache: str | None = None
 
     @property
-    def x(self) -> int:
-        return int(self._bl[BL_X])
+    def blstats(self) -> np.ndarray:
+        return self._t[OBS_IDX["blstats"]]
+
+    @property
+    def chars(self) -> np.ndarray:
+        return self._t[OBS_IDX["chars"]]
+
+    @property
+    def glyphs(self) -> np.ndarray:
+        return self._t[OBS_IDX["glyphs"]]
 
     @property
     def y(self) -> int:
-        return int(self._bl[BL_Y])
+        return int(self.blstats[BL_Y])
+
+    @property
+    def x(self) -> int:
+        return int(self.blstats[BL_X])
 
     @property
     def pos(self) -> tuple[int, int]:
@@ -375,64 +417,64 @@ class Obs:
 
     @property
     def hp(self) -> int:
-        return int(self._bl[BL_HP])
+        return int(self.blstats[BL_HP])
 
     @property
     def max_hp(self) -> int:
-        return int(self._bl[BL_HPMAX])
+        return int(self.blstats[BL_HPMAX])
 
     @property
     def ac(self) -> int:
-        return int(self._bl[BL_AC])
+        return int(self.blstats[BL_AC])
 
     @property
     def xp_level(self) -> int:
-        return int(self._bl[BL_XP])
+        return int(self.blstats[BL_XP])
 
     @property
     def xp_points(self) -> int:
-        return int(self._bl[BL_EXP])
+        return int(self.blstats[BL_EXP])
 
     @property
     def gold(self) -> int:
-        return int(self._bl[BL_GOLD])
+        return int(self.blstats[BL_GOLD])
 
     @property
     def score(self) -> int:
-        return int(self._bl[BL_SCORE])
+        return int(self.blstats[BL_SCORE])
 
     @property
     def depth(self) -> int:
-        return int(self._bl[BL_DEPTH])
+        return int(self.blstats[BL_DEPTH])
 
     @property
     def dlevel(self) -> int:
-        return int(self._bl[BL_DLEVEL])
+        return int(self.blstats[BL_DLEVEL])
 
     @property
     def dungeon_num(self) -> int:
-        return int(self._bl[BL_DNUM])
+        return int(self.blstats[BL_DNUM])
 
     @property
     def turn(self) -> int:
-        return int(self._bl[BL_TIME])
+        return int(self.blstats[BL_TIME])
 
     @property
     def hunger_state(self) -> int:
-        return int(self._bl[BL_HUNGER])
+        return int(self.blstats[BL_HUNGER])
 
     @property
     def hunger_name(self) -> str:
         idx = self.hunger_state
-        return HUNGER_NAMES[idx] if 0 <= idx < len(HUNGER_NAMES) else f"h{idx}"
+        return HUNGER_NAMES[idx] if 0 <= idx < len(HUNGER_NAMES) else "Unknown"
 
     @property
     def encumbrance(self) -> int:
-        return int(self._bl[BL_CAP])
+        return int(self.blstats[BL_CAP])
 
     @property
     def condition_mask(self) -> int:
-        return int(self._bl[BL_CONDITION])
+        return int(self.blstats[BL_CONDITION])
 
     @property
     def is_blind(self) -> bool:
@@ -455,57 +497,53 @@ class Obs:
         return bool(self.mem.last_turn_advanced)
 
     @property
+    def terrain_under_player(self) -> str:
+        """Terrain/item char remembered under `@` right before the player stepped onto it."""
+        return self.mem.under_char.get((self.dungeon_num, self.dlevel), "")
+
+    @property
+    def in_moveloop(self) -> bool:
+        return bool(self._t[OBS_IDX["program_state"]][3])
+
+    @property
     def message(self) -> str:
         if self._msg_override is not None:
             return self._msg_override
         return _decode_cstr(self._t[OBS_IDX["message"]])
 
     @property
-    def internal(self) -> Any:
-        return self._t[OBS_IDX["internal"]]
-
-    @property
-    def program_state(self) -> Any:
-        return self._t[OBS_IDX["program_state"]]
-
-    @property
-    def in_moveloop(self) -> bool:
-        return bool(self.program_state[3])
+    def prompt_type(self) -> str:
+        if self._prompt_cache is None:
+            self._prompt_cache = _prompt_type_of(self._t)
+        return self._prompt_cache
 
     @property
     def waiting_for_space(self) -> bool:
-        # NLE internal[3] == xwaitforspace (--More--); internal[2] == in_getlin (text prompt)
-        return bool(self.internal[3])
-
-    @property
-    def in_yn_prompt(self) -> bool:
-        return bool(self.internal[1]) and not self.waiting_for_space
+        return bool(self._t[OBS_IDX["internal"]][3])
 
     @property
     def in_text_prompt(self) -> bool:
-        return bool(self.internal[2])
+        return bool(self._t[OBS_IDX["internal"]][2])
+
+    @property
+    def in_yn_prompt(self) -> bool:
+        return self.prompt_type == "yn"
+
+    @property
+    def in_gameover_prompt(self) -> bool:
+        return self.prompt_type == "gameover"
 
     @property
     def in_menu(self) -> bool:
-        if self.in_moveloop or self.waiting_for_space or self.in_yn_prompt or self.in_text_prompt:
-            return False
-        tty = self._t[OBS_IDX["tty_chars"]]
-        if tty is not None:
-            for r in range(min(int(tty.shape[0]), 23)):
-                line = _decode_cstr(tty[r])
-                if "(end)" in line or " - " in line or "(1 of " in line:
-                    return True
-        return False
+        return self.prompt_type == "menu"
 
     @property
     def in_getdir_prompt(self) -> bool:
-        ml = self.message.lower()
-        return "in what direction" in ml or "direction?" in ml
+        return self.prompt_type == "getdir"
 
     @property
     def in_getobj_prompt(self) -> bool:
-        ml = self.message.lower()
-        return ("what do you want to " in ml) or ("[ynq]" not in ml and "(* for list)" in ml)
+        return self.prompt_type == "getobj"
 
     def char_at(self, y: int, x: int) -> str:
         h, w = int(self.chars.shape[0]), int(self.chars.shape[1])
@@ -523,17 +561,15 @@ class Obs:
         mask = np.zeros(merged.shape, dtype=bool)
         for ch_s in _PASSABLE_CHARS:
             mask |= merged == ord(ch_s)
-        # Also mark visible monsters/objects as walkable targets so BFS can route to them
         glyphs = self.glyphs
         h, w = int(glyphs.shape[0]), int(glyphs.shape[1])
         for yy in range(h):
             for xx in range(w):
                 g = int(glyphs[yy, xx])
-                if g < int(nh.MAX_GLYPH) and (
-                    nh.glyph_is_monster(g) or nh.glyph_is_object(g)
-                ):
+                if g < int(nh.MAX_GLYPH) and (nh.glyph_is_monster(g) or nh.glyph_is_object(g)):
                     mask[yy, xx] = True
-        mask[self.y, self.x] = True
+        if 0 <= self.y < h and 0 <= self.x < w:
+            mask[self.y, self.x] = True
         self._passable_cache = mask
         return mask
 
@@ -553,13 +589,11 @@ class Obs:
         h, w = int(self.glyphs.shape[0]), int(self.glyphs.shape[1])
         if not (0 <= y < h and 0 <= x < w):
             return False
-        ch = chr(int(self.chars[y, x]))
-        if ch != "+":
+        if chr(int(self.chars[y, x])) != "+":
             return False
         return bool(nh.glyph_is_cmap(int(self.glyphs[y, x])))
 
     def adjacent_closed_doors(self) -> list[tuple[int, int]]:
-        """Returns absolute `(y, x)` coordinates of orthogonally/diagonally adjacent closed doors."""
         out: list[tuple[int, int]] = []
         for dy, dx in _DIRS8:
             ny, nx = self.y + dy, self.x + dx
@@ -568,7 +602,6 @@ class Obs:
         return out
 
     def unexplored_frontier_mask(self) -> np.ndarray:
-        """Boolean mask of walkable tiles adjacent to at least one unknown (' ') tile."""
         mem_c = self.mem.remembered_chars
         cur_c = self.chars
         merged = np.where(cur_c != ord(" "), cur_c, mem_c)
@@ -600,115 +633,119 @@ class Obs:
 
     def visible_monsters(self, *, exclude_self: bool = True) -> list[MonsterObs]:
         out: list[MonsterObs] = []
-        h, w = int(self.glyphs.shape[0]), int(self.glyphs.shape[1])
+        glyphs = self.glyphs
+        chars = self.chars
+        h, w = int(glyphs.shape[0]), int(glyphs.shape[1])
         for yy in range(h):
             for xx in range(w):
                 if exclude_self and yy == self.y and xx == self.x:
                     continue
-                g = int(self.glyphs[yy, xx])
+                g = int(glyphs[yy, xx])
                 if g >= int(nh.MAX_GLYPH) or not nh.glyph_is_monster(g):
                     continue
-                is_pet = bool(nh.glyph_is_pet(g))
                 m_idx = int(nh.glyph_to_mon(g))
-                pm = nh.permonst(m_idx)
-                name = str(getattr(pm, "mname", None) or "monster")
-                diff = int(getattr(pm, "difficulty", 0))
-                lvl = int(getattr(pm, "mlevel", 0))
-                spd = int(getattr(pm, "mmove", 12))
-                ac = int(getattr(pm, "ac", 10))
+                pm = nh.permonst(m_idx) if 0 <= m_idx < int(nh.NUMMONS) else None
+                mname = str(pm.mname) if pm is not None else "unknown"
                 out.append(
                     MonsterObs(
                         y=yy,
                         x=xx,
-                        char=chr(int(self.chars[yy, xx])),
+                        char=chr(int(chars[yy, xx])),
                         glyph=g,
-                        name=name,
-                        is_pet=is_pet,
-                        difficulty=diff,
-                        level=lvl,
-                        speed=spd,
-                        ac=ac,
+                        name=mname,
+                        is_pet=bool(nh.glyph_is_pet(g)),
+                        difficulty=int(pm.difficulty) if pm is not None else 0,
+                        level=int(pm.mlevel) if pm is not None else 0,
+                        speed=int(pm.mmove) if pm is not None else 0,
+                        ac=int(pm.ac) if pm is not None else 10,
                     )
                 )
         return out
 
     def visible_objects(self) -> list[ObjectObs]:
         out: list[ObjectObs] = []
-        h, w = int(self.glyphs.shape[0]), int(self.glyphs.shape[1])
+        glyphs = self.glyphs
+        chars = self.chars
+        body_off = int(nh.GLYPH_BODY_OFF)
+        num_mons = int(nh.NUMMONS)
+        num_objs = int(nh.NUM_OBJECTS)
+        h, w = int(glyphs.shape[0]), int(glyphs.shape[1])
         for yy in range(h):
             for xx in range(w):
-                g = int(self.glyphs[yy, xx])
-                if g >= int(nh.MAX_GLYPH) or not nh.glyph_is_object(g):
+                g = int(glyphs[yy, xx])
+                if g >= int(nh.MAX_GLYPH):
                     continue
-                is_corpse = bool(nh.glyph_is_body(g))
-                if is_corpse:
-                    m_idx = g - int(nh.GLYPH_BODY_OFF)
-                    if 0 <= m_idx < int(nh.NUMMONS):
-                        name = f"{nh.permonst(m_idx).mname} corpse"
-                    else:
-                        name = "corpse"
-                    oc_name = "food"
-                else:
-                    o_idx = int(nh.glyph_to_obj(g))
-                    if 0 <= o_idx < int(nh.NUM_OBJECTS):
-                        oc = nh.objclass(o_idx)
-                        name = str(nh.OBJ_NAME(oc) or "item")
-                        oc_raw = oc.oc_class
-                        oc_id = ord(oc_raw) if isinstance(oc_raw, str) and oc_raw else int(oc_raw)
-                        oc_name = OCLASS_NAMES.get(oc_id, "unknown")
-                    else:
-                        name, oc_name = "item", "unknown"
-                out.append(
-                    ObjectObs(
-                        y=yy,
-                        x=xx,
-                        char=chr(int(self.chars[yy, xx])),
-                        glyph=g,
-                        name=name,
-                        oclass_name=oc_name,
-                        is_corpse=is_corpse,
+                if nh.glyph_is_body(g):
+                    m_idx = g - body_off
+                    pm = nh.permonst(m_idx) if 0 <= m_idx < num_mons else None
+                    cname = f"{pm.mname} corpse" if pm is not None else "corpse"
+                    out.append(
+                        ObjectObs(
+                            y=yy,
+                            x=xx,
+                            char=chr(int(chars[yy, xx])),
+                            glyph=g,
+                            name=cname,
+                            oclass_name="food",
+                            is_corpse=True,
+                        )
                     )
-                )
+                elif nh.glyph_is_object(g):
+                    o_idx = int(nh.glyph_to_obj(g))
+                    oc = nh.objclass(o_idx) if 0 <= o_idx < num_objs else None
+                    oname = str(nh.OBJ_NAME(oc)) if oc is not None else "unknown"
+                    oc_raw = oc.oc_class if oc is not None else "\x00"
+                    oc_num = ord(oc_raw) if isinstance(oc_raw, str) and oc_raw else int(oc_raw)
+                    out.append(
+                        ObjectObs(
+                            y=yy,
+                            x=xx,
+                            char=chr(int(chars[yy, xx])),
+                            glyph=g,
+                            name=oname,
+                            oclass_name=OCLASS_NAMES.get(oc_num, "unknown"),
+                            is_corpse=False,
+                        )
+                    )
         return out
 
     @property
     def inventory(self) -> list[InvItem]:
         if self._inv_cache is not None:
             return self._inv_cache
-        inv_l = self._t[OBS_IDX["inv_letters"]]
-        inv_g = self._t[OBS_IDX["inv_glyphs"]]
-        inv_oc = self._t[OBS_IDX["inv_oclasses"]]
-        inv_s = self._t[OBS_IDX["inv_strs"]]
+        inv_strs = self._t[OBS_IDX["inv_strs"]]
+        inv_lets = self._t[OBS_IDX["inv_letters"]]
+        inv_oclasses = self._t[OBS_IDX["inv_oclasses"]]
+        inv_glyphs = self._t[OBS_IDX["inv_glyphs"]]
         items: list[InvItem] = []
-        for i in range(len(inv_l)):
-            lb = int(inv_l[i])
-            if lb == 0:
+        for i in range(len(inv_lets)):
+            let_i = int(inv_lets[i])
+            if let_i == 0:
                 continue
-            name = _decode_cstr(inv_s[i])
+            name = _decode_cstr(inv_strs[i])
+            if not name:
+                continue
+            oc_n = OCLASS_NAMES.get(int(inv_oclasses[i]), "unknown")
             low = name.lower()
-            oc_id = int(inv_oc[i])
-            oc_nm = OCLASS_NAMES.get(oc_id, "unknown")
-            g = int(inv_g[i])
-            is_corpse = "corpse" in low
             items.append(
                 InvItem(
-                    letter=chr(lb),
+                    letter=chr(let_i),
                     name=name,
-                    oclass_name=oc_nm,
-                    glyph=g,
-                    is_food=(oc_nm == "food"),
-                    is_corpse=is_corpse,
-                    is_weapon=(oc_nm == "weapon"),
-                    is_armor=(oc_nm == "armor"),
-                    is_potion=(oc_nm == "potion"),
-                    is_scroll=(oc_nm == "scroll"),
-                    is_wand=(oc_nm == "wand"),
-                    is_ring=(oc_nm == "ring"),
-                    is_tool=(oc_nm == "tool"),
-                    is_worn=("being worn" in low),
-                    is_wielded=("weapon in hand" in low),
-                    is_cursed=("cursed" in low and "uncursed" not in low),
-                    is_blessed=("blessed" in low),
+                    oclass_name=oc_n,
+                    glyph=int(inv_glyphs[i]),
+                    is_food=oc_n == "food",
+                    is_corpse="corpse" in low,
+                    is_weapon=oc_n == "weapon",
+                    is_armor=oc_n == "armor",
+                    is_potion=oc_n == "potion",
+                    is_scroll=oc_n == "scroll",
+                    is_wand=oc_n == "wand",
+                    is_ring=oc_n == "ring",
+                    is_tool=oc_n == "tool",
+                    is_worn=("(being worn)" in low) or ("(on left hand)" in low) or ("(on right hand)" in low),
+                    is_wielded=("(weapon in hand)" in low) or ("(in hand)" in low),
+                    is_cursed="cursed" in low and "uncursed" not in low,
+                    is_blessed="blessed" in low,
                 )
             )
         self._inv_cache = items
@@ -716,21 +753,19 @@ class Obs:
 
 
 class NetHackEnv:
-    """Thin, zero-heuristic NetHack 3.6.6 environment with exact byte recording & replay."""
+    """Direct, pure 1-to-1 NLE wrapper with EventDelta, clean death cutoff, and snapshot replay."""
 
     def __init__(self, *, role: str = "val-hum-law-fem", max_steps: int = 10_000) -> None:
-        self.role = str(role)
-        self.max_steps = max(1, int(max_steps))
+        self.role = role
+        self.max_steps = int(max_steps)
         opts = (
             "noautopickup",
             "color",
-            "time",
+            "lit_corridor",
             "showexp",
-            "showscore",
-            "nobones",
-            "nolegacy",
-            "nocmdassist",
-            "nosparkle",
+            "time",
+            "number_pad:0",
+            "hilite_pet",
             "runmode:teleport",
         )
         self.nh = nh.Nethack(
@@ -745,6 +780,11 @@ class NetHackEnv:
         self.step_offsets: list[int] = [0]
         self._last_tuple: tuple[Any, ...] | None = None
         self._last_turn = 0
+        self._last_hp = 0
+        self._last_pos = (0, 0)
+        self._last_dlevel = 1
+        self._last_dnum = 0
+        self._last_inv_n = 0
         self._last_msg = ""
         self._recent_msgs: deque[str] = deque(maxlen=12)
 
@@ -760,7 +800,6 @@ class NetHackEnv:
         self.nh.set_initial_seeds(s1, s2)
         tup = self.nh.reset()
         self.done = False
-        # Advance past startup welcome `--More--` (internal[3]) until in_moveloop (program_state[3])
         for _ in range(16):
             if bool(tup[OBS_IDX["program_state"]][3]):
                 break
@@ -774,36 +813,48 @@ class NetHackEnv:
         self.action_bytes = bytearray()
         self.step_offsets = [0]
         self._last_tuple = tup
-        self._last_turn = int(tup[OBS_IDX["blstats"]][BL_TIME])
+        bl = tup[OBS_IDX["blstats"]]
+        self._last_turn = int(bl[BL_TIME])
+        self._last_hp = int(bl[BL_HP])
+        self._last_pos = (int(bl[BL_Y]), int(bl[BL_X]))
+        self._last_dlevel = int(bl[BL_DLEVEL])
+        self._last_dnum = int(bl[BL_DNUM])
+        self._last_inv_n = int(np.count_nonzero(tup[OBS_IDX["inv_letters"]]))
         self._last_msg = _decode_cstr(tup[OBS_IDX["message"]])
         self._recent_msgs.clear()
         if self._last_msg:
             self._recent_msgs.append(self._last_msg)
-        bl = tup[OBS_IDX["blstats"]]
-        self.mem.update(
-            level_key=(int(bl[BL_DNUM]), int(bl[BL_DLEVEL])),
-            y=int(bl[BL_Y]),
-            x=int(bl[BL_X]),
+        under = self.mem.update(
+            level_key=(self._last_dnum, self._last_dlevel),
+            y=self._last_pos[0],
+            x=self._last_pos[1],
             chars=tup[OBS_IDX["chars"]],
             glyphs=tup[OBS_IDX["glyphs"]],
             turn_advanced=True,
         )
-        return Obs(tup, step_count=0, memory=self.mem, message_override=self._last_msg)
+        delta = EventDelta(new_msg=self._last_msg, prompt_type=_prompt_type_of(tup), prev_pos_terrain=under)
+        return Obs(tup, step_count=0, memory=self.mem, message_override=self._last_msg, delta=delta)
 
     def step(self, action: Any, *, auto_more: bool = True) -> tuple[Obs, bool, dict[str, Any]]:
         raw_bytes, act_name = encode_action(action)
         if self.done:
             assert self._last_tuple is not None
-            return Obs(self._last_tuple, step_count=self.step_count, memory=self.mem), True, {
-                "action_name": act_name,
-                "truncated": False,
-                "stalled_zero_turn": False,
-                "death_cause": "",
-            }
+            return (
+                Obs(self._last_tuple, step_count=self.step_count, memory=self.mem),
+                True,
+                {
+                    "action_name": act_name,
+                    "truncated": False,
+                    "stalled_zero_turn": False,
+                    "death_cause": "",
+                },
+            )
 
         msgs: list[str] = []
         tup = self._last_tuple
-        prev_turn = self._last_turn
+        prev_turn, prev_hp, prev_pos = self._last_turn, self._last_hp, self._last_pos
+        prev_dlevel, prev_dnum, prev_inv_n = self._last_dlevel, self._last_dnum, self._last_inv_n
+
         for b in raw_bytes:
             if self.done:
                 break
@@ -820,7 +871,11 @@ class NetHackEnv:
                 msgs.append(m)
             if m and (not self._recent_msgs or self._recent_msgs[-1] != m):
                 self._recent_msgs.append(m)
-            # Auto-dismiss --More-- (internal[3], NOT internal[2] text prompt!) on live steps only
+            # Clean game-over cutoff: stop immediately if hp<=0 and game entered post-death prompt
+            bl_mid = tup[OBS_IDX["blstats"]]
+            if not self.done and int(bl_mid[BL_HP]) <= 0 and _prompt_type_of(tup) == "gameover":
+                self.done = True
+                break
             if auto_more and not self.done and bool(tup[OBS_IDX["internal"]][3]):
                 self.action_bytes.append(int(Action.MORE))
                 try:
@@ -833,22 +888,42 @@ class NetHackEnv:
                     msgs.append(m2)
                 if m2 and (not self._recent_msgs or self._recent_msgs[-1] != m2):
                     self._recent_msgs.append(m2)
+                bl_m2 = tup[OBS_IDX["blstats"]]
+                if not self.done and int(bl_m2[BL_HP]) <= 0 and _prompt_type_of(tup) == "gameover":
+                    self.done = True
+                    break
 
         assert tup is not None
         self.step_count += 1
         self.step_offsets.append(len(self.action_bytes))
         self._last_tuple = tup
-        cur_turn = int(tup[OBS_IDX["blstats"]][BL_TIME])
+        bl = tup[OBS_IDX["blstats"]]
+        cur_turn = int(bl[BL_TIME])
+        cur_hp = int(bl[BL_HP])
+        cur_pos = (int(bl[BL_Y]), int(bl[BL_X]))
+        cur_dlevel = int(bl[BL_DLEVEL])
+        cur_dnum = int(bl[BL_DNUM])
+        cur_inv_n = int(np.count_nonzero(tup[OBS_IDX["inv_letters"]]))
         turn_adv = cur_turn > prev_turn
+
+        # Clean cutoff if HP hit <= 0 (no wasting 100 steps on tombstone prompts).
+        if not self.done and cur_hp <= 0:
+            self.done = True
+
         self._last_turn = cur_turn
+        self._last_hp = cur_hp
+        self._last_pos = cur_pos
+        self._last_dlevel = cur_dlevel
+        self._last_dnum = cur_dnum
+        self._last_inv_n = cur_inv_n
+
         joined_msg = " | ".join(msgs) if msgs else _decode_cstr(tup[OBS_IDX["message"]])
         self._last_msg = joined_msg
 
-        bl = tup[OBS_IDX["blstats"]]
-        self.mem.update(
-            level_key=(int(bl[BL_DNUM]), int(bl[BL_DLEVEL])),
-            y=int(bl[BL_Y]),
-            x=int(bl[BL_X]),
+        under = self.mem.update(
+            level_key=(cur_dnum, cur_dlevel),
+            y=cur_pos[0],
+            x=cur_pos[1],
             chars=tup[OBS_IDX["chars"]],
             glyphs=tup[OBS_IDX["glyphs"]],
             turn_advanced=turn_adv,
@@ -862,10 +937,21 @@ class NetHackEnv:
         death_cause = ""
         if self.done and not truncated and not stalled:
             death_cause = _extract_death_cause(
-                [joined_msg, *reversed(self._recent_msgs)], hp=int(bl[BL_HP])
+                [joined_msg, *reversed(self._recent_msgs)], hp=cur_hp
             )
 
-        obs = Obs(tup, step_count=self.step_count, memory=self.mem, message_override=joined_msg)
+        delta = EventDelta(
+            turn_delta=cur_turn - prev_turn,
+            pos_delta=(cur_pos[0] - prev_pos[0], cur_pos[1] - prev_pos[1]),
+            hp_delta=cur_hp - prev_hp,
+            dlevel_delta=cur_dlevel - prev_dlevel,
+            dnum_delta=cur_dnum - prev_dnum,
+            inv_delta=cur_inv_n - prev_inv_n,
+            new_msg=joined_msg,
+            prompt_type=_prompt_type_of(tup),
+            prev_pos_terrain=under,
+        )
+        obs = Obs(tup, step_count=self.step_count, memory=self.mem, message_override=joined_msg, delta=delta)
         return obs, self.done, {
             "action_name": act_name,
             "action_bytes_label": format_action_bytes(raw_bytes),

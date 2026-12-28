@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -40,6 +41,7 @@ class UsageStats:
     reasoning_tokens: int = 0
     cost_usd: float = 0.0
     by_role: dict[str, dict[str, Any]] = field(default_factory=dict)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def add(
         self,
@@ -51,22 +53,23 @@ class UsageStats:
         reasoning: int,
         cost: float,
     ) -> None:
-        self.calls += 1
-        self.prompt_tokens += prompt
-        self.cached_tokens += cached
-        self.completion_tokens += completion
-        self.reasoning_tokens += reasoning
-        self.cost_usd += cost
-        b = self.by_role.setdefault(
-            role,
-            {"calls": 0, "prompt": 0, "cached": 0, "completion": 0, "reasoning": 0, "cost": 0.0},
-        )
-        b["calls"] += 1
-        b["prompt"] += prompt
-        b["cached"] += cached
-        b["completion"] += completion
-        b["reasoning"] += reasoning
-        b["cost"] += cost
+        with self._lock:
+            self.calls += 1
+            self.prompt_tokens += prompt
+            self.cached_tokens += cached
+            self.completion_tokens += completion
+            self.reasoning_tokens += reasoning
+            self.cost_usd += cost
+            b = self.by_role.setdefault(
+                role,
+                {"calls": 0, "prompt": 0, "cached": 0, "completion": 0, "reasoning": 0, "cost": 0.0},
+            )
+            b["calls"] += 1
+            b["prompt"] += prompt
+            b["cached"] += cached
+            b["completion"] += completion
+            b["reasoning"] += reasoning
+            b["cost"] += cost
 
     def to_dict(self) -> dict[str, Any]:
         return {

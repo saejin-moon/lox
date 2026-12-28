@@ -1,4 +1,4 @@
-"""AST sandbox, isolated Ruff lint, policy compiler, and 200-step NLE smoke check."""
+"""AST sandbox, isolated Ruff lint, Option/PARAMS compiler, and 200-step NLE smoke check."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import enum
 import functools
 import heapq
 import itertools
+import json
 import math
 import operator
 import random
@@ -18,6 +19,7 @@ import re
 import subprocess
 import sys
 import traceback
+import types
 import typing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +29,13 @@ import numpy as np
 
 from ox.actions import DIR_DELTAS, Action, extcmd, key, seq
 from ox.env import NetHackEnv, bfs_distances, path_step
+from ox.options import (
+    LegacyPolicyAdapter,
+    OptionScheduler,
+    ParamSpec,
+    parse_param_specs,
+    resolve_params,
+)
 from ox.types import PolicyBundle, count_sloc
 
 _NUMPY_DENIED_ATTRS: frozenset[str] = frozenset(
@@ -49,9 +58,7 @@ _NUMPY_DENIED_ATTRS: frozenset[str] = frozenset(
 
 
 def make_safe_numpy() -> Any:
-    """Read-only compute-only proxy over numpy with all filesystem I/O removed."""
-    import types
-
+    """Compute-only proxy over numpy with all filesystem I/O removed."""
     attrs = {
         k: getattr(np, k)
         for k in dir(np)
@@ -164,20 +171,50 @@ FORBIDDEN_ATTRS: frozenset[str] = frozenset(
 )
 
 STARTER_POLICY = """\
-\"\"\"Clean zero-heuristic starter policy for OX.\"\"\"
+\"\"\"Clean zero-heuristic Option/PARAMS starter policy for OX v2.\"\"\"
 
 from ox.actions import Action
 
+# Declarative numeric parameters tuned automatically by the 0-token Tuner.
+PARAMS = {}
 
-class Policy:
-    def step(self, obs):
+
+class PromptOption:
+    name = "prompt"
+
+    def can_run(self, obs, mem):
+        return bool(
+            obs.waiting_for_space
+            or obs.in_menu
+            or obs.in_text_prompt
+            or obs.in_getobj_prompt
+            or obs.in_getdir_prompt
+            or obs.in_yn_prompt
+        )
+
+    def score(self, obs, mem):
+        return 100.0
+
+    def step(self, obs, mem):
         if obs.waiting_for_space:
             return Action.MORE
-        if obs.in_menu or obs.in_text_prompt or obs.in_getobj_prompt or obs.in_getdir_prompt:
-            return Action.ESC
-        if obs.in_yn_prompt:
-            return Action.ESC
+        return Action.ESC
+
+
+class WaitOption:
+    name = "wait"
+
+    def can_run(self, obs, mem):
+        return True
+
+    def score(self, obs, mem):
+        return 0.0
+
+    def step(self, obs, mem):
         return Action.WAIT
+
+
+OPTIONS = [PromptOption(), WaitOption()]
 """
 
 
@@ -199,6 +236,13 @@ def _check_ast(src: str, filename: str, skill_names: set[str]) -> list[str]:
     except SyntaxError as exc:
         return [f"SyntaxError in {filename}:{exc.lineno}: {exc.msg}"]
 
+    prefixes = {
+        ".".join(s.split(".")[:i])
+        for s in skill_names
+        for i in range(1, len(s.split(".")))
+    }
+    top_names = {s.split(".", 1)[0] for s in skill_names}
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for al in node.names:
@@ -214,15 +258,9 @@ def _check_ast(src: str, filename: str, skill_names: set[str]) -> list[str]:
             if root in ("ox", "skills"):
                 if root == "skills" and mod.startswith("skills."):
                     sub = mod[len("skills.") :]
-                    prefixes = {
-                        ".".join(s.split(".")[:i])
-                        for s in skill_names
-                        for i in range(1, len(s.split(".")))
-                    }
                     if sub not in skill_names and sub not in prefixes:
                         errs.append(f"{filename}:{node.lineno}: missing skill module `{mod}`")
                 elif root == "skills" and mod == "skills":
-                    top_names = {s.split(".", 1)[0] for s in skill_names}
                     for al in node.names:
                         if al.name != "*" and al.name not in top_names:
                             errs.append(f"{filename}:{node.lineno}: missing skill module `skills.{al.name}`")
@@ -247,9 +285,7 @@ def _check_ast(src: str, filename: str, skill_names: set[str]) -> list[str]:
                     )
                 )
             ):
-                errs.append(
-                    f"{filename}:{node.lineno}: silent `except Exception: pass` is forbidden"
-                )
+                errs.append(f"{filename}:{node.lineno}: silent `except Exception: pass` is forbidden")
     return errs
 
 
@@ -293,7 +329,18 @@ def load_bundle_from_dir(ws_dir: Path) -> PolicyBundle:
                 continue
             rel = p.relative_to(sk_dir).as_posix()[:-3].replace("/", ".")
             skills[rel] = p.read_text(encoding="utf-8")
-    return PolicyBundle(policy_code=pol_code, skills=skills)
+    params: dict[str, float | int] = {}
+    p_path = ws_dir / "params.json"
+    if p_path.is_file():
+        try:
+            raw = json.loads(p_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        params[str(k)] = v
+        except json.JSONDecodeError:
+            pass
+    return PolicyBundle(policy_code=pol_code, skills=skills, params=params)
 
 
 def materialize_bundle(bundle: PolicyBundle, ws_dir: Path) -> None:
@@ -314,6 +361,11 @@ def materialize_bundle(bundle: PolicyBundle, ws_dir: Path) -> None:
             dst = sk_dir / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_text(src, encoding="utf-8")
+    p_path = ws_dir / "params.json"
+    if bundle.params:
+        p_path.write_text(json.dumps(bundle.params, sort_keys=True, indent=2), encoding="utf-8")
+    elif p_path.is_file():
+        p_path.unlink()
 
 
 def _make_builtins(
@@ -322,7 +374,6 @@ def _make_builtins(
     skills_pkg: Any,
 ) -> dict[str, Any]:
     import builtins as _builtins
-    import types
 
     ox_actions = types.SimpleNamespace(
         Action=Action,
@@ -375,18 +426,15 @@ def _make_builtins(
     return ns
 
 
-def compile_policy(bundle: PolicyBundle) -> Any:
-    """Compiles `bundle` inside the OX sandbox and returns a fresh `Policy` instance."""
-    import types
-
+def compile_bundle(bundle: PolicyBundle) -> tuple[OptionScheduler | LegacyPolicyAdapter, dict[str, ParamSpec], dict[str, float | int]]:
+    """Compiles `bundle` inside the OX sandbox and returns `(runner, param_specs, resolved_params)`."""
     skill_modules: dict[str, Any] = {}
     skill_packages: dict[str, Any] = {}
     skills_pkg = types.ModuleType("skills")
     skills_pkg.__path__ = []  # type: ignore[attr-defined]
     safe_builtins = _make_builtins(skill_modules, skill_packages, skills_pkg)
 
-    def _register_skill(clean: str, mod: Any) -> None:
-        skill_modules[clean] = mod
+    def _ensure_parents(clean: str) -> Any:
         parts = clean.split(".")
         parent: Any = skills_pkg
         for i in range(len(parts) - 1):
@@ -398,24 +446,12 @@ def compile_policy(bundle: PolicyBundle) -> Any:
                 skill_packages[pkg_key] = pkg
                 setattr(parent, parts[i], pkg)
             parent = pkg
-        setattr(parent, parts[-1], mod)
+        return parent
 
-    # Pre-create namespace packages so `from skills.pkg import mod` resolves cleanly.
     for mod_key in (bundle.skills or {}):
         clean = mod_key.removeprefix("skills/").removesuffix(".py").replace("/", ".")
-        parts = clean.split(".")
-        parent: Any = skills_pkg
-        for i in range(len(parts) - 1):
-            pkg_key = ".".join(parts[: i + 1])
-            pkg = skill_packages.get(pkg_key)
-            if pkg is None:
-                pkg = types.ModuleType(f"skills.{pkg_key}")
-                pkg.__path__ = []  # type: ignore[attr-defined]
-                skill_packages[pkg_key] = pkg
-                setattr(parent, parts[i], pkg)
-            parent = pkg
+        _ensure_parents(clean)
 
-    # Multi-pass load so skill dependencies resolve regardless of dict order.
     pending = dict(bundle.skills or {})
     last_err: Exception | None = None
     for _ in range(max(1, len(pending) + 1)):
@@ -428,7 +464,9 @@ def compile_policy(bundle: PolicyBundle) -> Any:
             mod.__dict__["__builtins__"] = safe_builtins
             try:
                 exec(compile(pending[mod_key], f"skills/{clean}.py", "exec"), mod.__dict__)
-                _register_skill(clean, mod)
+                skill_modules[clean] = mod
+                parent = _ensure_parents(clean)
+                setattr(parent, clean.split(".")[-1], mod)
                 del pending[mod_key]
                 progressed = True
             except ImportError as exc:
@@ -440,10 +478,36 @@ def compile_policy(bundle: PolicyBundle) -> Any:
 
     pol_ns: dict[str, Any] = {"__builtins__": safe_builtins, "__name__": "policy"}
     exec(compile(bundle.policy_code, "policy.py", "exec"), pol_ns)
+
+    param_specs = parse_param_specs(pol_ns.get("PARAMS"))
+    # Merge module-level PARAMS declared inside skills/*.py too (policy.py wins on collisions).
+    for mod in skill_modules.values():
+        sk_specs = parse_param_specs(getattr(mod, "PARAMS", None))
+        for k, sp in sk_specs.items():
+            param_specs.setdefault(k, sp)
+    resolved = resolve_params(param_specs, bundle.params)
+
+    raw_opts = pol_ns.get("OPTIONS")
+    if isinstance(raw_opts, (list, tuple)) and raw_opts:
+        return OptionScheduler(list(raw_opts), params=resolved), param_specs, resolved
+
     cls = pol_ns.get("Policy")
-    if cls is None:
-        raise ValueError("policy.py must define `class Policy` with `step(self, obs)`.")
-    return cls()
+    if cls is not None:
+        return LegacyPolicyAdapter(cls(), params=resolved), param_specs, resolved
+
+    raise ValueError("policy.py must define `OPTIONS = [...]` (preferred) or `class Policy` with `step(self, obs)`.")
+
+
+def extract_param_specs(bundle: PolicyBundle) -> dict[str, ParamSpec]:
+    """Extracts declared `PARAMS` schema safely without failing if runtime state is missing."""
+    _runner, specs, _resolved = compile_bundle(bundle)
+    return specs
+
+
+def compile_policy(bundle: PolicyBundle) -> OptionScheduler | LegacyPolicyAdapter:
+    """Convenience wrapper returning the executable scheduler/adapter."""
+    runner, _specs, _resolved = compile_bundle(bundle)
+    return runner
 
 
 def validate_workspace(
@@ -451,11 +515,11 @@ def validate_workspace(
     *,
     smoke_seed: int = 1,
     smoke_steps: int = 200,
-    max_file_sloc: int = 300,
+    max_file_sloc: int = 220,
     role: str = "val-hum-law-fem",
     run_smoke: bool = True,
 ) -> ValidationResult:
-    """Mechanical validation: AST sandbox + isolated ruff + SLOC cap + live NLE smoke check."""
+    """Mechanical validation: AST sandbox + isolated ruff + per-Option SLOC cap + live NLE smoke check."""
     bundle = load_bundle_from_dir(ws_dir)
     if not bundle.policy_code.strip():
         return ValidationResult(ok=False, errors=["policy.py is missing or empty."])
@@ -469,15 +533,14 @@ def validate_workspace(
     for k, src in sorted(bundle.skills.items()):
         errors.extend(_check_ast(src, f"skills/{k}.py", skill_names))
 
-    # Per-file SLOC cap once workspace exceeds max_file_sloc
-    if bundle.total_sloc > max_file_sloc:
+    if bundle.total_sloc > 300:
         pol_s = count_sloc(bundle.policy_code)
         if pol_s > max_file_sloc:
-            errors.append(f"policy.py has {pol_s} SLOC (cap {max_file_sloc}). Split into skills/*.py.")
+            errors.append(f"policy.py has {pol_s} SLOC (cap {max_file_sloc}). Split into skills/*.py Options.")
         for k, src in sorted(bundle.skills.items()):
             ks = count_sloc(src)
             if ks > max_file_sloc:
-                errors.append(f"skills/{k}.py has {ks} SLOC (cap {max_file_sloc}). Split into smaller modules.")
+                errors.append(f"skills/{k}.py has {ks} SLOC (cap {max_file_sloc}). Split into smaller Options.")
 
     if errors:
         return ValidationResult(ok=False, errors=errors)
@@ -490,7 +553,7 @@ def validate_workspace(
         return ValidationResult(ok=True)
 
     try:
-        pol = compile_policy(bundle)
+        runner = compile_policy(bundle)
     except Exception as exc:
         tb = traceback.format_exc(limit=3).strip().splitlines()[-1]
         return ValidationResult(ok=False, errors=[f"Compile error: {type(exc).__name__}: {exc} ({tb})"])
@@ -499,7 +562,7 @@ def validate_workspace(
     try:
         obs = env.reset(seed=int(smoke_seed))
         for _ in range(int(smoke_steps)):
-            act = pol.step(obs)
+            act = runner.step(obs)
             obs, done, _info = env.step(act)
             if done:
                 break
