@@ -173,6 +173,13 @@ def test_sql_guard_store_and_witness_knowledge(tmp_path: Path) -> None:
     ok_good, _ = store.record_fact(text="dnum=2 spawns stronger foes", evidence_run_id="r1", evidence_step=100, created_gen=1)
     assert ok_good is True
     assert "dnum=2 spawns stronger foes" in store.render_knowledge_md()
+    # Snapshot IDs are also accepted as witnesses
+    from ox.types import SnapshotRecord
+    store.save_snapshots([
+        SnapshotRecord("sn_test1", "abc", 1, 1, 20, 0, 1, 1.0, 0.5, 2, "low_hp")
+    ])
+    ok_snap, _ = store.record_fact(text="Corpse under player is hidden by @", evidence_run_id="sn_test1", evidence_step=20, created_gen=1)
+    assert ok_snap is True
 
 
 def test_diagnoser_hazard_option_attrib_and_autodiff() -> None:
@@ -286,6 +293,23 @@ def test_live_nle_v2_event_delta_snapshot_repl_and_pool(tmp_path: Path) -> None:
     runner, specs, resolved = compile_bundle(nested_b)
     assert specs["k"].is_int is True and resolved["k"] == 4
     assert runner.params["k"] == 4
+
+    # Pre-warmed NumPy internals allow str(arr) inside sandbox without ImportError
+    np_str_b = PolicyBundle(
+        policy_code=(
+            "import numpy as np\n"
+            "from ox.actions import Action\n"
+            "class OptStr:\n"
+            "    name = 's'\n"
+            "    def can_run(self, o, m): return True\n"
+            "    def score(self, o, m): return 1.0\n"
+            "    def step(self, o, m):\n"
+            "        _ = str(np.zeros((2, 2)))\n"
+            "        return Action.WAIT\n"
+            "OPTIONS = [OptStr()]\n"
+        )
+    )
+    assert compile_policy(np_str_b).step(type("O", (), {"mem": None})()) == Action.WAIT
 
     # Live Valkyrie EventDelta, terrain_under_player, death_cause, and E- replay
     env = NetHackEnv(max_steps=40)

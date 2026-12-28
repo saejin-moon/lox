@@ -225,14 +225,16 @@ def run_adaptive_gate(
         )
 
     if wins == 0 and losses == 0:
+        # Tighter alpha on tie-break metrics to avoid random-walk churn across repeated Tuner passes.
+        tie_alpha = min(float(alpha), 0.05)
         for tie_metric in ("dungeons_seen", "score", "xp_level"):
             tw, tl, tt, td = _stats_for_pairs(cand_eps, inc_eps, metric=tie_metric)
             t_md, t_st, t_pv = _one_sided_t_p(td)
-            if t_md > 0.0 and t_pv <= float(alpha):
+            if t_md > 0.0 and t_pv <= tie_alpha:
                 return GateVerdict(
                     True, "PROMOTE", len(cand_eps), tw, tl, tt,
                     t_md, t_st, t_pv, cand_vec, inc_vec, cand_desc,
-                    f"confirm({tie_metric}) n={len(cand_eps)} d={t_md:+.3f} t={t_st:.2f} p={t_pv:.4f} (depth tied, alpha={alpha:.2f})",
+                    f"confirm({tie_metric}) n={len(cand_eps)} d={t_md:+.3f} t={t_st:.2f} p={t_pv:.4f} (depth tied, alpha={tie_alpha:.2f})",
                     cand_eps, inc_eps, metric=tie_metric,
                 )
 

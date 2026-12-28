@@ -435,15 +435,23 @@ class OxStore:
         evidence_step: int,
         created_gen: int,
     ) -> tuple[bool, str]:
-        """Witness-gated persistent fact recorder: verifies `evidence_run_id` exists in DuckDB."""
+        """Witness-gated persistent fact recorder: accepts a valid `run_id` OR `snap_id`."""
         clean = " ".join(str(text or "").strip().split())
         if not clean or len(clean) < 8:
             return False, "Error: fact text must be at least 8 characters."
         run = self.get_run(evidence_run_id)
-        if run is None:
-            return False, f"Error: witness run `{evidence_run_id}` not found in `runs`."
-        if evidence_step < 0 or evidence_step > max(0, run.steps):
-            return False, f"Error: evidence_step={evidence_step} out of bounds [0, {run.steps}]."
+        if run is not None:
+            if evidence_step < 0 or evidence_step > max(0, run.steps):
+                return False, f"Error: evidence_step={evidence_step} out of bounds [0, {run.steps}]."
+        else:
+            snap = self.get_snapshot(evidence_run_id)
+            if snap is None:
+                return (
+                    False,
+                    f"Error: witness `{evidence_run_id}` not found in `runs` or `snapshots`.",
+                )
+            if evidence_step < 0:
+                return False, f"Error: evidence_step={evidence_step} must be >= 0."
         fid = hashlib.blake2b(clean.lower().encode("utf-8"), digest_size=6).hexdigest()
         with self._lock:
             con = self.connect(read_only=False)

@@ -69,6 +69,12 @@ def make_safe_numpy() -> Any:
 
 _SAFE_NP = make_safe_numpy()
 
+# Pre-warm NumPy's lazy internal imports (arrayprint, etc.) outside the sandbox
+# so policy code calling str(arr), repr(arr), or ndarray ops never hits _safe_import.
+_ = str(np.zeros((1, 1), dtype=np.int32))
+_ = repr(np.zeros((1, 1), dtype=bool))
+_ = np.argwhere(np.ones((1, 1), dtype=bool))
+
 
 def _safe_getattr(obj: Any, name: str, *default: Any) -> Any:
     if isinstance(name, str) and name.startswith("__") and name.endswith("__"):

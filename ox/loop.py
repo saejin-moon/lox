@@ -86,7 +86,7 @@ class OxConfig:
     alpha: float = 0.10
     fan_out: int = 3
     architect_turns: int = 2
-    builder_turns: int = 6
+    builder_turns: int = 10
     tune_evals: int = 12
     tune_interval: int = 1
     distill_interval: int = 6
@@ -309,8 +309,16 @@ class OxEngine:
             seen_calls: set[tuple[str, str]] = set()
             notes = ""
             turns = 0
-            for turn in range(max(1, int(self.cfg.builder_turns))):
+            max_turns = max(1, int(self.cfg.builder_turns))
+            for turn in range(max_turns):
                 turns += 1
+                if turn == max_turns - 1 and turn > 0:
+                    msgs.append(
+                        {
+                            "role": "user",
+                            "content": "Final turn: call `validate_workspace` now and fix/finalize your edit, then summarize.",
+                        }
+                    )
                 try:
                     resp = self.builder_llm(msgs, IMPLEMENTER_TOOLS, f"impl_b{branch_idx}")
                 except ReasoningOverflowError as exc:
@@ -512,7 +520,7 @@ class OxEngine:
                     self.archive.trunk.bundle,
                     self.pool,
                     seed_start=_gate_seed_start(gen_idx, offset=50_000),
-                    mode="PATCH",
+                    mode="TUNE",
                     screen_n=self.cfg.screen_n,
                     confirm_n=self.cfg.confirm_n,
                     alpha=self.cfg.alpha,
