@@ -342,6 +342,7 @@ class OxEngine:
         best_bundle: PolicyBundle | None = None
         best_vec: VectorScore | None = None
         best_rank: tuple[int, float, float, float] = (-1, -1e9, -1e9, -1e9)
+        seen_hashes: set[str] = {parent.policy_hash}
         ledger: list[str] = []
         tot_turns = 0
         last_notes = ""
@@ -359,7 +360,8 @@ class OxEngine:
                 plan=effective_plan, it=it, tools=tools, episodes=cur_eps, ledger=ledger
             )
             tot_turns += turns_i
-            last_notes = notes_i
+            if notes_i.strip():
+                last_notes = notes_i
 
             v_res = validate_workspace(self.ws_dir, role=self.cfg.role, smoke_steps=self.cfg.smoke_steps)
             if not v_res.ok:
@@ -370,6 +372,14 @@ class OxEngine:
             if cand_bundle.policy_hash == parent.policy_hash:
                 ledger.append(f"iter {it}: unchanged from parent")
                 break
+            if cand_bundle.policy_hash in seen_hashes:
+                ledger.append(
+                    f"iter {it}: unchanged (matches already-evaluated `{cand_bundle.policy_hash[:8]}`); skipping duplicate eval"
+                )
+                if notes_i.startswith("ReasoningOverflowError"):
+                    break
+                continue
+            seen_hashes.add(cand_bundle.policy_hash)
 
             cand_eps = self.pool.evaluate(
                 cand_bundle, dev_seeds, cohort_id=f"dev_g{gen_idx}_it{it}", store_replay=True

@@ -84,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         PolicyBundle(policy_code=STARTER_POLICY),
         load_existing=not bool(args.fresh),
     )
-    usage = UsageStats()
+    usage = UsageStats() if bool(args.fresh) else UsageStats.from_dict(store.load_last_usage())
     builder_cfg = ModelConfig(
         provider=str(args.provider),
         model=str(args.model),

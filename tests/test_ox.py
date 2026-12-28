@@ -772,3 +772,171 @@ def test_bootstrap_tiebreaker_death_cause_and_architect_last_turn(tmp_path: Path
     res = eng.run_generation(1)
     assert res.gen_idx == 1
     assert seen_turn_tools[-1] == ["submit_plan"]
+
+
+def test_ox_kink_fixes_batch2(tmp_path: Path) -> None:
+    from ox.env import _extract_death_cause
+    from ox.llm import UsageStats
+
+    # 1. Inventory-letter seq labels do not misname 'd'/'f' as DROP/FIRE
+    b_ed, nm_ed = encode_action(seq(Action.EAT, "d"))
+    assert b_ed == b"ed" and nm_ed == "seq(EAT,d)"
+    b_ef, nm_ef = encode_action(seq(Action.EAT, "f"))
+    assert b_ef == b"ef" and nm_ef == "seq(EAT,f)"
+    b_on, nm_on = encode_action(seq(Action.OPEN, (-1, 0)))
+    assert b_on == b"ok" and nm_on == "seq(OPEN,N)"
+
+    # 2. Death cause ignores 'you died? [ynq] (n)' and enriches bare 'you die' with killer hint
+    assert _extract_death_cause(["Wait - you died? [ynq] (n)"], hp=0) == "died"
+    c_bug = _extract_death_cause(
+        [
+            "You die... | Do you want your possessions identified? [ynq] (n)",
+            "You get zapped!  The grid bug bites!",
+        ],
+        hp=0,
+    )
+    assert c_bug == "you die (the grid bug bites)"
+
+    # 3. Archive prunes stale low-depth leanest niche on trunk promotion
+    store = OxStore(str(tmp_path / "prune.duckdb"))
+    small_b = PolicyBundle(policy_code=STARTER_POLICY)
+    big_b = PolicyBundle(policy_code=STARTER_POLICY + "\n" + "\n".join(f"V{i} = {i}" for i in range(20)))
+    arch = ParetoArchive(store, small_b)
+    arch.maybe_insert_niches(
+        small_b,
+        VectorScore(1.0, 1.0, 10.0, 1.0, 1.0, 0.0, 0.0, small_b.total_sloc, 48),
+        generation=1,
+    )
+    assert arch.slots["leanest"].policy_hash == small_b.policy_hash
+    arch.promote_trunk(
+        big_b,
+        VectorScore(2.0, 3.0, 200.0, 3.0, 1.1, 0.0, 0.0, big_b.total_sloc, 192),
+        generation=2,
+        mode="PATCH",
+    )
+    assert arch.slots["leanest"].policy_hash == big_b.policy_hash
+
+    # 4. UsageStats roundtrips cleanly through OxStore.load_last_usage
+    u = UsageStats()
+    u.add("architect", prompt=100, cached=50, completion=20, reasoning=10, cost=0.0123)
+    store.save_generation(
+        gen_idx=1,
+        mode="PATCH",
+        parent_slot="trunk",
+        parent_hash=big_b.policy_hash,
+        target_module="",
+        brief="b",
+        builder_turns=1,
+        builder_notes="n",
+        promoted=False,
+        promoted_slot="",
+        gate={},
+        vector={},
+        usage=u.to_dict(),
+        bench_depth=None,
+        bench_p90=None,
+    )
+    u2 = UsageStats.from_dict(store.load_last_usage())
+    assert u2.calls == 1 and u2.prompt_tokens == 100 and abs(u2.cost_usd - 0.0123) < 1e-6
+
+    # 5. OxEngine skips duplicate dev eval when it2 makes no changes & preserves it1 notes
+    eval_calls: list[str] = []
+    cand_b = PolicyBundle(policy_code=STARTER_POLICY + "\n# CAND_1\n")
+
+    class _CountingPool:
+        def evaluate(
+            self,
+            bundle: PolicyBundle,
+            seeds: list[int],
+            *,
+            cohort_id: str,
+            store_replay: bool = False,
+            max_steps: int | None = None,
+        ) -> list[EpisodeRecord]:
+            _ = (store_replay, max_steps)
+            if cohort_id.startswith("dev_"):
+                eval_calls.append(cohort_id)
+            d = 2.0 if "CAND_1" in bundle.policy_code else 1.0
+            return [
+                EpisodeRecord(
+                    run_id=f"{cohort_id}_{s}",
+                    policy_hash=bundle.policy_hash,
+                    seed=s,
+                    depth=d,
+                    score=d * 50.0,
+                    xp_level=2 if d > 1 else 1,
+                    dungeons_seen=1,
+                    steps=50,
+                    turns=45,
+                    terminal_reason="death",
+                )
+                for s in seeds
+            ]
+
+    b_turn = {"n": 0}
+
+    def _dup_builder(msgs: Any, tools: Any, role: str) -> dict[str, Any]:
+        _ = (msgs, tools, role)
+        b_turn["n"] += 1
+        if b_turn["n"] == 1:
+            return {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "w1",
+                        "type": "function",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps({"path": "policy.py", "content": cand_b.policy_code}),
+                        },
+                    }
+                ],
+            }
+        if b_turn["n"] == 2:
+            return {"role": "assistant", "content": "Applied CAND_1."}
+        return {"role": "assistant", "content": ""}
+
+    dup_store = OxStore(str(tmp_path / "dup.duckdb"))
+    dup_arch = ParetoArchive(dup_store, small_b)
+    dup_cfg = OxConfig(
+        workspace_dir=str(tmp_path / "dup_ws"),
+        db_path=str(tmp_path / "dup.duckdb"),
+        dev_seeds_n=4,
+        screen_n=4,
+        confirm_n=8,
+        bench_seeds_n=4,
+        architect_turns=1,
+        builder_iters=3,
+        builder_turns=2,
+        smoke_steps=10,
+    )
+    dup_eng = OxEngine(
+        cfg=dup_cfg,
+        store=dup_store,
+        archive=dup_arch,
+        pool=_CountingPool(),  # type: ignore[arg-type]
+        architect_llm=lambda m, t, r: {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "sp",
+                    "type": "function",
+                    "function": {
+                        "name": "submit_plan",
+                        "arguments": json.dumps(
+                            {"mode": "PATCH", "parent_slot": "trunk", "target_module": "", "brief": "Test"}
+                        ),
+                    },
+                }
+            ],
+        },
+        builder_llm=_dup_builder,
+    )
+    dup_eng.run_generation(1)
+    assert eval_calls == ["dev_g1_it1"]
+    con = dup_store.connect(read_only=True)
+    try:
+        notes = con.execute("SELECT builder_notes FROM generations WHERE gen_idx=1").fetchone()
+    finally:
+        con.close()
+    assert notes is not None and "Applied CAND_1." in str(notes[0])

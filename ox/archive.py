@@ -106,6 +106,13 @@ class ParetoArchive:
     def _persist(self) -> None:
         con = self.store.connect(read_only=False)
         try:
+            keep = list(self.slots.keys())
+            if keep:
+                placeholders = ",".join("?" for _ in keep)
+                con.execute(
+                    f"DELETE FROM archive WHERE slot_key NOT IN ({placeholders})",
+                    keep,
+                )
             rows = [
                 (
                     entry.slot_key,
@@ -152,6 +159,18 @@ class ParetoArchive:
             self.promotions_since_distill = 0
         else:
             self.promotions_since_distill += 1
+        # Prune stale non-trunk niches that fell below their quality floor vs new trunk.
+        trunk_d = max(1.0, float(vec.mean_depth))
+        if (
+            "broadest" in self.slots
+            and self.slots["broadest"].vector.mean_depth < 0.75 * trunk_d
+        ):
+            del self.slots["broadest"]
+        if (
+            "leanest" in self.slots
+            and self.slots["leanest"].vector.mean_depth < 0.85 * trunk_d
+        ):
+            del self.slots["leanest"]
         inserted = self.maybe_insert_niches(bundle, vec, generation=generation, persist=False)
         self._persist()
         return inserted

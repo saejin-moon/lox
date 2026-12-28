@@ -220,7 +220,17 @@ def encode_action(action: Any) -> tuple[bytes, str]:
     if len(raw) == 1:
         b = raw[0]
         return raw, ACTION_NAME_BY_BYTE.get(b, f"KEY({chr(b) if 32 <= b <= 126 else b})")
-    names = [ACTION_NAME_BY_BYTE.get(b, chr(b) if 32 <= b <= 126 else hex(b)) for b in raw[:4]]
+    # Verbs whose 2nd byte is an inventory item letter (not a direction/action key)
+    _INV_LETTER_VERBS = {
+        ord("e"), ord("q"), ord("r"), ord("W"), ord("w"), ord("T"),
+        ord("a"), ord("P"), ord("R"), ord("d"), ord("t"), ord("z"), ord("f"),
+    }
+    head = ACTION_NAME_BY_BYTE.get(raw[0], chr(raw[0]) if 32 <= raw[0] <= 126 else hex(raw[0]))
+    if len(raw) == 2 and raw[0] in _INV_LETTER_VERBS and 32 <= raw[1] <= 126:
+        return raw, f"seq({head},{chr(raw[1])})"
+    names = [head] + [
+        ACTION_NAME_BY_BYTE.get(b, chr(b) if 32 <= b <= 126 else hex(b)) for b in raw[1:4]
+    ]
     return raw, f"seq({','.join(names)})"
 
 

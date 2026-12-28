@@ -79,6 +79,26 @@ class UsageStats:
             "by_role": self.by_role,
         }
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> UsageStats:
+        if not isinstance(data, dict) or not data:
+            return cls()
+        def _int(k: str) -> int:
+            v = data.get(k)
+            return 0 if v is None else int(v)
+        c_raw = data.get("cost_usd")
+        by_role_raw = data.get("by_role")
+        by_role = dict(by_role_raw) if isinstance(by_role_raw, dict) else {}
+        return cls(
+            calls=_int("calls"),
+            prompt_tokens=_int("prompt_tokens"),
+            cached_tokens=_int("cached_tokens"),
+            completion_tokens=_int("completion_tokens"),
+            reasoning_tokens=_int("reasoning_tokens"),
+            cost_usd=0.0 if c_raw is None else float(c_raw),
+            by_role=by_role,
+        )
+
 
 def resolve_endpoint(provider: str, base_url: str | None) -> str:
     if base_url:

@@ -400,3 +400,18 @@ class OxStore:
             return int(row[0]) + 1 if (row is not None and row[0] is not None) else 1
         finally:
             con.close()
+
+    def load_last_usage(self) -> dict[str, Any]:
+        if not os.path.exists(self.db_path):
+            return {}
+        con = self.connect(read_only=True)
+        try:
+            row = con.execute(
+                "SELECT usage_json FROM generations ORDER BY gen_idx DESC LIMIT 1"
+            ).fetchone()
+            if row is None or not row[0]:
+                return {}
+            parsed = json.loads(str(row[0]))
+            return parsed if isinstance(parsed, dict) else {}
+        finally:
+            con.close()

@@ -70,9 +70,9 @@ _STAIR_DOWN_CHAR = ord(">")
 _STAIR_UP_CHAR = ord("<")
 
 _DEATH_RE = re.compile(
-    r"(killed by [^.,!|]+|died of [^.,!|]+|you die from [^.,!|]+|poisoned by [^.,!|]+|"
-    r"starved|starvation|petrified by [^.,!|]+|turned to stone[^.,!|]*|"
-    r"chok(?:ed|e) on [^.,!|]+|drowned[^.,!|]*|fell [^.,!|]+|you die[^.,!|]*)",
+    r"(killed by [^.,!|?]+|died of [^.,!|?]+|you die from [^.,!|?]+|poisoned by [^.,!|?]+|"
+    r"starved|starvation|petrified by [^.,!|?]+|turned to stone[^.,!|?]*|"
+    r"chok(?:ed|e) on [^.,!|?]+|drowned[^.,!|?]*|fell [^.,!|?]+|you die(?!d\?)[^.,!|?]*)",
     re.IGNORECASE,
 )
 
@@ -80,7 +80,53 @@ _DEATH_RE = re.compile(
 def _extract_death_cause(messages: list[str], *, hp: int) -> str:
     """Finds the most specific NetHack death phrase across recent messages."""
     generic = ""
+    killer_hint = ""
     for text in messages:
+        low = text.lower()
+        if not killer_hint and any(
+            k in low
+            for k in (
+                " bites",
+                " hits",
+                " strikes",
+                " kicks",
+                " stings",
+                " claws",
+                " butts",
+                " zapped",
+                " burns",
+                " freezes",
+                " poisons",
+                " drains",
+                " explodes",
+                " crushes",
+                " misses",
+            )
+        ):
+            parts = [p.strip() for p in re.split(r"[|!.]", text) if p.strip()]
+            for p in reversed(parts):
+                pl = p.lower()
+                if any(
+                    v in pl
+                    for v in (
+                        " bites",
+                        " hits",
+                        " strikes",
+                        " kicks",
+                        " stings",
+                        " claws",
+                        " butts",
+                        " zapped",
+                        " burns",
+                        " freezes",
+                        " poisons",
+                        " drains",
+                        " explodes",
+                        " crushes",
+                    )
+                ):
+                    killer_hint = pl[:48]
+                    break
         for m_hit in _DEATH_RE.finditer(text):
             cand = m_hit.group(1).strip().lower()
             if cand and cand != "you die":
@@ -88,8 +134,10 @@ def _extract_death_cause(messages: list[str], *, hp: int) -> str:
             if cand:
                 generic = cand
     if generic:
-        return generic
-    return "died" if hp <= 0 else ""
+        return f"{generic} ({killer_hint})" if killer_hint else generic
+    if hp <= 0:
+        return f"died ({killer_hint})" if killer_hint else "died"
+    return ""
 
 _DIRS8: tuple[tuple[int, int], ...] = (
     (-1, 0),
