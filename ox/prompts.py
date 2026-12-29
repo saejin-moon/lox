@@ -70,7 +70,7 @@ You MUST first plan and structure your fresh build cleanly across all **five lay
 Workflow (plan -> build in full -> verify with real rollouts -> fix):
 1. Read the **Retrospective** of past builds & verified facts carefully so you keep every proven lesson and drop every failed pattern/bloat.
 2. Write the complete modular codebase (`skills/*.py` dependencies first, then `policy.py` with `OPTIONS` and `PARAMS`). Keep each file clean and under 350 SLOC.
-3. Call **`eval_dev(n=16)`** repeatedly to test your full build on real episodes, inspect `depth`, `xp`, `score`, `stall%`, `Actions`, `Options`, and auto-attached stall/death tail traces, and **fix every failure mode you observe inside this session** until gains flatten or stalls hit ~0%.
+3. Call **`eval_dev(n=16)`** repeatedly to test your full build on real episodes, inspect `depth`, `xp`, `score`, `stall%`, `Actions` (check that movement, interaction, and progression verbs actually fire instead of idling!), `Options`, and auto-attached stall/death tail traces, and **fix every failure mode you observe inside this session** until gains flatten or stalls hit ~0%.
 4. Stop calling tools once `eval_dev` passes cleanly and summarize your **Core / Meta / Macro / Meso / Micro** architecture + final `eval_dev` numbers in 5–8 lines.
 """
 

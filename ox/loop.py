@@ -461,8 +461,42 @@ class OxEngine:
                             seen_calls.add(key)
                     msgs.append({"role": "tool", "tool_call_id": tc.get("id", nm), "name": nm, "content": reply})
 
+        # Verify clean-slate build passes validation; allow up to 2 quick repair turns on failure.
             with _ENV_LOCK:
                 v_res = validate_workspace(b_dir, role=self.cfg.role, smoke_steps=self.cfg.smoke_steps)
+            for fix_i in range(2):
+                if v_res.ok:
+                    break
+                turns += 1
+                msgs.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Your build failed validation (repair attempt {fix_i + 1}/2). Fix ONLY the error(s) below and stop:\n"
+                            f"{v_res.format()[:1200]}"
+                        ),
+                    }
+                )
+                try:
+                    resp = self.builder_llm(msgs, IMPLEMENTER_TOOLS, role_tag)
+                except ReasoningOverflowError as exc:
+                    notes = f"ReasoningOverflowError: {exc}"
+                    break
+                tcalls = resp.get("tool_calls") or []
+                if not tcalls:
+                    break
+                msgs.append(normalize_assistant_message(resp))
+                for tc in tcalls:
+                    fn = tc.get("function") or {}
+                    nm = str(fn.get("name") or "")
+                    args, err = parse_args(fn.get("arguments"))
+                    if err is not None:
+                        msgs.append({"role": "tool", "tool_call_id": tc.get("id", nm), "name": nm, "content": err})
+                        continue
+                    reply = tools.dispatch(nm, args)
+                    msgs.append({"role": "tool", "tool_call_id": tc.get("id", nm), "name": nm, "content": reply})
+                with _ENV_LOCK:
+                    v_res = validate_workspace(b_dir, role=self.cfg.role, smoke_steps=self.cfg.smoke_steps)
             hyp = Hypothesis(
                 mode=mode,
                 parent_slot="scratch",
@@ -1023,7 +1057,7 @@ class OxEngine:
             )
 
         if phase in ("BUILD", "REBUILD"):
-            ep_idx = self.store.next_epoch_idx()
+            ep_idx = 1 if (phase == "BUILD" and gen_idx == 1) else self.store.next_epoch_idx()
             ep_vec = gate_verdict.cand_vec.to_dict() if gate_verdict else self.archive.trunk.vector.to_dict()
             ep_hash = (
                 raw_branches[0].bundle.policy_hash

@@ -382,6 +382,28 @@ def materialize_bundle(bundle: PolicyBundle, ws_dir: Path) -> None:
         p_path.unlink()
 
 
+_SAFE_NUMPY_INTERNALS: frozenset[str] = frozenset(
+    {
+        "numpy._core._methods",
+        "numpy._core.fromnumeric",
+        "numpy._core.arrayprint",
+        "numpy._core.numeric",
+        "numpy._core.umath",
+        "numpy._core.multiarray",
+        "numpy._core.overrides",
+        "numpy._core._multiarray_umath",
+        "numpy.core._methods",
+        "numpy.core.fromnumeric",
+        "numpy.core.arrayprint",
+        "numpy.core.numeric",
+        "numpy.core.umath",
+        "numpy.core.multiarray",
+        "numpy.core.overrides",
+        "numpy.core._multiarray_umath",
+    }
+)
+
+
 def _make_builtins(
     skill_modules: dict[str, Any],
     skill_packages: dict[str, Any],
@@ -427,6 +449,11 @@ def _make_builtins(
             raise ImportError(f"Unknown skill module `{name}`")
         if name in ALLOWED_STDLIB:
             return ALLOWED_STDLIB[name]
+        # Allow CPython's internal C-extension hooks triggered by ndarray methods
+        # (e.g., arr.any(), arr.sum(), arr.mean(), str(arr)) ONLY for pre-loaded
+        # compute-only submodules — AST check still blocks user code from importing them.
+        if name in _SAFE_NUMPY_INTERNALS and name in sys.modules:
+            return sys.modules[name]
         raise ImportError(f"Import `{name}` is not allowed in OX policy sandbox")
 
     ns: dict[str, Any] = {

@@ -306,7 +306,8 @@ def test_live_nle_v2_event_delta_snapshot_repl_and_pool(tmp_path: Path) -> None:
     assert specs["k"].is_int is True and resolved["k"] == 4
     assert runner.params["k"] == 4
 
-    # Pre-warmed NumPy internals allow str(arr) inside sandbox without ImportError
+    # Pre-warmed NumPy internals + _SAFE_NUMPY_INTERNALS allow str(arr) and ALL ndarray reductions
+    # inside sandbox without ImportError (while AST still forbids importing numpy.<submod> directly).
     np_str_b = PolicyBundle(
         policy_code=(
             "import numpy as np\n"
@@ -316,7 +317,9 @@ def test_live_nle_v2_event_delta_snapshot_repl_and_pool(tmp_path: Path) -> None:
             "    def can_run(self, o, m): return True\n"
             "    def score(self, o, m): return 1.0\n"
             "    def step(self, o, m):\n"
-            "        _ = str(np.zeros((2, 2)))\n"
+            "        a = np.ones((2, 2), dtype=float)\n"
+            "        b = np.zeros((2, 2), dtype=bool)\n"
+            "        _ = (str(a), b.any(), a.all(), a.sum(), a.mean(), a.min(), a.max(), a.std(), a.copy(), a.tolist())\n"
             "        return Action.WAIT\n"
             "OPTIONS = [OptStr()]\n"
         )
