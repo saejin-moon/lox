@@ -29,6 +29,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-steps", type=int, default=10_000)
     p.add_argument("--dev-max-steps", type=int, default=3_000)
     p.add_argument("--dev-seeds", type=int, default=24)
+    p.add_argument("--gate-mode", choices=("llm", "strict"), default="llm")
+    p.add_argument("--judge-n", type=int, default=64)
     p.add_argument("--screen-n", type=int, default=32)
     p.add_argument("--confirm-n", type=int, default=192)
     p.add_argument("--bench-seeds", type=int, default=128)
@@ -77,6 +79,8 @@ def main(argv: list[str] | None = None) -> int:
         max_steps=int(args.max_steps),
         dev_max_steps=int(args.dev_max_steps),
         dev_seeds_n=int(args.dev_seeds),
+        gate_mode=str(args.gate_mode),
+        judge_n=int(args.judge_n),
         screen_n=int(args.screen_n),
         confirm_n=int(args.confirm_n),
         bench_seeds_n=int(args.bench_seeds),
@@ -125,6 +129,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     start_gen = int(args.start_gen) if args.start_gen is not None else (1 if args.fresh else store.next_gen_idx())
+    gen_box = {"g": start_gen}
     pool = EvalPool(workers=cfg.workers, role=cfg.role, max_steps=cfg.max_steps)
     try:
         engine = OxEngine(
@@ -132,13 +137,25 @@ def main(argv: list[str] | None = None) -> int:
             store=store,
             archive=archive,
             pool=pool,
-            architect_llm=architect_cfg.make_caller(usage),
-            builder_llm=builder_cfg.make_caller(usage),
+            architect_llm=architect_cfg.make_caller(
+                usage, call_logger=store.log_llm_call, gen_getter=lambda: gen_box["g"]
+            ),
+            builder_llm=builder_cfg.make_caller(
+                usage, call_logger=store.log_llm_call, gen_getter=lambda: gen_box["g"]
+            ),
             usage=usage,
         )
+        # Keep gen_box synced with engine.current_gen for thread-safe llm_calls logging.
+        orig_run_gen = engine.run_generation
+
+        def _tracked_run_gen(g: int) -> object:
+            gen_box["g"] = int(g)
+            return orig_run_gen(g)
+
+        engine.run_generation = _tracked_run_gen  # type: ignore[method-assign]
         print(
-            f"[OX v3 boot] start_gen={start_gen} gens={args.generations} K={cfg.fan_out} "
-            f"rebuild_pat={cfg.rebuild_patience} dev_max={cfg.dev_max_steps} "
+            f"[OX v3 boot] start_gen={start_gen} gens={args.generations} gate={cfg.gate_mode} judge_n={cfg.judge_n} "
+            f"K={cfg.fan_out} rebuild_pat={cfg.rebuild_patience} dev_max={cfg.dev_max_steps} "
             f"tune={cfg.tune_evals}(>=d{cfg.tune_min_depth:.1f}) rmax={builder_cfg.reasoning_max_tokens}/{architect_cfg.reasoning_max_tokens} "
             f"builder={builder_cfg.provider}:{builder_cfg.model} "
             f"architect={architect_cfg.provider}:{architect_cfg.model} "

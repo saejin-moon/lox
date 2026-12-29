@@ -84,6 +84,18 @@ Include strictly:
 - **Top 2–3 architectural bets** for the fresh rebuild across core, meta, macro, meso, micro.
 """
 
+JUDGE_PROMPT = """\
+You are the **Decision Maker** for OX v3. There is **no automatic statistical promotion gate** — you receive the full raw comparison metrics between the current `trunk` and the new `candidate` (on both dev and paired unseen seeds), plus archive/epoch history, action shares, Option telemetry, and death causes.
+
+Decide what moves the research forward fastest **without fooling yourself with noise**:
+- `promote`: make `candidate` the new `trunk` (even if a metric is slightly noisy/non-significant when the behavioral or structural improvement is real and sets up bigger gains, e.g. more doors/exploration/survival/lower SLOC!).
+- `keep_niche`: keep current `trunk`, save `candidate` in the archive as a stepping stone to build on next.
+- `reject`: discard `candidate` (clearly worse or broken).
+- `rebuild`: keep current `trunk` and trigger a clean-slate 5-layer rebuild (`core`, `meta`, `macro`, `meso`, `micro`) next generation.
+
+Call `decide_candidate(decision, rationale)` directly.
+"""
+
 
 def _fn(name: str, desc: str, props: dict[str, Any], req: list[str]) -> dict[str, Any]:
     return {
@@ -177,4 +189,16 @@ IMPLEMENTER_TOOLS = _READ_TOOLS + [
         [],
     ),
     _fn("validate_workspace", "Run AST sandbox + ruff + 350-SLOC cap + 200-step NLE smoke check.", {}, []),
+]
+
+JUDGE_TOOLS = [
+    _fn(
+        "decide_candidate",
+        "Decide whether to promote the candidate to trunk, keep it in an archive niche, reject it, or trigger a clean-slate rebuild.",
+        {
+            "decision": {"type": "string", "enum": ["promote", "keep_niche", "reject", "rebuild"]},
+            "rationale": {"type": "string", "description": "Concise evidence-backed reason referencing the metrics."},
+        },
+        ["decision", "rationale"],
+    )
 ]

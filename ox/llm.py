@@ -194,8 +194,8 @@ def compact_messages(messages: list[dict[str, Any]], *, max_chars: int = 240_000
     return out
 
 
-def _record_usage(usage: UsageStats | None, role: str, u: dict[str, Any]) -> int:
-    """Extracts token/cost counts from an OpenAI/OpenRouter usage dict and returns completion_tokens."""
+def _record_usage(usage: UsageStats | None, role: str, u: dict[str, Any]) -> tuple[int, int, int, int, float]:
+    """Extracts token/cost counts from an OpenAI/OpenRouter usage dict."""
     p_raw = u.get("prompt_tokens")
     c_raw = u.get("completion_tokens")
     p_tok = 0 if p_raw is None else int(p_raw)
@@ -214,7 +214,7 @@ def _record_usage(usage: UsageStats | None, role: str, u: dict[str, Any]) -> int
     cost = 0.0 if cost_raw is None else float(cost_raw)
     if usage is not None:
         usage.add(role, prompt=p_tok, cached=ca_tok, completion=c_tok, reasoning=r_tok, cost=cost)
-    return c_tok
+    return p_tok, ca_tok, c_tok, r_tok, cost
 
 
 def _consume_sse_stream(
@@ -223,6 +223,7 @@ def _consume_sse_stream(
     rmax: int,
     usage: UsageStats | None,
     role: str,
+    on_abort: Any = None,
 ) -> dict[str, Any]:
     """Reads an OpenAI/OpenRouter SSE stream and aborts immediately if reasoning exceeds `rmax`."""
     char_limit = max(1, int(rmax)) * 4
@@ -307,6 +308,12 @@ def _consume_sse_stream(
             est_tok = max(int(rmax) + 1, reasoning_chars // 4)
             if usage is not None:
                 usage.add(role, prompt=0, cached=0, completion=est_tok, reasoning=est_tok, cost=0.0)
+            if callable(on_abort):
+                on_abort(
+                    reasoning_text="".join(reasoning_parts),
+                    content_text="".join(content_parts),
+                    est_tokens=est_tok,
+                )
             raise ReasoningOverflowError(
                 f"Aborted stream: reasoning exceeded ~{rmax} tokens ({reasoning_chars} chars) before any output."
             )
@@ -335,7 +342,13 @@ class ModelConfig:
     reasoning_max_tokens: int | None = 32768
     temperature: float = 0.3
 
-    def make_caller(self, usage: UsageStats | None = None) -> Any:
+    def make_caller(
+        self,
+        usage: UsageStats | None = None,
+        *,
+        call_logger: Any = None,
+        gen_getter: Any = None,
+    ) -> Any:
         url = resolve_endpoint(self.provider, self.base_url)
         key = resolve_key(self.provider, self.api_key)
         prov = self.provider.strip().lower()
@@ -346,6 +359,50 @@ class ModelConfig:
             else None
         )
 
+        def _emit_log(
+            *,
+            role: str,
+            elapsed: float,
+            p_tok: int,
+            ca_tok: int,
+            c_tok: int,
+            r_tok: int,
+            cost: float,
+            finish: str,
+            aborted: bool,
+            reasoning_text: str,
+            content_text: str,
+            tool_calls_json: str,
+        ) -> None:
+            if call_logger is None:
+                return
+            try:
+                gen = int(gen_getter()) if gen_getter is not None else 0
+                call_logger(
+                    {
+                        "generation": gen,
+                        "role": role,
+                        "provider": self.provider,
+                        "model": self.model,
+                        "prompt_tokens": p_tok,
+                        "cached_tokens": ca_tok,
+                        "completion_tokens": c_tok,
+                        "reasoning_tokens": r_tok,
+                        "cost_usd": cost,
+                        "finish_reason": finish,
+                        "aborted": aborted,
+                        "elapsed_secs": round(elapsed, 3),
+                        "reasoning_text": reasoning_text,
+                        "content_text": content_text,
+                        "tool_calls_json": tool_calls_json,
+                    }
+                )
+            except Exception:
+                # Telemetry logging must never crash synthesis calls.
+                import logging
+
+                logging.getLogger(__name__).warning("call_logger failed", exc_info=True)
+
         def _call(
             messages: list[dict[str, Any]],
             tools: list[dict[str, Any]] | None,
@@ -353,6 +410,7 @@ class ModelConfig:
         ) -> dict[str, Any]:
             if not is_local and not key:
                 raise PermissionError(f"Missing API key for provider `{self.provider}`.")
+            t_start = time.monotonic()
             payload: dict[str, Any] = {
                 "model": self.model,
                 "messages": compact_messages(messages),
@@ -401,7 +459,31 @@ class ModelConfig:
                                 resp.raise_for_status()
                                 ctype = str(resp.headers.get("content-type") or "").lower()
                                 if "text/event-stream" in ctype:
-                                    data = _consume_sse_stream(resp, rmax=rmax, usage=usage, role=role)
+                                    def _on_abort(
+                                        reasoning_text: str,
+                                        content_text: str,
+                                        est_tokens: int,
+                                        _role: str = role,
+                                        _ts: float = t_start,
+                                    ) -> None:
+                                        _emit_log(
+                                            role=_role,
+                                            elapsed=time.monotonic() - _ts,
+                                            p_tok=0,
+                                            ca_tok=0,
+                                            c_tok=est_tokens,
+                                            r_tok=est_tokens,
+                                            cost=0.0,
+                                            finish="aborted_rmax",
+                                            aborted=True,
+                                            reasoning_text=reasoning_text,
+                                            content_text=content_text,
+                                            tool_calls_json="[]",
+                                        )
+
+                                    data = _consume_sse_stream(
+                                        resp, rmax=rmax, usage=usage, role=role, on_abort=_on_abort
+                                    )
                                 else:
                                     resp.read()
                                     data = resp.json()
@@ -431,11 +513,32 @@ class ModelConfig:
             msg = choice.get("message") or {}
             finish = str(choice.get("finish_reason") or "")
             u = data.get("usage") or {}
-            c_tok = _record_usage(usage, role, u)
+            p_tok, ca_tok, c_tok, r_tok, cost = _record_usage(usage, role, u)
 
+            r_txt = msg.get("reasoning_content")
+            if r_txt is None:
+                r_txt = msg.get("reasoning")
+            reasoning_text = str(r_txt or "")
+            if not reasoning_text and isinstance(msg.get("reasoning_details"), list):
+                reasoning_text = json.dumps(msg["reasoning_details"])
             content = str(msg.get("content") or "")
             tcalls = msg.get("tool_calls") or []
-            if finish == "length" and not content.strip() and not tcalls:
+            aborted_len = finish == "length" and not content.strip() and not tcalls
+            _emit_log(
+                role=role,
+                elapsed=time.monotonic() - t_start,
+                p_tok=p_tok,
+                ca_tok=ca_tok,
+                c_tok=c_tok,
+                r_tok=r_tok,
+                cost=cost,
+                finish=finish,
+                aborted=aborted_len,
+                reasoning_text=reasoning_text,
+                content_text=content,
+                tool_calls_json=json.dumps(tcalls) if tcalls else "[]",
+            )
+            if aborted_len:
                 raise ReasoningOverflowError(
                     f"Model exhausted max_tokens={self.max_tokens} inside reasoning ({c_tok} tok)."
                 )

@@ -133,6 +133,26 @@ CREATE TABLE IF NOT EXISTS epochs (
     promoted BOOLEAN,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS llm_calls (
+    call_id TEXT PRIMARY KEY,
+    generation INTEGER,
+    role TEXT,
+    provider TEXT,
+    model TEXT,
+    prompt_tokens INTEGER,
+    cached_tokens INTEGER,
+    completion_tokens INTEGER,
+    reasoning_tokens INTEGER,
+    cost_usd DOUBLE,
+    finish_reason TEXT,
+    aborted BOOLEAN DEFAULT FALSE,
+    elapsed_secs DOUBLE,
+    reasoning_text TEXT,
+    content_text TEXT,
+    tool_calls_json TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 _FORBIDDEN_SQL = re.compile(
@@ -798,6 +818,47 @@ class OxStore:
             finally:
                 con.close()
 
+    def log_llm_call(self, rec: dict[str, Any]) -> None:
+        cid = str(rec.get("call_id") or "")
+        if not cid:
+            cid = hashlib.blake2b(
+                f"{rec.get('generation')}:{rec.get('role')}:{os.urandom(8).hex()}".encode("utf-8"),
+                digest_size=8,
+            ).hexdigest()
+        with self._lock:
+            con = self.connect(read_only=False)
+            try:
+                con.execute(
+                    """
+                    INSERT OR REPLACE INTO llm_calls (
+                        call_id, generation, role, provider, model,
+                        prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens,
+                        cost_usd, finish_reason, aborted, elapsed_secs,
+                        reasoning_text, content_text, tool_calls_json
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    [
+                        cid,
+                        int(rec.get("generation") or 0),
+                        str(rec.get("role") or ""),
+                        str(rec.get("provider") or ""),
+                        str(rec.get("model") or ""),
+                        int(rec.get("prompt_tokens") or 0),
+                        int(rec.get("cached_tokens") or 0),
+                        int(rec.get("completion_tokens") or 0),
+                        int(rec.get("reasoning_tokens") or 0),
+                        float(rec.get("cost_usd") or 0.0),
+                        str(rec.get("finish_reason") or ""),
+                        bool(rec.get("aborted") or False),
+                        float(rec.get("elapsed_secs") or 0.0),
+                        str(rec.get("reasoning_text") or "")[:200_000],
+                        str(rec.get("content_text") or "")[:100_000],
+                        str(rec.get("tool_calls_json") or "[]")[:100_000],
+                    ],
+                )
+            finally:
+                con.close()
+
     def schema_markdown(self) -> str:
         return "\n".join(
             [
@@ -805,6 +866,7 @@ class OxStore:
                 "- `runs`: run_id, cohort_id, generation, policy_hash, seed, depth, score, xp_level, dungeons_seen, steps, turns, osc_count, terminal_reason, end_state_json, action_hist_json, skill_stats_json, exception_msg",
                 "- `archive`: slot_key, policy_hash, total_sloc, generation, label, descriptor_json",
                 "- `epochs`: epoch_idx, start_gen, end_gen, mode, policy_hash, total_sloc, bench_depth, peak_depth, action_summary, retro_md, promoted",
+                "- `llm_calls`: call_id, generation, role, provider, model, prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens, cost_usd, finish_reason, aborted, elapsed_secs, reasoning_text, content_text, tool_calls_json",
                 "- `snapshots`: snap_id, policy_hash, generation, seed, step, dnum, dlevel, depth, hp_frac, hunger_state, reason",
                 "- `knowledge`: fact_id, text, evidence_run_id, evidence_step, verified, created_gen",
                 "- `tuning_runs`: tune_id, generation, policy_hash, evals, base_dev_score, best_dev_score, promoted",

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from ox.store import OxStore
 from ox.types import BehavioralDescriptor, PolicyBundle, VectorScore
 
-NICHE_SLOTS: tuple[str, ...] = ("trunk", "deepest", "explorer", "fighter", "leanest")
+NICHE_SLOTS: tuple[str, ...] = ("trunk", "best_bench", "deepest", "explorer", "fighter", "leanest")
 
 
 @dataclass
@@ -158,6 +158,42 @@ class ParetoArchive:
         self.slots["trunk"].vector = vec
         self.slots["trunk"].descriptor = descriptor
         self._persist()
+
+    def update_best_bench(
+        self,
+        bundle: PolicyBundle,
+        vec: VectorScore,
+        descriptor: BehavioralDescriptor,
+        *,
+        bench_depth: float,
+        generation: int,
+    ) -> bool:
+        """Silently preserves the highest frozen-benchmark policy (read-only safety net)."""
+        cur = self.slots.get("best_bench")
+        cur_bd = cur.vector.mean_depth if cur is not None else -1.0
+        if cur is None or float(bench_depth) > cur_bd + 1e-9:
+            self.slots["best_bench"] = ArchiveEntry(
+                slot_key="best_bench",
+                bundle=bundle,
+                vector=VectorScore(
+                    mean_depth=float(bench_depth),
+                    p90_depth=vec.p90_depth,
+                    mean_score=vec.mean_score,
+                    mean_xp=vec.mean_xp,
+                    mean_dungeons=vec.mean_dungeons,
+                    stall_rate=vec.stall_rate,
+                    osc_rate=vec.osc_rate,
+                    exception_rate=vec.exception_rate,
+                    total_sloc=bundle.total_sloc,
+                    n_episodes=vec.n_episodes,
+                ),
+                descriptor=descriptor,
+                generation=generation,
+                label=f"best_bench_g{generation}",
+            )
+            self._persist()
+            return True
+        return False
 
     def promote_trunk(
         self,

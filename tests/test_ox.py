@@ -574,6 +574,7 @@ def test_tuner_gate_llm_and_parallel_engine(tmp_path: Path) -> None:
         workspace_dir=str(tmp_path / "eng_ws"),
         db_path=str(tmp_path / "eng.duckdb"),
         dev_seeds_n=8,
+        gate_mode="strict",
         screen_n=8,
         confirm_n=16,
         bench_seeds_n=8,
@@ -856,6 +857,7 @@ def test_ox_v3_build_iterate_rebuild_and_eval_dev(tmp_path: Path) -> None:
         workspace_dir=str(tmp_path / "lc_ws"),
         db_path=str(tmp_path / "lc.duckdb"),
         dev_seeds_n=8,
+        gate_mode="strict",
         screen_n=8,
         confirm_n=16,
         bench_seeds_n=8,
@@ -894,3 +896,176 @@ def test_ox_v3_build_iterate_rebuild_and_eval_dev(tmp_path: Path) -> None:
     assert lc_store.next_epoch_idx() == 3  # Epoch 1 (BUILD) + Epoch 2 (REBUILD)
     epochs_md = lc_store.render_epochs_md()
     assert "Epoch 1" in epochs_md and "Epoch 2" in epochs_md
+
+
+def test_llm_judge_no_gate_and_reasoning_logging(tmp_path: Path) -> None:
+    import httpx
+    import pytest
+
+    # 1. llm_calls logs full reasoning + content + tool_calls + aborted SSE runs
+    st = OxStore(str(tmp_path / "llm_log.duckdb"))
+    logged: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, lines: list[str]) -> None:
+            self._lines = lines
+            self.status_code = 200
+            self.headers = {"content-type": "text/event-stream"}
+            self.request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def iter_lines(self) -> Any:
+            yield from self._lines
+
+    next_stream: list[str] = []
+
+    class _FakeClient:
+        def __init__(self, timeout: Any = None) -> None:
+            _ = timeout
+
+        def __enter__(self) -> _FakeClient:
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+        def stream(self, method: str, url: str, headers: Any = None, json: Any = None) -> _FakeResp:
+            _ = (method, url, headers, json)
+            return _FakeResp(list(next_stream))
+
+    orig_client = httpx.Client
+    httpx.Client = _FakeClient  # type: ignore[misc]
+    try:
+        caller = ModelConfig(
+            provider="openrouter", api_key="sk-test", reasoning_max_tokens=10
+        ).make_caller(
+            UsageStats(),
+            call_logger=lambda r: (logged.append(r), st.log_llm_call(r)),
+            gen_getter=lambda: 7,
+        )
+        # Normal streamed call
+        next_stream = [
+            'data: {"choices":[{"delta":{"reasoning":"my exact thought"}}]}',
+            'data: {"choices":[{"delta":{"content":"final answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":8,"completion_tokens_details":{"reasoning_tokens":5},"cost":0.002}}',
+            "data: [DONE]",
+        ]
+        caller([{"role": "user", "content": "hi"}], None, "judge")
+        # Aborted runaway reasoning call (> 10 * 4 = 40 chars)
+        next_stream = [
+            'data: {"choices":[{"delta":{"reasoning":"' + ("z" * 50) + '"}}]}',
+            "data: [DONE]",
+        ]
+        with pytest.raises(ReasoningOverflowError):
+            caller([{"role": "user", "content": "hi"}], None, "impl_b1")
+    finally:
+        httpx.Client = orig_client  # type: ignore[misc]
+
+    con = st.connect(read_only=True)
+    try:
+        rows = con.execute(
+            "SELECT generation, role, reasoning_text, content_text, reasoning_tokens, aborted FROM llm_calls ORDER BY aborted"
+        ).fetchall()
+    finally:
+        con.close()
+    assert len(rows) == 2
+    assert rows[0] == (7, "judge", "my exact thought", "final answer", 5, False)
+    assert rows[1][1] == "impl_b1" and rows[1][5] is True and "zzz" in rows[1][2]
+
+    # 2. gate_mode="llm" promotes even with noisy/non-significant depth when the model decides "promote",
+    #    and supports "rebuild" decision while silently preserving best_bench.
+    base_b = PolicyBundle(policy_code=STARTER_POLICY)
+    noisy_b = PolicyBundle(policy_code=STARTER_POLICY + "\n# NOISY_STEPPING_STONE\n")
+
+    class _NoisyPool:
+        def evaluate(
+            self,
+            bundle: PolicyBundle,
+            seeds: list[int],
+            *,
+            cohort_id: str,
+            generation: int = 0,
+            store_replay: bool = False,
+            max_steps: int | None = None,
+            capture_snapshots: bool = False,
+        ) -> tuple[list[EpisodeRecord], list[Any]]:
+            _ = (generation, store_replay, max_steps, capture_snapshots)
+            is_noisy = "NOISY_STEPPING_STONE" in bundle.policy_code
+            # Tiny non-significant depth change (+0.0) with higher score/doors + 10% stall
+            return (
+                [
+                    EpisodeRecord(
+                        run_id=f"{cohort_id}_{s}", policy_hash=bundle.policy_hash, seed=s,
+                        depth=1.0, score=220.0 if is_noisy else 10.0, xp_level=2 if is_noisy else 1,
+                        dungeons_seen=2 if is_noisy else 1, steps=50, turns=45,
+                        terminal_reason="zero_turn_stall" if (is_noisy and s % 10 == 0) else "death",
+                    )
+                    for s in seeds
+                ],
+                [],
+            )
+
+    j_store = OxStore(str(tmp_path / "judge.duckdb"))
+    j_arch = ParetoArchive(j_store, base_b)
+    j_cfg = OxConfig(
+        workspace_dir=str(tmp_path / "j_ws"),
+        db_path=str(tmp_path / "judge.duckdb"),
+        gate_mode="llm",
+        judge_n=12,
+        dev_seeds_n=8,
+        bench_seeds_n=8,
+        fan_out=1,
+        rebuild_turns=2,
+        builder_turns=2,
+        smoke_steps=10,
+    )
+
+    def _judge_arch(m: Any, t: Any, r: str) -> dict[str, Any]:
+        _ = (m, t)
+        if r == "judge":
+            return {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "j1",
+                        "type": "function",
+                        "function": {
+                            "name": "decide_candidate",
+                            "arguments": json.dumps({"decision": "promote", "rationale": "Real door/score jump despite stall."}),
+                        },
+                    }
+                ],
+            }
+        return {"role": "assistant", "content": "retro"}
+
+    def _judge_impl(m: Any, t: Any, r: str) -> dict[str, Any]:
+        _ = (t, r)
+        if len(m) == 2:
+            return {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "w1",
+                        "type": "function",
+                        "function": {"name": "write_file", "arguments": json.dumps({"path": "policy.py", "content": noisy_b.policy_code})},
+                    }
+                ],
+            }
+        return {"role": "assistant", "content": "Done."}
+
+    j_eng = OxEngine(
+        cfg=j_cfg, store=j_store, archive=j_arch, pool=_NoisyPool(),  # type: ignore[arg-type]
+        architect_llm=_judge_arch, builder_llm=_judge_impl,
+    )
+    jr = j_eng.run_generation(1)
+    assert jr.promoted is True
+    assert jr.gate is not None and jr.gate.status == "LLM_PROMOTE"
+    assert j_arch.trunk.policy_hash == noisy_b.policy_hash
+    assert "best_bench" in j_arch.slots

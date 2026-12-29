@@ -24,8 +24,12 @@ from pathlib import Path
 from typing import Any
 
 from ox.archive import ParetoArchive
-from ox.diagnoser import DiagnosticPacket, build_diagnostic_packet
-from ox.gate import GateVerdict, run_adaptive_gate
+from ox.diagnoser import (
+    DiagnosticPacket,
+    aggregate_skill_stats,
+    build_diagnostic_packet,
+)
+from ox.gate import GateVerdict, _one_sided_t_p, _stats_for_pairs, run_adaptive_gate
 from ox.llm import (
     ReasoningOverflowError,
     UsageStats,
@@ -38,6 +42,8 @@ from ox.prompts import (
     ARCHITECT_TOOLS,
     IMPLEMENTER_PROMPT,
     IMPLEMENTER_TOOLS,
+    JUDGE_PROMPT,
+    JUDGE_TOOLS,
     REBUILD_PROMPT,
     RETROSPECT_PROMPT,
 )
@@ -93,6 +99,8 @@ class OxConfig:
     max_steps: int = 10_000
     dev_max_steps: int = 3_000
     dev_seeds_n: int = 24
+    gate_mode: str = "llm"  # "llm" = model decides from raw metrics (no auto gate); "strict" = statistical gate
+    judge_n: int = 64
     screen_n: int = 32
     confirm_n: int = 192
     bench_seeds_n: int = 128
@@ -199,8 +207,13 @@ class OxEngine:
         self._last_rebuild_gen: int = store.last_rebuild_gen()
         self._epoch_start_gen: int = 1
         self._epoch_peak_depth: float = float(archive.trunk.vector.mean_depth)
+        self._force_rebuild_next: bool = False
+        self.current_gen: int = 0
 
     def _choose_phase(self, gen_idx: int) -> str:
+        if self._force_rebuild_next:
+            self._force_rebuild_next = False
+            return "REBUILD"
         # Fresh starter policy (unmodified tiny stub) -> full cohesive BUILD from scratch.
         if gen_idx == 1 and self.archive.trunk.generation == 0 and self.archive.trunk.bundle.total_sloc <= 50:
             return "BUILD"
@@ -211,6 +224,113 @@ class OxEngine:
         ):
             return "REBUILD"
         return "ITERATE"
+
+    def _eval_paired_metrics(
+        self,
+        candidate: PolicyBundle,
+        incumbent: PolicyBundle,
+        *,
+        seed_start: int,
+        n_pairs: int,
+    ) -> GateVerdict:
+        """Evaluates `candidate` vs `incumbent` on paired unseen seeds and returns raw metrics (no reject rule)."""
+        seeds = [int(seed_start) + i for i in range(max(4, int(n_pairs)))]
+        inc_hash = incumbent.policy_hash
+        missing = [s for s in seeds if (inc_hash, s) not in self._inc_cache]
+        if missing:
+            new_inc, _ = self.pool.evaluate(incumbent, missing, cohort_id="judge_inc", max_steps=self.cfg.max_steps)
+            for r in new_inc:
+                self._inc_cache[(inc_hash, int(r.seed))] = r
+        inc_eps = [self._inc_cache[(inc_hash, s)] for s in seeds]
+        cand_eps, _ = self.pool.evaluate(candidate, seeds, cohort_id="judge_cand", max_steps=self.cfg.max_steps)
+        cand_vec = VectorScore.from_episodes(cand_eps, total_sloc=candidate.total_sloc)
+        inc_vec = VectorScore.from_episodes(inc_eps, total_sloc=incumbent.total_sloc)
+        cand_desc = BehavioralDescriptor.from_episodes(cand_eps, sloc=candidate.total_sloc)
+        wins, losses, ties, deltas = _stats_for_pairs(cand_eps, inc_eps)
+        mean_d, t_stat, p_val = _one_sided_t_p(deltas)
+        return GateVerdict(
+            promoted=False,
+            status="RAW_METRICS",
+            n_pairs=len(seeds),
+            wins=wins,
+            losses=losses,
+            ties=ties,
+            mean_delta=mean_d,
+            t_stat=t_stat,
+            p_value=p_val,
+            cand_vec=cand_vec,
+            inc_vec=inc_vec,
+            cand_desc=cand_desc,
+            reason=f"raw n={len(seeds)} d={mean_d:+.3f} ({wins}W-{losses}L-{ties}T, t={t_stat:.2f}, p={p_val:.4f})",
+            cand_episodes=cand_eps,
+            inc_episodes=inc_eps,
+            metric="depth",
+        )
+
+    def _run_judge(
+        self,
+        *,
+        gen_idx: int,
+        phase: str,
+        winner: BranchResult,
+        metrics: GateVerdict,
+    ) -> tuple[str, str]:
+        """Feeds raw comparison metrics directly to the model; returns `(decision, rationale)`."""
+        assert winner.bundle is not None
+        cv, iv = metrics.cand_vec, metrics.inc_vec
+        if cv.exception_rate > 0.0:
+            return "reject", f"candidate crashed ({cv.exception_rate:.1%} exceptions)"
+
+        c_acts = _action_summary(metrics.cand_episodes, top_k=10)
+        i_acts = _action_summary(metrics.inc_episodes, top_k=10)
+        c_dc = Counter(str((e.end_state or {}).get("death_cause") or e.terminal_reason) for e in metrics.cand_episodes).most_common(5)
+        c_sk = aggregate_skill_stats(metrics.cand_episodes)
+        tot_sk = sum(s.activations for s in c_sk.values()) or 1
+        sk_md = ", ".join(
+            f"{nm}:{s.activations / tot_sk:.0%}(mv={s.pos_moves / max(1, s.activations):.0%},zt={s.zero_turn_stalls / max(1, s.activations):.0%},osc={s.oscillations})"
+            for nm, s in sorted(c_sk.items(), key=lambda kv: -kv[1].activations)[:7]
+        )
+        user_msg = "\n\n".join(
+            [
+                f"### Generation {gen_idx} (`{phase}`, branch B{winner.branch_idx}, parent=`{winner.parent_slot}`)",
+                f"Hypothesis / summary: {winner.hyp.brief[:300]}\nImplementer notes: {winner.notes[:400]}",
+                (
+                    f"### Paired Unseen-Seed Comparison (n={metrics.n_pairs}, step=0, max_steps={self.cfg.max_steps})\n"
+                    f"- **depth**: `{iv.mean_depth:.3f} -> {cv.mean_depth:.3f}` (`d={metrics.mean_delta:+.3f}`, `{metrics.wins}W-{metrics.losses}L-{metrics.ties}T`, `t={metrics.t_stat:.2f}`, `p={metrics.p_value:.4f}`)\n"
+                    f"- **p90_depth**: `{iv.p90_depth:.1f} -> {cv.p90_depth:.1f}`\n"
+                    f"- **dungeons_seen**: `{iv.mean_dungeons:.3f} -> {cv.mean_dungeons:.3f}`\n"
+                    f"- **xp_level**: `{iv.mean_xp:.2f} -> {cv.mean_xp:.2f}`\n"
+                    f"- **score**: `{iv.mean_score:.1f} -> {cv.mean_score:.1f}`\n"
+                    f"- **stall_rate**: `{iv.stall_rate:.1%} -> {cv.stall_rate:.1%}`\n"
+                    f"- **osc_rate**: `{iv.osc_rate:.4f} -> {cv.osc_rate:.4f}`\n"
+                    f"- **exception_rate**: `{iv.exception_rate:.1%} -> {cv.exception_rate:.1%}`\n"
+                    f"- **total_sloc**: `{iv.total_sloc} -> {cv.total_sloc}`"
+                ),
+                f"### Behavior\n- Trunk actions: {i_acts}\n- Cand actions:  {c_acts}\n- Cand Options:  {sk_md or '(none)'}\n- Cand end causes: {c_dc}",
+                "### Archive\n" + self.archive.format_summary(),
+                "Call `decide_candidate(decision, rationale)` with one of `promote`, `keep_niche`, `reject`, `rebuild`.",
+            ]
+        )
+        msgs = [
+            {"role": "system", "content": JUDGE_PROMPT},
+            {"role": "user", "content": user_msg},
+        ]
+        try:
+            resp = self.architect_llm(msgs, JUDGE_TOOLS, "judge")
+            for tc in resp.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                if str(fn.get("name") or "") == "decide_candidate":
+                    args, err = parse_args(fn.get("arguments"))
+                    if err is None:
+                        dec = str(args.get("decision") or "").strip().lower()
+                        rat = str(args.get("rationale") or "").strip()[:500]
+                        if dec in ("promote", "keep_niche", "reject", "rebuild"):
+                            return dec, rat
+        except Exception as exc:
+            _LOG.warning("Judge LLM failed at g%d (%s); defaulting to promote if mean_delta >= 0 else reject.", gen_idx, exc)
+        if metrics.mean_delta > 0.0 or (metrics.mean_delta == 0.0 and cv.mean_score > iv.mean_score):
+            return "promote", "judge fallback: positive delta"
+        return "reject", "judge fallback: non-positive delta"
 
     def _run_retrospective(self, *, gen_idx: int, packet: DiagnosticPacket, base_eps: list[EpisodeRecord]) -> str:
         """Synthesizes a concise, code-free Retrospective from past epochs & diagnostics."""
@@ -595,6 +715,7 @@ class OxEngine:
         return self._bench_cache[h]
 
     def run_generation(self, gen_idx: int) -> GenResult:
+        self.current_gen = int(gen_idx)
         t0 = time.monotonic()
         u_before = self.usage.cost_usd
         trunk_entry = self.archive.trunk
@@ -716,69 +837,126 @@ class OxEngine:
         sel_summary = "; ".join(f"B{b.branch_idx}:{b.notes[:120]}" for b in raw_branches)
 
         if scored_branches:
-            for idx_s, (_best_r, winner, _w_vec, _w_desc) in enumerate(scored_branches):
+            if self.cfg.gate_mode == "llm":
+                _best_r, winner, _w_vec, _w_desc = scored_branches[0]
                 assert winner.bundle is not None
-                gate_mode = "PATCH" if phase in ("BUILD", "REBUILD") else winner.hyp.mode
-                gv = run_adaptive_gate(
+                sel_mode = phase if phase in ("BUILD", "REBUILD") else winner.hyp.mode
+                sel_parent = winner.parent_slot
+                raw_m = self._eval_paired_metrics(
                     winner.bundle,
                     trunk_entry.bundle,
-                    self.pool,
-                    seed_start=_gate_seed_start(gen_idx, offset=idx_s * 1_000),
-                    mode=gate_mode,
-                    screen_n=self.cfg.screen_n,
-                    confirm_n=self.cfg.confirm_n,
-                    alpha=self.cfg.alpha,
-                    distill_min_cut=self.cfg.distill_min_cut,
-                    distill_margin=self.cfg.distill_margin,
-                    inc_cache=self._inc_cache,
+                    seed_start=_gate_seed_start(gen_idx),
+                    n_pairs=self.cfg.judge_n,
                 )
-                # For clean-slate REBUILD: also allow promotion if it matches trunk within
-                # rebuild_margin AND reduces SLOC by >= 20% with zero exceptions and no stall spike.
-                rebuild_compress_ok = False
-                if (
-                    phase == "REBUILD"
-                    and not gv.promoted
-                    and gv.status not in ("REJECT_EXCEPTION", "REJECT_STALL", "REJECT_SCREEN")
-                    and gv.cand_vec.exception_rate == 0.0
-                    and gv.mean_delta >= -self.cfg.rebuild_margin
-                    and winner.bundle.total_sloc <= int(trunk_entry.bundle.total_sloc * 0.80)
-                    and trunk_entry.bundle.total_sloc >= 300
-                ):
-                    rebuild_compress_ok = True
-
-                if gv.n_pairs > 0:
-                    self.store.save_runs(gv.cand_episodes, cohort_id=f"gate_cand_g{gen_idx}", generation=gen_idx)
-                    self.store.save_runs(gv.inc_episodes, cohort_id=f"gate_inc_g{gen_idx}", generation=gen_idx)
-                if gate_verdict is None or gv.promoted or rebuild_compress_ok:
-                    gate_verdict = gv
-                    sel_mode = phase if phase in ("BUILD", "REBUILD") else winner.hyp.mode
-                    sel_parent = winner.parent_slot
-                if gv.promoted or rebuild_compress_ok:
+                decision, rationale = self._run_judge(
+                    gen_idx=gen_idx, phase=phase, winner=winner, metrics=raw_m
+                )
+                self.store.save_runs(raw_m.cand_episodes, cohort_id=f"gate_cand_g{gen_idx}", generation=gen_idx)
+                self.store.save_runs(raw_m.inc_episodes, cohort_id=f"gate_inc_g{gen_idx}", generation=gen_idx)
+                is_prom = decision == "promote"
+                gate_verdict = GateVerdict(
+                    promoted=is_prom,
+                    status=f"LLM_{decision.upper()}",
+                    n_pairs=raw_m.n_pairs,
+                    wins=raw_m.wins,
+                    losses=raw_m.losses,
+                    ties=raw_m.ties,
+                    mean_delta=raw_m.mean_delta,
+                    t_stat=raw_m.t_stat,
+                    p_value=raw_m.p_value,
+                    cand_vec=raw_m.cand_vec,
+                    inc_vec=raw_m.inc_vec,
+                    cand_desc=raw_m.cand_desc,
+                    reason=f"LLM {decision}: {raw_m.reason} | {rationale[:180]}",
+                    cand_episodes=raw_m.cand_episodes,
+                    inc_episodes=raw_m.inc_episodes,
+                    metric="llm",
+                )
+                if decision == "promote":
                     niches_updated.extend(
                         self.archive.promote_trunk(
-                            winner.bundle, gv.cand_vec, gv.cand_desc, generation=gen_idx, mode=sel_mode
+                            winner.bundle, raw_m.cand_vec, raw_m.cand_desc, generation=gen_idx, mode=sel_mode
                         )
                     )
                     self._inc_cache.clear()
                     promoted = True
-                    promoted_slot = "trunk+compress" if rebuild_compress_ok else "trunk"
-                    break
-                if (
-                    gv.n_pairs > 0
-                    and gv.status != "REJECT_EXCEPTION"
-                    and gv.cand_vec.exception_rate == 0.0
-                    and gv.cand_vec.stall_rate <= 0.20
-                ):
-                    niches_updated.extend(
-                        self.archive.maybe_insert_niches(
-                            winner.bundle, gv.cand_vec, gv.cand_desc, generation=gen_idx
+                    promoted_slot = "trunk"
+                elif decision == "keep_niche":
+                    if raw_m.cand_vec.exception_rate == 0.0:
+                        niches_updated.extend(
+                            self.archive.maybe_insert_niches(
+                                winner.bundle, raw_m.cand_vec, raw_m.cand_desc, generation=gen_idx
+                            )
                         )
+                    self.archive.record_no_promotion(mode=sel_mode)
+                elif decision == "rebuild":
+                    self._force_rebuild_next = True
+                    self.archive.record_no_promotion(mode=sel_mode)
+                else:
+                    self.archive.record_no_promotion(mode=sel_mode)
+                niches_updated = list(dict.fromkeys(niches_updated))
+            else:
+                for idx_s, (_best_r, winner, _w_vec, _w_desc) in enumerate(scored_branches):
+                    assert winner.bundle is not None
+                    gate_mode = "PATCH" if phase in ("BUILD", "REBUILD") else winner.hyp.mode
+                    gv = run_adaptive_gate(
+                        winner.bundle,
+                        trunk_entry.bundle,
+                        self.pool,
+                        seed_start=_gate_seed_start(gen_idx, offset=idx_s * 1_000),
+                        mode=gate_mode,
+                        screen_n=self.cfg.screen_n,
+                        confirm_n=self.cfg.confirm_n,
+                        alpha=self.cfg.alpha,
+                        distill_min_cut=self.cfg.distill_min_cut,
+                        distill_margin=self.cfg.distill_margin,
+                        inc_cache=self._inc_cache,
                     )
-                if gv.status != "REJECT_STALL":
-                    break
-            if not promoted:
-                self.archive.record_no_promotion(mode=sel_mode)
-            niches_updated = list(dict.fromkeys(niches_updated))
+                    rebuild_compress_ok = False
+                    if (
+                        phase == "REBUILD"
+                        and not gv.promoted
+                        and gv.status not in ("REJECT_EXCEPTION", "REJECT_STALL", "REJECT_SCREEN")
+                        and gv.cand_vec.exception_rate == 0.0
+                        and gv.mean_delta >= -self.cfg.rebuild_margin
+                        and winner.bundle.total_sloc <= int(trunk_entry.bundle.total_sloc * 0.80)
+                        and trunk_entry.bundle.total_sloc >= 300
+                    ):
+                        rebuild_compress_ok = True
+
+                    if gv.n_pairs > 0:
+                        self.store.save_runs(gv.cand_episodes, cohort_id=f"gate_cand_g{gen_idx}", generation=gen_idx)
+                        self.store.save_runs(gv.inc_episodes, cohort_id=f"gate_inc_g{gen_idx}", generation=gen_idx)
+                    if gate_verdict is None or gv.promoted or rebuild_compress_ok:
+                        gate_verdict = gv
+                        sel_mode = phase if phase in ("BUILD", "REBUILD") else winner.hyp.mode
+                        sel_parent = winner.parent_slot
+                    if gv.promoted or rebuild_compress_ok:
+                        niches_updated.extend(
+                            self.archive.promote_trunk(
+                                winner.bundle, gv.cand_vec, gv.cand_desc, generation=gen_idx, mode=sel_mode
+                            )
+                        )
+                        self._inc_cache.clear()
+                        promoted = True
+                        promoted_slot = "trunk+compress" if rebuild_compress_ok else "trunk"
+                        break
+                    if (
+                        gv.n_pairs > 0
+                        and gv.status != "REJECT_EXCEPTION"
+                        and gv.cand_vec.exception_rate == 0.0
+                        and gv.cand_vec.stall_rate <= 0.20
+                    ):
+                        niches_updated.extend(
+                            self.archive.maybe_insert_niches(
+                                winner.bundle, gv.cand_vec, gv.cand_desc, generation=gen_idx
+                            )
+                        )
+                    if gv.status != "REJECT_STALL":
+                        break
+                if not promoted:
+                    self.archive.record_no_promotion(mode=sel_mode)
+                niches_updated = list(dict.fromkeys(niches_updated))
         else:
             self.archive.record_no_promotion(mode=sel_mode)
 
@@ -836,6 +1014,13 @@ class OxEngine:
         bench_d, bench_p90 = self._eval_bench(self.archive.trunk.bundle)
         if bench_d is not None:
             self._epoch_peak_depth = max(self._epoch_peak_depth, float(bench_d))
+            self.archive.update_best_bench(
+                self.archive.trunk.bundle,
+                self.archive.trunk.vector,
+                self.archive.trunk.descriptor,
+                bench_depth=float(bench_d),
+                generation=gen_idx,
+            )
 
         if phase in ("BUILD", "REBUILD"):
             ep_idx = self.store.next_epoch_idx()
