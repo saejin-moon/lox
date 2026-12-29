@@ -1243,3 +1243,149 @@ def test_perception_doorway_physics_and_memory() -> None:
         assert (0, 2) in obs.mem.stair_graph.get((0, 1), set())
     finally:
         env.close()
+
+
+def test_v4_five_layer_safeguards(tmp_path: Path) -> None:
+    from ox.llm import _has_repetition_loop
+    from ox.loop.agents import _run_tool_loop
+
+    # 1. Core: repetition loop detector catches degenerate CoT loops without false positives
+    loop_txt = "\n\n".join(["Let me write."] * 16)
+    alt_txt = "\n\n".join(["Let me write policy.py.", "Then core.py.", "Then eval_dev."] * 9)
+    normal_txt = "\n".join(f"Checking hypothesis step {i} against snapshot data." for i in range(25))
+    assert _has_repetition_loop(loop_txt) is not None
+    assert _has_repetition_loop(alt_txt) is not None
+    assert _has_repetition_loop(normal_txt) is None
+
+    # 2. Core: OX_API_BRIEF documents MonsterObs/ObjectObs fields incl. is_pet and is_corpse
+    assert ".is_pet" in OX_API_BRIEF and ".difficulty" in OX_API_BRIEF
+    assert ".is_corpse" in OX_API_BRIEF
+
+    # 3. Core: OptionScheduler clears active_name on level_changed
+    class _DummyOpt:
+        name = "explore"
+
+        def can_run(self, obs: Any, mem: Any) -> bool:
+            return True
+
+        def score(self, obs: Any, mem: Any) -> float:
+            return 1.0
+
+        def step(self, obs: Any, mem: Any) -> Any:
+            return Action.WAIT
+
+    class _LvlObs2:
+        def __init__(self, dlevel: int, dl_delta: int) -> None:
+            self.dungeon_num = 0
+            self.dlevel = dlevel
+            self.y = 1
+            self.x = 1
+            self.delta = EventDelta(turn_delta=1, pos_delta=(0, 0), dlevel_delta=dl_delta)
+            self.mem = type("M", (), {"params": {}})()
+
+    sched = OptionScheduler([_DummyOpt()])
+    sched.step(_LvlObs2(1, 0))
+    assert sched.active_name == "explore"
+    sched.step(_LvlObs2(2, 1))
+    # active_name cleared before re-scoring, then re-picked for the new floor cleanly
+    # Verify clearing explicitly when no option can run on the new floor
+    class _StopOpt:
+        name = "stop_on_2"
+
+        def can_run(self, obs: Any, mem: Any) -> bool:
+            return obs.dlevel == 1
+
+        def score(self, obs: Any, mem: Any) -> float:
+            return 1.0
+
+        def step(self, obs: Any, mem: Any) -> Any:
+            return Action.WAIT
+
+    sched2 = OptionScheduler([_StopOpt()])
+    sched2.step(_LvlObs2(1, 0))
+    assert sched2.active_name == "stop_on_2"
+    sched2.step(_LvlObs2(2, 1))
+    assert sched2.active_name is None
+
+    # 4. Meta: _run_tool_loop retries once on ReasoningOverflowError when retry_on_overflow=True
+    ws = tmp_path / "retry_ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    st = OxStore(str(tmp_path / "retry.duckdb"))
+    tools = OxTools(ws, st, generation=1)
+    calls = {"n": 0}
+
+    def _flaky_llm(msgs: Any, tool_defs: Any, role: str) -> dict[str, Any]:
+        _ = (msgs, tool_defs, role)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ReasoningOverflowError("loop")
+        return {"role": "assistant", "content": "recovered"}
+
+    notes, turns = _run_tool_loop(
+        llm=_flaky_llm,
+        role_tag="rebuild",
+        msgs=[{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
+        tools=tools,
+        max_turns=3,
+        final_turn_prompt="finish",
+        log_label="REBUILD",
+        retry_on_overflow=True,
+    )
+    assert notes == "recovered" and turns == 2 and calls["n"] == 2
+
+    # 5. Macro: explorer niche enforces 0.85 * trunk depth floor
+    arch_st = OxStore(str(tmp_path / "exp_arch.duckdb"))
+    base_b = PolicyBundle(policy_code=STARTER_POLICY)
+    arch = ParetoArchive(arch_st, base_b)
+    arch.promote_trunk(
+        base_b,
+        VectorScore(2.0, 3.0, 200.0, 2.0, 1.0, 0.0, 0.0, 0.0, base_b.total_sloc, 64),
+        BehavioralDescriptor(1.0, 1.0, 1.0, 0.0, base_b.total_sloc),
+        generation=1,
+        mode="PATCH",
+    )
+    weak_exp = PolicyBundle(policy_code=STARTER_POLICY + "\n# WEAK_EXP\n")
+    inserted_w = arch.maybe_insert_niches(
+        weak_exp,
+        VectorScore(1.6, 2.0, 100.0, 1.5, 1.2, 0.0, 0.0, 0.0, weak_exp.total_sloc, 64),
+        BehavioralDescriptor(1.5, 2.5, 1.0, 0.0, weak_exp.total_sloc),
+        generation=2,
+    )
+    assert "explorer" not in inserted_w  # 1.6 < 0.85 * 2.0 = 1.7
+
+    # 6. Meso: Diagnoser flags thrash/oscillation bottleneck, non-compass actions & rare verbs (<0.1%)
+    eps = [
+        EpisodeRecord(
+            run_id=f"th{i}",
+            policy_hash="h",
+            seed=i,
+            depth=1.0,
+            score=50.0,
+            xp_level=1,
+            dungeons_seen=1,
+            steps=1000,
+            turns=1000,
+            osc_count=50,
+            terminal_reason="death",
+            action_hist={"E": 1000, "DOWN": 1, "seq(OPEN,E)": 1, "seq(WIELD,a)": 20, "seq(WIELD,b)": 20},
+            skill_stats={
+                "fight": {
+                    "name": "fight",
+                    "activations": 400,
+                    "sum_turn_delta": 400,
+                    "sum_hp_delta": -5,
+                    "pos_moves": 320,
+                    "zero_turn_stalls": 0,
+                    "oscillations": 60,
+                    "overrides": 0,
+                }
+            },
+        )
+        for i in range(4)
+    ]
+    pkt = build_diagnostic_packet(eps, [])
+    assert "Thrash / oscillation bottleneck" in pkt.markdown
+    assert "Non-compass actions:" in pkt.markdown
+    assert "seq(WIELD,a):80" in pkt.markdown
+    assert "Barely-used verbs (<0.1%):" in pkt.markdown
+    assert "DOWN:4" in pkt.markdown

@@ -3,7 +3,7 @@
 Niches (zero game heuristics — keyed on behavioral descriptors + quality floors):
 - `trunk`: primary best unseen-seed verified policy (updated ONLY by outer gate)
 - `deepest`: highest `(mean_depth, p90_depth)`
-- `explorer`: highest `(branch_coverage, action_entropy)` while `>= 0.75 * trunk`
+- `explorer`: highest `(branch_coverage, mean_depth, p90_depth, action_entropy)` while `>= 0.85 * trunk`
 - `fighter`: highest `(mean_xp, mean_score)` while `>= 0.75 * trunk`
 - `leanest`: lowest `total_sloc` while `>= 0.85 * trunk`
 """
@@ -218,7 +218,7 @@ class ParetoArchive:
         else:
             self.promotions_since_distill += 1
         trunk_d = max(1.0, float(vec.mean_depth))
-        if "explorer" in self.slots and self.slots["explorer"].vector.mean_depth < 0.75 * trunk_d:
+        if "explorer" in self.slots and self.slots["explorer"].vector.mean_depth < 0.85 * trunk_d:
             del self.slots["explorer"]
         if "fighter" in self.slots and self.slots["fighter"].vector.mean_depth < 0.75 * trunk_d:
             del self.slots["fighter"]
@@ -262,14 +262,20 @@ class ParetoArchive:
             > (cur_deep.vector.mean_depth, cur_deep.vector.p90_depth, -cur_deep.vector.total_sloc),
         )
 
-        if vec.mean_depth >= 0.75 * trunk_d:
+        if vec.mean_depth >= 0.85 * trunk_d:
             cur_exp = self.slots.get("explorer")
             _try(
                 "explorer",
                 cur_exp is None
-                or (descriptor.branch_coverage, descriptor.action_entropy, vec.mean_depth)
-                > (cur_exp.descriptor.branch_coverage, cur_exp.descriptor.action_entropy, cur_exp.vector.mean_depth),
+                or (descriptor.branch_coverage, vec.mean_depth, vec.p90_depth, descriptor.action_entropy)
+                > (
+                    cur_exp.descriptor.branch_coverage,
+                    cur_exp.vector.mean_depth,
+                    cur_exp.vector.p90_depth,
+                    cur_exp.descriptor.action_entropy,
+                ),
             )
+        if vec.mean_depth >= 0.75 * trunk_d:
             cur_fgt = self.slots.get("fighter")
             _try(
                 "fighter",

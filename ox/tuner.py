@@ -64,6 +64,7 @@ def tune_bundle_params(
     budget_evals: int = 12,
     seed: int = 42,
     base_vec: VectorScore | None = None,
+    max_steps: int | None = None,
 ) -> TuneResult:
     """Runs bounded 0-token black-box search over declared `PARAMS`."""
     try:
@@ -79,7 +80,7 @@ def tune_bundle_params(
     cur_bundle = PolicyBundle(policy_code=bundle.policy_code, skills=bundle.skills, params=cur_params)
 
     if base_vec is None:
-        base_eps, _ = pool.evaluate(cur_bundle, dev_seeds, cohort_id="tune_base", store_replay=False)
+        base_eps, _ = pool.evaluate(cur_bundle, dev_seeds, cohort_id="tune_base", store_replay=False, max_steps=max_steps)
         base_vec = VectorScore.from_episodes(base_eps, total_sloc=cur_bundle.total_sloc)
     base_score = _scalar_objective(base_vec)
     best_score = base_score
@@ -100,7 +101,7 @@ def tune_bundle_params(
         cand_bundle = PolicyBundle(
             policy_code=bundle.policy_code, skills=bundle.skills, params=cand_params
         )
-        c_eps, _ = pool.evaluate(cand_bundle, dev_seeds, cohort_id=f"tune_{i}", store_replay=False)
+        c_eps, _ = pool.evaluate(cand_bundle, dev_seeds, cohort_id=f"tune_{i}", store_replay=False, max_steps=max_steps)
         evals_done += 1
         c_vec = VectorScore.from_episodes(c_eps, total_sloc=cand_bundle.total_sloc)
         if c_vec.exception_rate > 0.0 or c_vec.stall_rate > base_vec.stall_rate + 0.05 + 1e-9:

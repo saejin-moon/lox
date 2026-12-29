@@ -434,7 +434,7 @@ class OxEngine:
             self.archive.record_no_promotion(mode=sel_mode)
 
         cur_tv = self.archive.trunk.vector
-        tuner_ready = cur_tv.mean_depth >= float(self.cfg.tune_min_depth) and cur_tv.stall_rate <= 0.05
+        tuner_ready = cur_tv.mean_depth >= float(self.cfg.tune_min_depth) and cur_tv.stall_rate <= 0.08
         if (
             self.cfg.tune_evals > 0
             and tuner_ready
@@ -446,6 +446,7 @@ class OxEngine:
                 dev_seeds,
                 budget_evals=self.cfg.tune_evals,
                 seed=10_000 + gen_idx,
+                max_steps=self.cfg.dev_max_steps,
             )
             t_promoted = False
             if t_res.improved:
@@ -496,22 +497,23 @@ class OxEngine:
 
         if phase in ("BUILD", "REBUILD"):
             ep_idx = 1 if (phase == "BUILD" and gen_idx == 1) else self.store.next_epoch_idx()
-            ep_vec = gate_verdict.cand_vec.to_dict() if gate_verdict else self.archive.trunk.vector.to_dict()
-            ep_hash = (
-                raw_branches[0].bundle.policy_hash
-                if raw_branches and raw_branches[0].bundle is not None
-                else self.archive.trunk.policy_hash
-            )
-            ep_sloc = (
-                raw_branches[0].bundle.total_sloc
-                if raw_branches and raw_branches[0].bundle is not None
-                else self.archive.trunk.bundle.total_sloc
-            )
-            ep_acts = (
-                _action_summary(gate_verdict.cand_episodes, top_k=8)
-                if gate_verdict and gate_verdict.cand_episodes
-                else _action_summary(base_eps, top_k=8)
-            )
+            cand_b = raw_branches[0].bundle if raw_branches else None
+            if cand_b is None:
+                ep_hash = "INVALID"
+                ep_sloc = 0
+                ep_bd: float | None = None
+                ep_vec: dict[str, Any] = {}
+                ep_acts = "(failed build)"
+            else:
+                ep_hash = cand_b.policy_hash
+                ep_sloc = cand_b.total_sloc
+                ep_bd = bench_d if promoted else None
+                ep_vec = gate_verdict.cand_vec.to_dict() if gate_verdict else {}
+                ep_acts = (
+                    _action_summary(gate_verdict.cand_episodes, top_k=8)
+                    if gate_verdict and gate_verdict.cand_episodes
+                    else "(unscored)"
+                )
             self.store.save_epoch(
                 epoch_idx=ep_idx,
                 start_gen=self._epoch_start_gen if phase == "BUILD" else gen_idx,
@@ -519,7 +521,7 @@ class OxEngine:
                 mode=phase,
                 policy_hash=ep_hash,
                 total_sloc=ep_sloc,
-                bench_depth=bench_d,
+                bench_depth=ep_bd,
                 peak_depth=self._epoch_peak_depth,
                 vector=ep_vec,
                 action_summary=ep_acts,

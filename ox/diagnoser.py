@@ -17,6 +17,8 @@ from typing import Any
 from ox.actions import NATIVE_VERBS
 from ox.types import EpisodeRecord, SkillStats, SnapshotRecord
 
+_COMPASS_ACTIONS = frozenset({"N", "E", "S", "W", "NE", "SE", "SW", "NW"})
+
 
 def _verb_head(label: str) -> str:
     if label.startswith("seq(") and label.endswith(")"):
@@ -24,6 +26,22 @@ def _verb_head(label: str) -> str:
     if label.startswith("#"):
         return label[1:].split("+", 1)[0].split("\n", 1)[0].strip().upper()
     return label
+
+
+def non_compass_action_summary(episodes: list[EpisodeRecord], *, top_k: int = 12) -> str:
+    """Summarizes non-movement verb/seq actions so rare verbs aren't buried behind compass moves."""
+    agg: Counter[str] = Counter()
+    total_all = 0
+    for e in episodes:
+        for k, cnt in (e.action_hist or {}).items():
+            c = int(cnt)
+            total_all += c
+            if k not in _COMPASS_ACTIONS:
+                agg[k] += c
+    if not agg:
+        return "(none)"
+    denom = max(1, total_all)
+    return ", ".join(f"{k}:{v}({v / denom:.2%})" for k, v in agg.most_common(max(1, int(top_k))))
 
 
 def _flatten_episode_features(ep: EpisodeRecord) -> dict[str, Any]:
@@ -200,6 +218,17 @@ def build_diagnostic_packet(
                 f"\n> **Idle bottleneck:** `{top_nm}` consumes **{top_share:.0%}** of all steps "
                 f"with only **{top_move:.0%}** movement — prioritize activating/expanding exploration or doors/search."
             )
+        thrash_alerts = [
+            f"`{nm}` ({s.activations / tot_act:.0%} share, osc={s.oscillations}, mv={s.pos_moves / max(1, s.activations):.0%})"
+            for nm, s in sorted(sk_agg.items(), key=lambda kv: -kv[1].oscillations)
+            if (s.activations / tot_act) >= 0.15
+            and ((s.oscillations / max(1, s.activations)) >= 0.03 or s.oscillations >= 200)
+        ]
+        if thrash_alerts:
+            lines.append(
+                f"\n> **Thrash / oscillation bottleneck:** {', '.join(thrash_alerts[:3])} — "
+                "inspect targets/filters (e.g., swapping with non-hostiles, blocked doors, or path bounce)."
+            )
         lines.append("\n### Per-Option Attribution")
         lines.append("| option | share | mean_dt | mean_dhp | move% | zturn% | osc | overrides |")
         lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
@@ -265,16 +294,27 @@ def build_diagnostic_packet(
         for _sc, k, desc in scored[: max(1, int(top_k_diff))]:
             lines.append(f"- `{k}`: {desc}")
 
-    # 4. Native verb coverage
+    # 4. Native verb coverage (incl. rare <0.1% verbs & non-compass breakdown)
     used_verbs: Counter[str] = Counter()
+    total_actions = 0
     for e in episodes:
         for k, cnt in (e.action_hist or {}).items():
+            c = int(cnt)
+            total_actions += c
             head = _verb_head(k)
-            if head in NATIVE_VERBS and int(cnt) > 0:
-                used_verbs[head] += int(cnt)
+            if head in NATIVE_VERBS and c > 0:
+                used_verbs[head] += c
     untouched = [v for v in NATIVE_VERBS if used_verbs.get(v, 0) == 0]
+    rare = [
+        f"{v}:{used_verbs[v]}({used_verbs[v] / max(1, total_actions):.3%})"
+        for v in NATIVE_VERBS
+        if 0 < used_verbs.get(v, 0) and (used_verbs[v] / max(1, total_actions)) < 0.001
+    ]
     active_str = ", ".join(f"{v}:{c}" for v, c in used_verbs.most_common(12)) or "(none)"
     lines.append(f"- Active native verbs: {active_str}")
+    lines.append(f"- Non-compass actions: {non_compass_action_summary(episodes, top_k=12)}")
+    if rare:
+        lines.append(f"- Barely-used verbs (<0.1%): {', '.join(rare)}")
     if untouched:
         lines.append(f"- Untouched verbs (0% used, diagnostic only): {', '.join(untouched)}")
 

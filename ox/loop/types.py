@@ -61,7 +61,7 @@ class OxConfig:
     rebuild_margin: float = 0.15
     tune_evals: int = 12
     tune_interval: int = 6
-    tune_min_depth: float = 2.0
+    tune_min_depth: float = 1.25
     distill_interval: int = 6
     distill_sloc_trigger: int = 850
     distill_min_cut: float = 0.15

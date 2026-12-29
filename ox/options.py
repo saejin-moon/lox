@@ -148,6 +148,7 @@ class OptionScheduler:
         # Notify Options cleanly when transitioning floors so per-floor state never goes stale.
         delta: EventDelta | None = getattr(obs, "delta", None)
         if delta is not None and delta.level_changed:
+            self.active_name = None
             for opt in self.options:
                 reset_fn = getattr(opt, "on_level_change", None)
                 if callable(reset_fn):

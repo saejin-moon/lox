@@ -43,7 +43,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--rebuild-margin", type=float, default=0.15)
     p.add_argument("--tune-evals", type=int, default=12)
     p.add_argument("--tune-interval", type=int, default=6)
-    p.add_argument("--tune-min-depth", type=float, default=2.0)
+    p.add_argument("--tune-min-depth", type=float, default=1.25)
     p.add_argument("--distill-interval", type=int, default=6)
     p.add_argument("--distill-sloc", type=int, default=850)
 
@@ -53,7 +53,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--base-url", default=None)
     p.add_argument("--api-key", default=None)
     p.add_argument("--reasoning-effort", default="medium")
-    p.add_argument("--reasoning-max-tokens", type=int, default=131072)
+    p.add_argument("--reasoning-max-tokens", type=int, default=32768)
     p.add_argument("--max-tokens", type=int, default=262144)
 
     # Optional Architect overrides
@@ -62,7 +62,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--architect-base-url", default=None)
     p.add_argument("--architect-api-key", default=None)
     p.add_argument("--architect-reasoning-effort", default="high")
-    p.add_argument("--architect-reasoning-max-tokens", type=int, default=131072)
+    p.add_argument("--architect-reasoning-max-tokens", type=int, default=32768)
     p.add_argument("--architect-max-tokens", type=int, default=262144)
     return p.parse_args(argv)
 

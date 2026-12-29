@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from ox.archive import ParetoArchive
-from ox.diagnoser import DiagnosticPacket, aggregate_skill_stats
+from ox.diagnoser import (
+    DiagnosticPacket,
+    aggregate_skill_stats,
+    non_compass_action_summary,
+)
 from ox.gate import GateVerdict
 from ox.llm import ReasoningOverflowError, normalize_assistant_message, parse_args
 from ox.loop.types import BranchResult, Hypothesis, OxConfig, _action_summary
@@ -74,11 +78,13 @@ def _run_tool_loop(
     max_turns: int,
     final_turn_prompt: str,
     log_label: str,
+    retry_on_overflow: bool = False,
 ) -> tuple[str, int]:
     notes = ""
     turns = 0
     seen_calls: set[tuple[str, str]] = set()
     limit = max(1, int(max_turns))
+    retried = False
     for turn in range(limit):
         turns += 1
         if turn == limit - 1 and turn > 0:
@@ -88,6 +94,18 @@ def _run_tool_loop(
         except ReasoningOverflowError as exc:
             _LOG.warning("%s overflow turn %d: %s", log_label, turn + 1, exc)
             notes = f"ReasoningOverflowError: {exc}"
+            if retry_on_overflow and not retried:
+                retried = True
+                msgs.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your previous turn aborted due to a reasoning loop/overflow. "
+                            "Skip extended planning and call `write_file` (or your next concrete tool) immediately."
+                        ),
+                    }
+                )
+                continue
             break
         content = str(resp.get("content") or "").strip()
         if content:
@@ -118,6 +136,15 @@ def run_judge(
 
     c_acts = _action_summary(metrics.cand_episodes, top_k=10)
     i_acts = _action_summary(metrics.inc_episodes, top_k=10)
+    c_verbs = non_compass_action_summary(metrics.cand_episodes, top_k=10)
+    i_verbs = non_compass_action_summary(metrics.inc_episodes, top_k=10)
+    bb = archive.slots.get("best_bench")
+    bb_line = (
+        f"- **best_bench anchor**: g{bb.generation} `{bb.policy_hash[:8]}` bench=`{bb.vector.mean_depth:.3f}` "
+        f"p90=`{bb.vector.p90_depth:.1f}` stall=`{bb.vector.stall_rate:.1%}` sloc=`{bb.vector.total_sloc}`"
+        if bb is not None
+        else "- **best_bench anchor**: (none yet)"
+    )
     c_dc = Counter(
         str((e.end_state or {}).get("death_cause") or e.terminal_reason) for e in metrics.cand_episodes
     ).most_common(5)
@@ -133,6 +160,7 @@ def run_judge(
             f"Hypothesis / summary: {winner.hyp.brief[:300]}\nImplementer notes: {winner.notes[:400]}",
             (
                 f"### Paired Unseen-Seed Comparison (n={metrics.n_pairs}, step=0, max_steps={cfg.max_steps})\n"
+                f"{bb_line}\n"
                 f"- **depth**: `{iv.mean_depth:.3f} -> {cv.mean_depth:.3f}` (`d={metrics.mean_delta:+.3f}`, `{metrics.wins}W-{metrics.losses}L-{metrics.ties}T`, `t={metrics.t_stat:.2f}`, `p={metrics.p_value:.4f}`)\n"
                 f"- **p90_depth**: `{iv.p90_depth:.1f} -> {cv.p90_depth:.1f}`\n"
                 f"- **dungeons_seen**: `{iv.mean_dungeons:.3f} -> {cv.mean_dungeons:.3f}`\n"
@@ -143,7 +171,11 @@ def run_judge(
                 f"- **exception_rate**: `{iv.exception_rate:.1%} -> {cv.exception_rate:.1%}`\n"
                 f"- **total_sloc**: `{iv.total_sloc} -> {cv.total_sloc}`"
             ),
-            f"### Behavior\n- Trunk actions: {i_acts}\n- Cand actions:  {c_acts}\n- Cand Options:  {sk_md or '(none)'}\n- Cand end causes: {c_dc}",
+            (
+                f"### Behavior\n- Trunk actions: {i_acts}\n- Cand actions:  {c_acts}\n"
+                f"- Trunk verbs:   {i_verbs}\n- Cand verbs:    {c_verbs}\n"
+                f"- Cand Options:  {sk_md or '(none)'}\n- Cand end causes: {c_dc}"
+            ),
             "### Archive\n" + archive.format_summary(),
             "Call `decide_candidate(decision, rationale)` with one of `promote`, `keep_niche`, `reject`, `rebuild`.",
         ]
@@ -184,10 +216,19 @@ def run_retrospective(
     failed_md = store.failed_ideas_summary(limit=10)
     knowledge_md = store.render_knowledge_md(limit=16)
     act_sum = _action_summary(base_eps, top_k=10)
+    verb_sum = non_compass_action_summary(base_eps, top_k=12)
+    bb = archive.slots.get("best_bench")
+    bb_fact = (
+        f"Best bench ever: g{bb.generation} `{bb.policy_hash[:8]}` bench={bb.vector.mean_depth:.3f} "
+        f"p90={bb.vector.p90_depth:.1f} stall={bb.vector.stall_rate:.1%} sloc={bb.vector.total_sloc}"
+        if bb is not None
+        else "Best bench ever: (none yet)"
+    )
     user_msg = "\n\n".join(
         p
         for p in [
             f"Current Generation: {gen_idx} | Stalled gens: {archive.gens_since_promotion} | Trunk SLOC: {archive.trunk.bundle.total_sloc} | Actions: {act_sum}",
+            f"### Factual Anchors\n- {bb_fact}\n- Top hazard: {packet.top_hazard or 'unknown'}\n- Non-compass actions: {verb_sum}",
             "### Past Epochs\n" + epochs_md,
             "### Current Archive\n" + archive.format_summary(),
             "### Verified Environment Facts\n" + knowledge_md,
@@ -279,6 +320,7 @@ def run_clean_slate_build(
                 "then summarize across core/meta/macro/meso/micro."
             ),
             log_label=mode,
+            retry_on_overflow=True,
         )
 
         # Verify clean-slate build passes validation; allow up to 2 quick repair turns on failure.
@@ -406,7 +448,7 @@ def run_architect(
                         trunk_h = archive.trunk.policy_hash
                         niches = [
                             sk
-                            for sk in ("deepest", "explorer", "fighter", "leanest")
+                            for sk in ("best_bench", "deepest", "explorer", "fighter", "leanest")
                             if sk in archive.slots
                             and archive.slots[sk].policy_hash != trunk_h
                             and archive.choose_parent(sk).slot_key == sk

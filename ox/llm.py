@@ -217,6 +217,21 @@ def _record_usage(usage: UsageStats | None, role: str, u: dict[str, Any]) -> tup
     return p_tok, ca_tok, c_tok, r_tok, cost
 
 
+def _has_repetition_loop(text: str) -> str | None:
+    """Detects degenerate CoT repetition loops (e.g. 'Let me write.' repeated 8+ times)."""
+    lines = [ln.strip() for ln in text.splitlines() if len(ln.strip()) >= 6]
+    if len(lines) < 12:
+        return None
+    tail = lines[-24:]
+    counts: dict[str, int] = {}
+    for ln in tail:
+        c = counts.get(ln, 0) + 1
+        if c >= 8:
+            return ln[:80]
+        counts[ln] = c
+    return None
+
+
 def _consume_sse_stream(
     resp: httpx.Response,
     *,
@@ -225,12 +240,13 @@ def _consume_sse_stream(
     role: str,
     on_abort: Any = None,
 ) -> dict[str, Any]:
-    """Reads an OpenAI/OpenRouter SSE stream and aborts immediately if reasoning exceeds `rmax`."""
+    """Reads an OpenAI/OpenRouter SSE stream and aborts on rmax overflow or CoT repetition loops."""
     char_limit = max(1, int(rmax)) * 4
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     reasoning_details: list[Any] = []
     reasoning_chars = 0
+    next_rep_check = 1200
     tool_calls_by_idx: dict[int, dict[str, Any]] = {}
     finish = ""
     last_usage: dict[str, Any] = {}
@@ -304,6 +320,22 @@ def _consume_sse_stream(
                         slot["function"]["arguments"] += str(fn_d["arguments"])
 
         has_visible = bool("".join(content_parts).strip() or tool_calls_by_idx)
+        if not has_visible and reasoning_chars >= next_rep_check:
+            next_rep_check = reasoning_chars + 400
+            rep = _has_repetition_loop("".join(reasoning_parts[-80:]))
+            if rep is not None:
+                est_tok = max(1, reasoning_chars // 4)
+                if usage is not None:
+                    usage.add(role, prompt=0, cached=0, completion=est_tok, reasoning=est_tok, cost=0.0)
+                if callable(on_abort):
+                    on_abort(
+                        reasoning_text="".join(reasoning_parts),
+                        content_text="".join(content_parts),
+                        est_tokens=est_tok,
+                    )
+                raise ReasoningOverflowError(
+                    f"Aborted stream: reasoning repetition loop detected (~{est_tok} tokens, repeated {rep!r})."
+                )
         if not has_visible and reasoning_chars > char_limit:
             est_tok = max(int(rmax) + 1, reasoning_chars // 4)
             if usage is not None:
@@ -339,7 +371,7 @@ class ModelConfig:
     base_url: str | None = None
     max_tokens: int = 262144
     reasoning_effort: str = "medium"
-    reasoning_max_tokens: int | None = 131072
+    reasoning_max_tokens: int | None = 32768
     temperature: float = 0.3
 
     def make_caller(
