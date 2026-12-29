@@ -123,6 +123,15 @@ _FORBIDDEN_SQL = re.compile(
     r"\b(insert|update|delete|drop|alter|truncate|create|attach|detach|copy|merge|export|import|install|load|set|pragma|call|vacuum|checkpoint|prepare|execute)\b",
     re.IGNORECASE,
 )
+_CHANGELOG_FACT_RE = re.compile(
+    r"(\b(params?|options?|implemented|patched|refactored|i added|we added|now scales|now returns)\b|"
+    r"[A-Za-z_]+Option\b|\.py\b|\.(step|score|can_run)\s*\()",
+    re.IGNORECASE,
+)
+
+
+def _is_policy_changelog_note(text: str) -> bool:
+    return bool(_CHANGELOG_FACT_RE.search(text))
 _FORBIDDEN_FN = re.compile(
     r"\b(read_text|read_csv|read_csv_auto|read_parquet|read_json|read_json_auto|read_ndjson|read_ndjson_auto|read_xlsx|read_blob|sniff_csv|parse_path|glob|http_get|getenv|current_setting|duckdb_secrets|duckdb_settings|duckdb_databases|duckdb_tables|duckdb_functions|duckdb_columns|sqlite_master|information_schema)\b",
     re.IGNORECASE,
@@ -439,6 +448,12 @@ class OxStore:
         clean = " ".join(str(text or "").strip().split())
         if not clean or len(clean) < 8:
             return False, "Error: fact text must be at least 8 characters."
+        if _is_policy_changelog_note(clean):
+            return (
+                False,
+                "Error: `record_fact` is ONLY for objective environment/game mechanics, "
+                "NOT policy edits, Option names, PARAMS, or patch summaries.",
+            )
         run = self.get_run(evidence_run_id)
         if run is not None:
             if evidence_step < 0 or evidence_step > max(0, run.steps):
@@ -493,9 +508,9 @@ class OxStore:
         ]
 
     def render_knowledge_md(self, *, limit: int = 20) -> str:
-        facts = self.list_facts(limit=limit)
+        facts = [f for f in self.list_facts(limit=limit * 3) if not _is_policy_changelog_note(f.text)][:limit]
         if not facts:
-            return "(no verified facts yet — use `record_fact` when you confirm a mechanic via trace/SQL)"
+            return "(no verified facts yet — use `record_fact` when you confirm an environment mechanic via trace/SQL)"
         return "\n".join(
             f"- [g{f.created_gen} `{f.evidence_run_id}`@{f.evidence_step}] {f.text}"
             for f in facts

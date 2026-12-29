@@ -180,6 +180,15 @@ def test_sql_guard_store_and_witness_knowledge(tmp_path: Path) -> None:
     ])
     ok_snap, _ = store.record_fact(text="Corpse under player is hidden by @", evidence_run_id="sn_test1", evidence_step=20, created_gen=1)
     assert ok_snap is True
+    # Policy changelog spam is rejected and filtered out of render_knowledge_md
+    ok_spam, _ = store.record_fact(
+        text="EatOption.score() now scales with hunger_state using PARAM eat_bonus",
+        evidence_run_id="sn_test1",
+        evidence_step=20,
+        created_gen=1,
+    )
+    assert ok_spam is False
+    assert "EatOption" not in store.render_knowledge_md()
 
 
 def test_diagnoser_hazard_option_attrib_and_autodiff() -> None:

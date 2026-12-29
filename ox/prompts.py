@@ -132,7 +132,7 @@ IMPLEMENTER_TOOLS = _READ_TOOLS + [
     _fn("delete_file", "Delete an unused skill file.", {"path": {"type": "string"}}, ["path"]),
     _fn(
         "record_fact",
-        "Persist a verified environment mechanic into the witness-gated knowledge base (pass a valid run_id or snap_id).",
+        "Persist ONLY objective environment/game mechanics confirmed via trace/SQL (pass a valid run_id or snap_id). NEVER record your own code edits, Option names, or PARAMS.",
         {
             "text": {"type": "string"},
             "evidence_run_id": {"type": "string", "description": "Valid run_id or snap_id witness."},

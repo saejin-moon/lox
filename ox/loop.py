@@ -255,6 +255,28 @@ class OxEngine:
                             br = str(item.get("brief") or f"Improve ({md}).")
                             hyps.append(Hypothesis(mode=md, parent_slot=ps, target_module=tm, snapshot_ids=sids, brief=br))
                     if hyps:
+                        # Enforce MAP-Elites parent diversity: if K>=3 and every hypothesis
+                        # targets trunk while distinct non-trunk niches exist, route the last
+                        # branch to a rotating eligible niche (pure island evolution).
+                        if len(hyps) >= 3 and all(h.parent_slot == "trunk" for h in hyps):
+                            trunk_h = self.archive.trunk.policy_hash
+                            niches = [
+                                sk
+                                for sk in ("deepest", "explorer", "fighter", "leanest")
+                                if sk in self.archive.slots
+                                and self.archive.slots[sk].policy_hash != trunk_h
+                                and self.archive.choose_parent(sk).slot_key == sk
+                            ]
+                            if niches:
+                                pick = niches[int(gen_idx) % len(niches)]
+                                last = hyps[-1]
+                                hyps[-1] = Hypothesis(
+                                    mode=last.mode,
+                                    parent_slot=pick,
+                                    target_module=last.target_module,
+                                    snapshot_ids=last.snapshot_ids,
+                                    brief=last.brief,
+                                )
                         return hyps
                     msgs.append({"role": "tool", "tool_call_id": tc.get("id", nm), "name": nm, "content": "Error: hypotheses list was empty."})
                     continue
