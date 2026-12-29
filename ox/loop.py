@@ -88,7 +88,7 @@ class OxConfig:
     architect_turns: int = 2
     builder_turns: int = 10
     tune_evals: int = 12
-    tune_interval: int = 1
+    tune_interval: int = 4
     distill_interval: int = 6
     distill_sloc_trigger: int = 850
     distill_min_cut: float = 0.15
@@ -193,17 +193,21 @@ class OxEngine:
     ) -> list[Hypothesis]:
         k = max(1, int(self.cfg.fan_out))
         history_md = self.store.recent_history(limit=8)
+        failed_md = self.store.failed_ideas_summary(limit=8)
         knowledge_md = self.store.render_knowledge_md(limit=16)
         user_msg = "\n\n".join(
-            [
+            p
+            for p in [
                 f"Generation: {gen_idx} | Requested hypotheses K={k} | Suggested mode: `{default_mode}` | Top hazard: `{packet.top_hazard or 'none'}`",
                 "### Behavioral MAP-Elites Archive\n" + self.archive.format_summary(),
                 "### Verified Knowledge Base\n" + knowledge_md,
                 "### Recent History\n" + history_md,
+                ("### Failed Ideas Ledger (do not repeat unchanged)\n" + failed_md) if failed_md else "",
                 packet.markdown,
                 "### Current Trunk Workspace\n" + tools.describe_workspace(),
                 f"Call `submit_hypotheses` with {k} orthogonal, falsifiable hypotheses (target different Options/mechanisms when possible).",
             ]
+            if p
         )
         msgs: list[dict[str, Any]] = [
             {"role": "system", "content": ARCHITECT_PROMPT},
@@ -554,7 +558,7 @@ class OxEngine:
         else:
             self.archive.record_no_promotion(mode=sel_mode)
 
-        # 0-token black-box PARAMS tuning pass on winning/periodic trunk.
+        # 0-token black-box PARAMS tuning pass only after promotion or every `tune_interval` gens.
         if (
             self.cfg.tune_evals > 0
             and (promoted or (self.cfg.tune_interval > 0 and gen_idx % self.cfg.tune_interval == 0))

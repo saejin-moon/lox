@@ -635,3 +635,73 @@ def test_stall_safe_ranking_and_numpy_submod_ast_reject(tmp_path: Path) -> None:
     assert "fighter" in inserted
     assert "deepest" in inserted
     assert "leanest" not in inserted
+
+
+def test_sequential_gate_futility_early_confirm_and_idle_alert(tmp_path: Path) -> None:
+    base_b = PolicyBundle(policy_code=STARTER_POLICY)
+    dead_b = PolicyBundle(policy_code=STARTER_POLICY + "\n# DEAD_TIE\n")
+    big_win_b = PolicyBundle(policy_code=STARTER_POLICY + "\n# BIG_WIN\n")
+
+    class _SeqPool:
+        def evaluate(
+            self,
+            bundle: PolicyBundle,
+            seeds: list[int],
+            *,
+            cohort_id: str,
+            generation: int = 0,
+            store_replay: bool = False,
+            max_steps: int | None = None,
+            capture_snapshots: bool = False,
+        ) -> tuple[list[EpisodeRecord], list[Any]]:
+            _ = (generation, store_replay, max_steps, capture_snapshots)
+            if "BIG_WIN" in bundle.policy_code:
+                d, sc = 2.0, 200.0
+            else:
+                d, sc = 1.0, 100.0
+            return (
+                [
+                    EpisodeRecord(
+                        run_id=f"{cohort_id}_{s}", policy_hash=bundle.policy_hash, seed=s,
+                        depth=d, score=sc, xp_level=1, dungeons_seen=1,
+                        steps=50, turns=45, terminal_reason="death",
+                    )
+                    for s in seeds
+                ],
+                [],
+            )
+
+    # Dead tie stops immediately at n=32 (never wastes 384 episodes!)
+    gv_fut = run_adaptive_gate(dead_b, base_b, _SeqPool(), seed_start=100, screen_n=32, confirm_n=192)  # type: ignore[arg-type]
+    assert gv_fut.promoted is False
+    assert gv_fut.status == "REJECT_FUTILITY"
+    assert gv_fut.n_pairs == 32
+
+    # Overwhelming depth win promotes early at n=64 (never wastes 192!)
+    gv_win = run_adaptive_gate(big_win_b, base_b, _SeqPool(), seed_start=200, screen_n=32, confirm_n=192)  # type: ignore[arg-type]
+    assert gv_win.promoted is True
+    assert gv_win.n_pairs == 64
+    assert "early-confirm" in gv_win.reason
+
+    # Diagnoser emits Idle bottleneck alert when wait >= 40% with ~0% movement
+    eps = [
+        EpisodeRecord(
+            run_id=f"i{i}", policy_hash="h", seed=i, depth=1.0, score=0.0, xp_level=1,
+            dungeons_seen=1, steps=100, turns=100, terminal_reason="death",
+            skill_stats={"wait": {"name": "wait", "activations": 80, "sum_turn_delta": 80, "sum_hp_delta": -5, "pos_moves": 0, "zero_turn_stalls": 0, "oscillations": 0, "overrides": 0}},
+        )
+        for i in range(4)
+    ]
+    pkt = build_diagnostic_packet(eps, [])
+    assert "Idle bottleneck" in pkt.markdown
+
+    # failed_ideas_summary surfaces rejected gens cleanly
+    st = OxStore(str(tmp_path / "fi.duckdb"))
+    st.save_generation(
+        gen_idx=1, mode="PATCH", parent_slot="trunk", parent_hash="abc",
+        hypotheses=[{"target_module": "skills/descend.py", "brief": "Add door opening"}],
+        selected_summary="s", promoted=False, promoted_slot="",
+        gate={"status": "REJECT_STALL"}, vector={}, usage={}, bench_depth=1.0, bench_p90=1.0,
+    )
+    fi = st.failed_ideas_summary()
+    assert "G1 [REJECT_STALL]" in fi and "skills/descend.py" in fi

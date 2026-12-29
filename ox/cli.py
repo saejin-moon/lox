@@ -36,7 +36,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--architect-turns", type=int, default=2)
     p.add_argument("--builder-turns", type=int, default=10)
     p.add_argument("--tune-evals", type=int, default=12)
-    p.add_argument("--tune-interval", type=int, default=1)
+    p.add_argument("--tune-interval", type=int, default=4)
     p.add_argument("--distill-interval", type=int, default=6)
     p.add_argument("--distill-sloc", type=int, default=850)
 

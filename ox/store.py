@@ -597,6 +597,35 @@ class OxStore:
         finally:
             con.close()
 
+    def failed_ideas_summary(self, limit: int = 8) -> str:
+        if not os.path.exists(self.db_path):
+            return ""
+        with self._lock:
+            con = self.connect(read_only=True)
+            try:
+                rows = con.execute(
+                    """
+                    SELECT gen_idx, gate_json, hypotheses_json
+                    FROM generations WHERE promoted = false ORDER BY gen_idx DESC LIMIT ?
+                    """,
+                    [max(1, int(limit))],
+                ).fetchall()
+            finally:
+                con.close()
+        if not rows:
+            return ""
+        lines: list[str] = []
+        for gi, gj, hj in reversed(rows):
+            g = json.loads(str(gj or "{}"))
+            hyps = json.loads(str(hj or "[]"))
+            mods = ",".join(
+                sorted({str(h.get("target_module") or "policy.py") for h in hyps if isinstance(h, dict)})
+            ) or "-"
+            rsn = str(g.get("status") or "NO_CAND")
+            br = str((hyps[0] or {}).get("brief") if hyps and isinstance(hyps[0], dict) else "").replace("\n", " ")[:90]
+            lines.append(f"- G{gi} [{rsn}] ({mods}): {br}")
+        return "\n".join(lines)
+
     def recent_history(self, limit: int = 10) -> str:
         if not os.path.exists(self.db_path):
             return "(no prior generations)"

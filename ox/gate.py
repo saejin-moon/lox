@@ -147,45 +147,33 @@ def run_adaptive_gate(
 
     s1_n = max(4, int(screen_n))
     s2_n = max(s1_n, int(confirm_n))
-    s1_seeds = [int(seed_start) + i for i in range(s1_n)]
-    cand_eps, inc_eps = _eval_paired(s1_seeds)
+    # Sequential paired ladder (32 -> 64 -> 128 -> confirm_n) for fast futility rejection
+    # and early confirmation on overwhelming gains without wasting 384-episode dead ties.
+    ladder: list[int] = [s1_n]
+    for step_n in (64, 128, s2_n):
+        if step_n > ladder[-1] and step_n <= s2_n:
+            ladder.append(step_n)
 
-    cand_vec = VectorScore.from_episodes(cand_eps, total_sloc=candidate.total_sloc)
-    inc_vec = VectorScore.from_episodes(inc_eps, total_sloc=incumbent.total_sloc)
-    cand_desc = BehavioralDescriptor.from_episodes(cand_eps, sloc=candidate.total_sloc)
-    wins, losses, ties, deltas = _stats_for_pairs(cand_eps, inc_eps)
-    mean_d, t_stat, p_val = _one_sided_t_p(deltas)
-
-    if cand_vec.exception_rate > 0.0:
-        return GateVerdict(
-            False, "REJECT_EXCEPTION", len(cand_eps), wins, losses, ties,
-            mean_d, t_stat, p_val, cand_vec, inc_vec, cand_desc,
-            f"candidate raised exceptions ({cand_vec.exception_rate:.1%})",
-            cand_eps, inc_eps,
-        )
-
-    if cand_vec.stall_rate > inc_vec.stall_rate + float(max_stall_increase) + 1e-9:
-        return GateVerdict(
-            False, "REJECT_STALL", len(cand_eps), wins, losses, ties,
-            mean_d, t_stat, p_val, cand_vec, inc_vec, cand_desc,
-            f"stall spike ({cand_vec.stall_rate:.1%} vs {inc_vec.stall_rate:.1%})",
-            cand_eps, inc_eps,
-        )
-
+    cand_eps: list[EpisodeRecord] = []
+    inc_eps: list[EpisodeRecord] = []
+    loaded = 0
     screen_floor = -float(distill_margin) - 0.10 if mode == "DISTILL" else -0.15
-    if mean_d < screen_floor:
-        return GateVerdict(
-            False, "REJECT_SCREEN", len(cand_eps), wins, losses, ties,
-            mean_d, t_stat, p_val, cand_vec, inc_vec, cand_desc,
-            f"screen reject at n={len(cand_eps)} (d={mean_d:+.3f})",
-            cand_eps, inc_eps,
-        )
+    early_p = min(float(alpha) * 0.1, 0.01)
 
-    if s2_n > s1_n:
-        s2_seeds = [int(seed_start) + i for i in range(s1_n, s2_n)]
-        c2, i2 = _eval_paired(s2_seeds)
-        cand_eps.extend(c2)
-        inc_eps.extend(i2)
+    cand_vec = empty_v
+    inc_vec = empty_v
+    cand_desc = empty_d
+    wins = losses = ties = 0
+    mean_d = t_stat = 0.0
+    p_val = 1.0
+
+    for stage_i, target_n in enumerate(ladder):
+        batch_seeds = [int(seed_start) + i for i in range(loaded, target_n)]
+        c_b, i_b = _eval_paired(batch_seeds)
+        cand_eps.extend(c_b)
+        inc_eps.extend(i_b)
+        loaded = target_n
+
         cand_vec = VectorScore.from_episodes(cand_eps, total_sloc=candidate.total_sloc)
         inc_vec = VectorScore.from_episodes(inc_eps, total_sloc=incumbent.total_sloc)
         cand_desc = BehavioralDescriptor.from_episodes(cand_eps, sloc=candidate.total_sloc)
@@ -196,16 +184,45 @@ def run_adaptive_gate(
             return GateVerdict(
                 False, "REJECT_EXCEPTION", len(cand_eps), wins, losses, ties,
                 mean_d, t_stat, p_val, cand_vec, inc_vec, cand_desc,
-                f"candidate raised exceptions in stage-2 ({cand_vec.exception_rate:.1%})",
+                f"candidate raised exceptions ({cand_vec.exception_rate:.1%})",
                 cand_eps, inc_eps,
             )
         if cand_vec.stall_rate > inc_vec.stall_rate + float(max_stall_increase) + 1e-9:
             return GateVerdict(
                 False, "REJECT_STALL", len(cand_eps), wins, losses, ties,
                 mean_d, t_stat, p_val, cand_vec, inc_vec, cand_desc,
-                f"stall spike in stage-2 ({cand_vec.stall_rate:.1%} vs {inc_vec.stall_rate:.1%})",
+                f"stall spike ({cand_vec.stall_rate:.1%} vs {inc_vec.stall_rate:.1%})",
                 cand_eps, inc_eps,
             )
+
+        is_final = stage_i == len(ladder) - 1
+        if not is_final:
+            if mean_d < screen_floor:
+                return GateVerdict(
+                    False, "REJECT_SCREEN", len(cand_eps), wins, losses, ties,
+                    mean_d, t_stat, p_val, cand_vec, inc_vec, cand_desc,
+                    f"screen reject at n={len(cand_eps)} (d={mean_d:+.3f})",
+                    cand_eps, inc_eps,
+                )
+            # Early futility reject when every pair is flat on depth AND score shows zero lift.
+            if mode != "DISTILL" and len(cand_eps) >= 32 and wins == 0 and losses == 0:
+                _sw, _sl, _st, s_deltas = _stats_for_pairs(cand_eps, inc_eps, metric="score")
+                s_md, s_t, _s_p = _one_sided_t_p(s_deltas)
+                if s_md <= 0.0 or s_t < 0.5:
+                    return GateVerdict(
+                        False, "REJECT_FUTILITY", len(cand_eps), wins, losses, ties,
+                        mean_d, t_stat, p_val, cand_vec, inc_vec, cand_desc,
+                        f"futility stop at n={len(cand_eps)} (depth tied, score t={s_t:.2f})",
+                        cand_eps, inc_eps,
+                    )
+            # Early promotion on overwhelming depth evidence (Bonferroni-safe threshold).
+            if mode != "DISTILL" and len(cand_eps) >= 64 and mean_d > 0.0 and p_val <= early_p:
+                return GateVerdict(
+                    True, "PROMOTE", len(cand_eps), wins, losses, ties,
+                    mean_d, t_stat, p_val, cand_vec, inc_vec, cand_desc,
+                    f"early-confirm(depth) n={len(cand_eps)} d={mean_d:+.3f} t={t_stat:.2f} p={p_val:.4f}",
+                    cand_eps, inc_eps, metric="depth",
+                )
 
     if mode == "DISTILL":
         ok = mean_d >= -float(distill_margin)
@@ -225,7 +242,6 @@ def run_adaptive_gate(
         )
 
     if wins == 0 and losses == 0:
-        # Tighter alpha on tie-break metrics to avoid random-walk churn across repeated Tuner passes.
         tie_alpha = min(float(alpha), 0.05)
         for tie_metric in ("dungeons_seen", "score", "xp_level"):
             tw, tl, tt, td = _stats_for_pairs(cand_eps, inc_eps, metric=tie_metric)

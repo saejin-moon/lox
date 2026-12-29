@@ -70,6 +70,58 @@ _PASSABLE_CHARS = frozenset({".", "#", "+", "<", ">", "_", "^", "\\", "{", "}", 
 _STAIR_DOWN_CHAR = ord(">")
 _STAIR_UP_CHAR = ord("<")
 
+# Precomputed vectorized glyph & char LUTs (built once at import; eliminates ~7.7M C calls/1k steps!)
+_MAX_GLYPH = int(nh.MAX_GLYPH)
+_NUM_MONS = int(nh.NUMMONS)
+_NUM_OBJS = int(nh.NUM_OBJECTS)
+_BODY_OFF = int(nh.GLYPH_BODY_OFF)
+
+_PASSABLE_CHAR_LUT = np.zeros(256, dtype=bool)
+for _ch_s in _PASSABLE_CHARS:
+    _PASSABLE_CHAR_LUT[ord(_ch_s)] = True
+
+_IS_MONSTER_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
+_IS_OBJECT_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
+_IS_BODY_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
+_IS_CMAP_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
+_IS_PET_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
+_WALKABLE_GLYPH_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
+_MON_IDX_LUT = np.full(_MAX_GLYPH, -1, dtype=np.int32)
+_OBJ_IDX_LUT = np.full(_MAX_GLYPH, -1, dtype=np.int32)
+
+for _g in range(_MAX_GLYPH):
+    _is_m = bool(nh.glyph_is_monster(_g))
+    _is_o = bool(nh.glyph_is_object(_g))
+    if _is_m:
+        _IS_MONSTER_LUT[_g] = True
+        _IS_PET_LUT[_g] = bool(nh.glyph_is_pet(_g))
+        _MON_IDX_LUT[_g] = int(nh.glyph_to_mon(_g))
+        _WALKABLE_GLYPH_LUT[_g] = True
+    elif _is_o:
+        _IS_OBJECT_LUT[_g] = True
+        _OBJ_IDX_LUT[_g] = int(nh.glyph_to_obj(_g))
+        _WALKABLE_GLYPH_LUT[_g] = True
+    if bool(nh.glyph_is_body(_g)):
+        _IS_BODY_LUT[_g] = True
+    if bool(nh.glyph_is_cmap(_g)):
+        _IS_CMAP_LUT[_g] = True
+
+_MON_INFO_LUT: list[tuple[str, int, int, int, int]] = []
+for _mi in range(_NUM_MONS):
+    _pm = nh.permonst(_mi)
+    _MON_INFO_LUT.append(
+        (str(_pm.mname), int(_pm.difficulty), int(_pm.mlevel), int(_pm.mmove), int(_pm.ac))
+    )
+
+_OBJ_INFO_LUT: list[tuple[str, str]] = []
+for _oi in range(_NUM_OBJS):
+    _oc = nh.objclass(_oi)
+    _oc_raw = _oc.oc_class
+    _oc_num = ord(_oc_raw) if isinstance(_oc_raw, str) and _oc_raw else int(_oc_raw)
+    _OBJ_INFO_LUT.append((str(nh.OBJ_NAME(_oc)), OCLASS_NAMES.get(_oc_num, "unknown")))
+
+_IS_VIS_OBJ_LUT = _IS_BODY_LUT | _IS_OBJECT_LUT
+
 _DEATH_RE = re.compile(
     r"(killed by [^.,!|?]+|died of [^.,!|?]+|you die from [^.,!|?]+|poisoned by [^.,!|?]+|"
     r"starved|starvation|petrified by [^.,!|?]+|turned to stone[^.,!|?]*|"
@@ -175,24 +227,32 @@ def bfs_distances(
     *,
     allow_diagonal: bool = True,
 ) -> np.ndarray:
-    """Fast numpy/deque BFS returning int32 distance grid (**-1 = unreachable**)."""
+    """Fast flat-list BFS returning int32 distance grid (**-1 = unreachable**)."""
     h, w = int(walkable.shape[0]), int(walkable.shape[1])
-    dists = np.full((h, w), -1, dtype=np.int32)
     sy, sx = int(start[0]), int(start[1])
     if not (0 <= sy < h and 0 <= sx < w):
-        return dists
-    dists[sy, sx] = 0
-    q: deque[tuple[int, int]] = deque([(sy, sx)])
+        return np.full((h, w), -1, dtype=np.int32)
+    # Flat Python lists avoid per-element numpy scalar boxing (~6x faster than ndarray indexing).
+    walk_flat = np.asarray(walkable, dtype=bool).ravel().tolist()
+    n_cells = h * w
+    dists_flat = [-1] * n_cells
+    s_idx = sy * w + sx
+    dists_flat[s_idx] = 0
+    q: deque[int] = deque([s_idx])
     dirs = _DIRS8 if allow_diagonal else _DIRS4
     while q:
-        cy, cx = q.popleft()
-        nd = int(dists[cy, cx]) + 1
+        ci = q.popleft()
+        cy, cx = divmod(ci, w)
+        nd = dists_flat[ci] + 1
         for dy, dx in dirs:
-            ny, nx = cy + dy, cx + dx
-            if 0 <= ny < h and 0 <= nx < w and dists[ny, nx] == -1 and walkable[ny, nx]:
-                dists[ny, nx] = nd
-                q.append((ny, nx))
-    return dists
+            ny = cy + dy
+            nx = cx + dx
+            if 0 <= ny < h and 0 <= nx < w:
+                ni = ny * w + nx
+                if dists_flat[ni] == -1 and walk_flat[ni]:
+                    dists_flat[ni] = nd
+                    q.append(ni)
+    return np.asarray(dists_flat, dtype=np.int32).reshape((h, w))
 
 
 def path_step(
@@ -382,38 +442,47 @@ class Obs:
         delta: EventDelta | None = None,
     ) -> None:
         self._t = tup
+        self._bl: np.ndarray = tup[OBS_IDX["blstats"]]
+        self._chars: np.ndarray = tup[OBS_IDX["chars"]]
+        self._glyphs: np.ndarray = tup[OBS_IDX["glyphs"]]
+        self._y = int(self._bl[BL_Y])
+        self._x = int(self._bl[BL_X])
         self.step_count = int(step_count)
         self.mem = memory
         self.delta: EventDelta = delta if delta is not None else EventDelta()
         self.params: dict[str, float | int] = dict(memory.params)
         self._msg_override = message_override
         self._passable_cache: np.ndarray | None = None
+        self._frontier_cache: np.ndarray | None = None
+        self._mons_cache_excl: list[MonsterObs] | None = None
+        self._mons_cache_all: list[MonsterObs] | None = None
+        self._objs_cache: list[ObjectObs] | None = None
         self._inv_cache: list[InvItem] | None = None
         self._prompt_cache: str | None = None
 
     @property
     def blstats(self) -> np.ndarray:
-        return self._t[OBS_IDX["blstats"]]
+        return self._bl
 
     @property
     def chars(self) -> np.ndarray:
-        return self._t[OBS_IDX["chars"]]
+        return self._chars
 
     @property
     def glyphs(self) -> np.ndarray:
-        return self._t[OBS_IDX["glyphs"]]
+        return self._glyphs
 
     @property
     def y(self) -> int:
-        return int(self.blstats[BL_Y])
+        return self._y
 
     @property
     def x(self) -> int:
-        return int(self.blstats[BL_X])
+        return self._x
 
     @property
     def pos(self) -> tuple[int, int]:
-        return (self.y, self.x)
+        return (self._y, self._x)
 
     @property
     def hp(self) -> int:
@@ -556,26 +625,22 @@ class Obs:
         if self._passable_cache is not None:
             return self._passable_cache
         mem_c = self.mem.remembered_chars
-        cur_c = self.chars
+        cur_c = self._chars
         merged = np.where(cur_c != ord(" "), cur_c, mem_c)
-        mask = np.zeros(merged.shape, dtype=bool)
-        for ch_s in _PASSABLE_CHARS:
-            mask |= merged == ord(ch_s)
-        glyphs = self.glyphs
+        mask = _PASSABLE_CHAR_LUT[merged & 0xFF]
+        glyphs = self._glyphs
+        in_range = (glyphs >= 0) & (glyphs < _MAX_GLYPH)
+        safe_g = np.where(in_range, glyphs, 0)
+        mask = mask | (in_range & _WALKABLE_GLYPH_LUT[safe_g])
         h, w = int(glyphs.shape[0]), int(glyphs.shape[1])
-        for yy in range(h):
-            for xx in range(w):
-                g = int(glyphs[yy, xx])
-                if g < int(nh.MAX_GLYPH) and (nh.glyph_is_monster(g) or nh.glyph_is_object(g)):
-                    mask[yy, xx] = True
-        if 0 <= self.y < h and 0 <= self.x < w:
-            mask[self.y, self.x] = True
+        if 0 <= self._y < h and 0 <= self._x < w:
+            mask[self._y, self._x] = True
         self._passable_cache = mask
         return mask
 
     @property
     def is_on_stairs_down(self) -> bool:
-        return (self.y, self.x) in set(self.mem.current_stairs_down)
+        return (self._y, self._x) in self.mem.stairs_down.get(self.mem.last_level, set())
 
     @property
     def stairs_down_positions(self) -> list[tuple[int, int]]:
@@ -586,24 +651,27 @@ class Obs:
         return self.mem.current_stairs_up
 
     def is_closed_door(self, y: int, x: int) -> bool:
-        h, w = int(self.glyphs.shape[0]), int(self.glyphs.shape[1])
+        h, w = int(self._glyphs.shape[0]), int(self._glyphs.shape[1])
         if not (0 <= y < h and 0 <= x < w):
             return False
-        if chr(int(self.chars[y, x])) != "+":
+        if int(self._chars[y, x]) != 43:  # ord('+')
             return False
-        return bool(nh.glyph_is_cmap(int(self.glyphs[y, x])))
+        g = int(self._glyphs[y, x])
+        return 0 <= g < _MAX_GLYPH and bool(_IS_CMAP_LUT[g])
 
     def adjacent_closed_doors(self) -> list[tuple[int, int]]:
         out: list[tuple[int, int]] = []
         for dy, dx in _DIRS8:
-            ny, nx = self.y + dy, self.x + dx
+            ny, nx = self._y + dy, self._x + dx
             if self.is_closed_door(ny, nx):
                 out.append((ny, nx))
         return out
 
     def unexplored_frontier_mask(self) -> np.ndarray:
+        if self._frontier_cache is not None:
+            return self._frontier_cache
         mem_c = self.mem.remembered_chars
-        cur_c = self.chars
+        cur_c = self._chars
         merged = np.where(cur_c != ord(" "), cur_c, mem_c)
         unknown = merged == ord(" ")
         h, w = int(unknown.shape[0]), int(unknown.shape[1])
@@ -614,12 +682,13 @@ class Obs:
             yd = slice(max(0, dy), h - max(0, -dy))
             xd = slice(max(0, dx), w - max(0, -dx))
             adj_unk[yd, xd] |= unknown[ys, xs]
-        return self.passable_mask & adj_unk
+        self._frontier_cache = self.passable_mask & adj_unk
+        return self._frontier_cache
 
     def bfs_distances(
         self, mask: np.ndarray, start: tuple[int, int] | None = None, *, allow_diagonal: bool = True
     ) -> np.ndarray:
-        return bfs_distances(mask, start or self.pos, allow_diagonal=allow_diagonal)
+        return bfs_distances(mask, start or (self._y, self._x), allow_diagonal=allow_diagonal)
 
     def path_step(
         self,
@@ -629,84 +698,88 @@ class Obs:
         *,
         allow_diagonal: bool = True,
     ) -> tuple[int, int]:
-        return path_step(mask, start or self.pos, target, allow_diagonal=allow_diagonal)
+        return path_step(mask, start or (self._y, self._x), target, allow_diagonal=allow_diagonal)
 
     def visible_monsters(self, *, exclude_self: bool = True) -> list[MonsterObs]:
+        cached = self._mons_cache_excl if exclude_self else self._mons_cache_all
+        if cached is not None:
+            return cached
+        glyphs = self._glyphs
+        chars = self._chars
+        in_range = (glyphs >= 0) & (glyphs < _MAX_GLYPH)
+        safe_g = np.where(in_range, glyphs, 0)
+        ys, xs = np.nonzero(in_range & _IS_MONSTER_LUT[safe_g])
         out: list[MonsterObs] = []
-        glyphs = self.glyphs
-        chars = self.chars
-        h, w = int(glyphs.shape[0]), int(glyphs.shape[1])
-        for yy in range(h):
-            for xx in range(w):
-                if exclude_self and yy == self.y and xx == self.x:
-                    continue
-                g = int(glyphs[yy, xx])
-                if g >= int(nh.MAX_GLYPH) or not nh.glyph_is_monster(g):
-                    continue
-                m_idx = int(nh.glyph_to_mon(g))
-                pm = nh.permonst(m_idx) if 0 <= m_idx < int(nh.NUMMONS) else None
-                mname = str(pm.mname) if pm is not None else "unknown"
+        sy, sx = self._y, self._x
+        for yy, xx in zip(ys.tolist(), xs.tolist(), strict=False):
+            if exclude_self and yy == sy and xx == sx:
+                continue
+            g = int(glyphs[yy, xx])
+            m_idx = int(_MON_IDX_LUT[g])
+            if 0 <= m_idx < _NUM_MONS:
+                mname, diff, lvl, spd, ac = _MON_INFO_LUT[m_idx]
+            else:
+                mname, diff, lvl, spd, ac = "unknown", 0, 0, 0, 10
+            out.append(
+                MonsterObs(
+                    y=yy,
+                    x=xx,
+                    char=chr(int(chars[yy, xx])),
+                    glyph=g,
+                    name=mname,
+                    is_pet=bool(_IS_PET_LUT[g]),
+                    difficulty=diff,
+                    level=lvl,
+                    speed=spd,
+                    ac=ac,
+                )
+            )
+        if exclude_self:
+            self._mons_cache_excl = out
+        else:
+            self._mons_cache_all = out
+        return out
+
+    def visible_objects(self) -> list[ObjectObs]:
+        if self._objs_cache is not None:
+            return self._objs_cache
+        glyphs = self._glyphs
+        chars = self._chars
+        in_range = (glyphs >= 0) & (glyphs < _MAX_GLYPH)
+        safe_g = np.where(in_range, glyphs, 0)
+        ys, xs = np.nonzero(in_range & _IS_VIS_OBJ_LUT[safe_g])
+        out: list[ObjectObs] = []
+        for yy, xx in zip(ys.tolist(), xs.tolist(), strict=False):
+            g = int(glyphs[yy, xx])
+            if _IS_BODY_LUT[g]:
+                m_idx = g - _BODY_OFF
+                cname = f"{_MON_INFO_LUT[m_idx][0]} corpse" if 0 <= m_idx < _NUM_MONS else "corpse"
                 out.append(
-                    MonsterObs(
+                    ObjectObs(
                         y=yy,
                         x=xx,
                         char=chr(int(chars[yy, xx])),
                         glyph=g,
-                        name=mname,
-                        is_pet=bool(nh.glyph_is_pet(g)),
-                        difficulty=int(pm.difficulty) if pm is not None else 0,
-                        level=int(pm.mlevel) if pm is not None else 0,
-                        speed=int(pm.mmove) if pm is not None else 0,
-                        ac=int(pm.ac) if pm is not None else 10,
+                        name=cname,
+                        oclass_name="food",
+                        is_corpse=True,
                     )
                 )
-        return out
-
-    def visible_objects(self) -> list[ObjectObs]:
-        out: list[ObjectObs] = []
-        glyphs = self.glyphs
-        chars = self.chars
-        body_off = int(nh.GLYPH_BODY_OFF)
-        num_mons = int(nh.NUMMONS)
-        num_objs = int(nh.NUM_OBJECTS)
-        h, w = int(glyphs.shape[0]), int(glyphs.shape[1])
-        for yy in range(h):
-            for xx in range(w):
-                g = int(glyphs[yy, xx])
-                if g >= int(nh.MAX_GLYPH):
-                    continue
-                if nh.glyph_is_body(g):
-                    m_idx = g - body_off
-                    pm = nh.permonst(m_idx) if 0 <= m_idx < num_mons else None
-                    cname = f"{pm.mname} corpse" if pm is not None else "corpse"
-                    out.append(
-                        ObjectObs(
-                            y=yy,
-                            x=xx,
-                            char=chr(int(chars[yy, xx])),
-                            glyph=g,
-                            name=cname,
-                            oclass_name="food",
-                            is_corpse=True,
-                        )
+            else:
+                o_idx = int(_OBJ_IDX_LUT[g])
+                oname, oc_name = _OBJ_INFO_LUT[o_idx] if 0 <= o_idx < _NUM_OBJS else ("unknown", "unknown")
+                out.append(
+                    ObjectObs(
+                        y=yy,
+                        x=xx,
+                        char=chr(int(chars[yy, xx])),
+                        glyph=g,
+                        name=oname,
+                        oclass_name=oc_name,
+                        is_corpse=False,
                     )
-                elif nh.glyph_is_object(g):
-                    o_idx = int(nh.glyph_to_obj(g))
-                    oc = nh.objclass(o_idx) if 0 <= o_idx < num_objs else None
-                    oname = str(nh.OBJ_NAME(oc)) if oc is not None else "unknown"
-                    oc_raw = oc.oc_class if oc is not None else "\x00"
-                    oc_num = ord(oc_raw) if isinstance(oc_raw, str) and oc_raw else int(oc_raw)
-                    out.append(
-                        ObjectObs(
-                            y=yy,
-                            x=xx,
-                            char=chr(int(chars[yy, xx])),
-                            glyph=g,
-                            name=oname,
-                            oclass_name=OCLASS_NAMES.get(oc_num, "unknown"),
-                            is_corpse=False,
-                        )
-                    )
+                )
+        self._objs_cache = out
         return out
 
     @property

@@ -192,6 +192,14 @@ def build_diagnostic_packet(
     sk_agg = aggregate_skill_stats(episodes)
     if sk_agg:
         tot_act = sum(s.activations for s in sk_agg.values()) or 1
+        top_nm, top_st = max(sk_agg.items(), key=lambda kv: kv[1].activations)
+        top_share = top_st.activations / tot_act
+        top_move = top_st.pos_moves / max(1, top_st.activations)
+        if top_share >= 0.40 and top_move <= 0.05:
+            lines.append(
+                f"\n> **Idle bottleneck:** `{top_nm}` consumes **{top_share:.0%}** of all steps "
+                f"with only **{top_move:.0%}** movement — prioritize activating/expanding exploration or doors/search."
+            )
         lines.append("\n### Per-Option Attribution")
         lines.append("| option | share | mean_dt | mean_dhp | move% | zturn% | osc | overrides |")
         lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
