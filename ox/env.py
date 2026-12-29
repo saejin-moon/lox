@@ -84,10 +84,23 @@ _IS_MONSTER_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_OBJECT_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_BODY_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_CMAP_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
+_IS_TRAP_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
+_IS_DOORWAY_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
+_IS_CLOSED_DOOR_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
+_IS_BOULDER_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _IS_PET_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _WALKABLE_GLYPH_LUT = np.zeros(_MAX_GLYPH, dtype=bool)
 _MON_IDX_LUT = np.full(_MAX_GLYPH, -1, dtype=np.int32)
 _OBJ_IDX_LUT = np.full(_MAX_GLYPH, -1, dtype=np.int32)
+
+_CMAP_OFF = int(nh.GLYPH_CMAP_OFF)
+# Verified directly against live NLE 3.6.6: 12=ndoor, 13=hodoor(-), 14=vodoor(|), 15=vcdoor(+), 16=hcdoor(+)
+for _d_off in (12, 13, 14, 15, 16):
+    if 0 <= _CMAP_OFF + _d_off < _MAX_GLYPH:
+        _IS_DOORWAY_LUT[_CMAP_OFF + _d_off] = True
+for _cd_off in (15, 16):
+    if 0 <= _CMAP_OFF + _cd_off < _MAX_GLYPH:
+        _IS_CLOSED_DOOR_LUT[_CMAP_OFF + _cd_off] = True
 
 for _g in range(_MAX_GLYPH):
     _is_m = bool(nh.glyph_is_monster(_g))
@@ -98,13 +111,35 @@ for _g in range(_MAX_GLYPH):
         _MON_IDX_LUT[_g] = int(nh.glyph_to_mon(_g))
         _WALKABLE_GLYPH_LUT[_g] = True
     elif _is_o:
+        _oi = int(nh.glyph_to_obj(_g))
         _IS_OBJECT_LUT[_g] = True
-        _OBJ_IDX_LUT[_g] = int(nh.glyph_to_obj(_g))
-        _WALKABLE_GLYPH_LUT[_g] = True
+        _OBJ_IDX_LUT[_g] = _oi
+        _oc_nm = str(nh.OBJ_NAME(nh.objclass(_oi))).lower() if 0 <= _oi < _NUM_OBJS else ""
+        if _oc_nm == "boulder":
+            _IS_BOULDER_LUT[_g] = True
+        else:
+            _WALKABLE_GLYPH_LUT[_g] = True
     if bool(nh.glyph_is_body(_g)):
         _IS_BODY_LUT[_g] = True
     if bool(nh.glyph_is_cmap(_g)):
         _IS_CMAP_LUT[_g] = True
+    if bool(nh.glyph_is_trap(_g)):
+        _IS_TRAP_LUT[_g] = True
+
+_QTY_RE = re.compile(r"^(?:a|an|the|\s)*(\d+)\s+")
+_ENCH_RE = re.compile(r"(?:^|\s)([+-]\d+)\s")
+_UNPAID_RE = re.compile(r"\(unpaid,\s*(\d+)\s*zm", re.IGNORECASE)
+_LOCKED_DOOR_RE = re.compile(r"\b(this door is locked|the door is locked)\b", re.IGNORECASE)
+_MOVE_DELTA_BY_BYTE: dict[int, tuple[int, int]] = {
+    ord("k"): (-1, 0),
+    ord("j"): (1, 0),
+    ord("h"): (0, -1),
+    ord("l"): (0, 1),
+    ord("y"): (-1, -1),
+    ord("u"): (-1, 1),
+    ord("b"): (1, -1),
+    ord("n"): (1, 1),
+}
 
 _MON_INFO_LUT: list[tuple[str, int, int, int, int]] = []
 for _mi in range(_NUM_MONS):
@@ -232,8 +267,13 @@ def bfs_distances(
     start: tuple[int, int],
     *,
     allow_diagonal: bool = True,
+    no_diag: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Fast padded 1D-list BFS returning int32 distance grid (**-1 = unreachable**)."""
+    """Fast padded 1D-list BFS returning int32 distance grid (**-1 = unreachable**).
+
+    When `no_diag` (e.g. `obs.door_mask`) is provided, enforces NetHack doorway physics:
+    diagonal steps are forbidden both INTO and OUT OF any `no_diag` tile.
+    """
     h, w = int(walkable.shape[0]), int(walkable.shape[1])
     sy, sx = int(start[0]), int(start[1])
     if not (0 <= sy < h and 0 <= sx < w):
@@ -248,21 +288,53 @@ def bfs_distances(
     q = [si]
     qi = 0
     q_len = 1
-    offs = (
-        (-pw - 1, -pw, -pw + 1, -1, 1, pw - 1, pw, pw + 1)
-        if allow_diagonal
-        else (-pw, -1, 1, pw)
-    )
-    while qi < q_len:
-        ci = q[qi]
-        qi += 1
-        nd = df[ci] + 1
-        for o in offs:
-            ni = ci + o
-            if df[ni] == -1 and wf[ni]:
-                df[ni] = nd
-                q.append(ni)
-                q_len += 1
+    if not allow_diagonal:
+        offs4 = (-pw, -1, 1, pw)
+        while qi < q_len:
+            ci = q[qi]
+            qi += 1
+            nd = df[ci] + 1
+            for o in offs4:
+                ni = ci + o
+                if df[ni] == -1 and wf[ni]:
+                    df[ni] = nd
+                    q.append(ni)
+                    q_len += 1
+    elif no_diag is None:
+        offs8 = (-pw - 1, -pw, -pw + 1, -1, 1, pw - 1, pw, pw + 1)
+        while qi < q_len:
+            ci = q[qi]
+            qi += 1
+            nd = df[ci] + 1
+            for o in offs8:
+                ni = ci + o
+                if df[ni] == -1 and wf[ni]:
+                    df[ni] = nd
+                    q.append(ni)
+                    q_len += 1
+    else:
+        nd_pad = np.zeros((h + 2, pw), dtype=bool)
+        nd_pad[1 : h + 1, 1 : w + 1] = no_diag
+        ndf = nd_pad.ravel().tolist()
+        offs4 = (-pw, -1, 1, pw)
+        diag4 = (-pw - 1, -pw + 1, pw - 1, pw + 1)
+        while qi < q_len:
+            ci = q[qi]
+            qi += 1
+            nd = df[ci] + 1
+            for o in offs4:
+                ni = ci + o
+                if df[ni] == -1 and wf[ni]:
+                    df[ni] = nd
+                    q.append(ni)
+                    q_len += 1
+            if not ndf[ci]:
+                for o in diag4:
+                    ni = ci + o
+                    if df[ni] == -1 and wf[ni] and not ndf[ni]:
+                        df[ni] = nd
+                        q.append(ni)
+                        q_len += 1
     return np.asarray(df, dtype=np.int32).reshape((h + 2, pw))[1 : h + 1, 1 : w + 1]
 
 
@@ -272,6 +344,7 @@ def path_step(
     target: tuple[int, int],
     *,
     allow_diagonal: bool = True,
+    no_diag: np.ndarray | None = None,
 ) -> tuple[int, int]:
     """Returns first relative `(dy, dx)` step from `start` toward `target`, or `(0, 0)` if unreachable."""
     sy, sx = int(start[0]), int(start[1])
@@ -282,16 +355,22 @@ def path_step(
     h, w = int(walkable.shape[0]), int(walkable.shape[1])
     if not (0 <= ty < h and 0 <= tx < w) or not bool(walkable[ty, tx]):
         return (0, 0)
-    # Instant return for directly adjacent walkable targets (skips BFS entirely).
-    if abs(dy0) <= 1 and abs(dx0) <= 1 and (allow_diagonal or dy0 == 0 or dx0 == 0):
+    is_diag0 = dy0 != 0 and dx0 != 0
+    door_block0 = bool(
+        is_diag0 and no_diag is not None and (bool(no_diag[sy, sx]) or bool(no_diag[ty, tx]))
+    )
+    if abs(dy0) <= 1 and abs(dx0) <= 1 and (allow_diagonal or not is_diag0) and not door_block0:
         return (dy0, dx0)
-    dists = bfs_distances(walkable, (ty, tx), allow_diagonal=allow_diagonal)
+    dists = bfs_distances(walkable, (ty, tx), allow_diagonal=allow_diagonal, no_diag=no_diag)
     dirs = _DIRS8 if allow_diagonal else _DIRS4
+    src_nd = no_diag is not None and bool(no_diag[sy, sx])
     best_d = 10**9
     best_step = (0, 0)
     for dy, dx in dirs:
         ny, nx = sy + dy, sx + dx
         if 0 <= ny < h and 0 <= nx < w:
+            if dy != 0 and dx != 0 and no_diag is not None and (src_nd or bool(no_diag[ny, nx])):
+                continue
             dv = int(dists[ny, nx])
             if 0 <= dv < best_d:
                 best_d = dv
@@ -309,9 +388,14 @@ class MapMemory:
         self.glyphs_by_level: dict[tuple[int, int], np.ndarray] = {}
         self.stairs_down: dict[tuple[int, int], set[tuple[int, int]]] = {}
         self.stairs_up: dict[tuple[int, int], set[tuple[int, int]]] = {}
+        self.locked_doors_by_level: dict[tuple[int, int], set[tuple[int, int]]] = {}
+        self.searched_by_level: dict[tuple[int, int], dict[tuple[int, int], int]] = {}
+        self.objects_by_level: dict[tuple[int, int], dict[tuple[int, int], list[ObjectObs]]] = {}
+        self.stair_graph: dict[tuple[int, int], set[tuple[int, int]]] = {}
         self.visit_count: dict[tuple[int, int], np.ndarray] = {}
         self.under_char: dict[tuple[int, int], str] = {}
         self.under_glyph: dict[tuple[int, int], int] = {}
+        self.pos_history: deque[tuple[int, int, int, int]] = deque(maxlen=6)
         self.last_level: tuple[int, int] = (0, 1)
         self.consecutive_stalls: int = 0
         self.last_turn_advanced: bool = True
@@ -325,6 +409,9 @@ class MapMemory:
             self.visit_count[level_key] = np.zeros(self._shape, dtype=np.int32)
             self.stairs_down[level_key] = set()
             self.stairs_up[level_key] = set()
+            self.locked_doors_by_level[level_key] = set()
+            self.searched_by_level[level_key] = {}
+            self.objects_by_level[level_key] = {}
 
     def update(
         self,
@@ -337,7 +424,11 @@ class MapMemory:
         turn_advanced: bool,
     ) -> str:
         """Updates remembered floor arrays and returns remembered terrain char under `(y, x)`."""
+        prev_lvl = self.last_level
         self._ensure_level(level_key)
+        if level_key != prev_lvl:
+            self.stair_graph.setdefault(prev_lvl, set()).add(level_key)
+            self.pos_history.clear()
         self.last_level = level_key
         h, w = self._shape
         vis = self.visited_by_level[level_key]
@@ -353,6 +444,7 @@ class MapMemory:
             if prev_ch and prev_ch != "@":
                 self.under_char[level_key] = prev_ch
                 self.under_glyph[level_key] = int(mg[y, x])
+            self.pos_history.append((level_key[0], level_key[1], int(y), int(x)))
 
         non_blank = chars != ord(" ")
         is_self = np.zeros_like(non_blank)
@@ -361,6 +453,44 @@ class MapMemory:
         upd = non_blank & (~is_self)
         seen[upd] = chars[upd]
         mg[upd] = glyphs[upd]
+
+        # Track visible objects/corpses per tile (excluding self tile since '@' masks it).
+        in_range = (glyphs >= 0) & (glyphs < _MAX_GLYPH) & (~is_self)
+        safe_g = np.where(in_range, glyphs, 0)
+        obj_map = self.objects_by_level[level_key]
+        oys, oxs = np.nonzero(in_range & _IS_VIS_OBJ_LUT[safe_g])
+        for oy, ox in zip(oys.tolist(), oxs.tolist(), strict=False):
+            g = int(glyphs[oy, ox])
+            if _IS_BODY_LUT[g]:
+                m_idx = g - _BODY_OFF
+                cname = f"{_MON_INFO_LUT[m_idx][0]} corpse" if 0 <= m_idx < _NUM_MONS else "corpse"
+                obj_map[(oy, ox)] = [
+                    ObjectObs(y=oy, x=ox, char=chr(int(chars[oy, ox])), glyph=g, name=cname, oclass_name="food", is_corpse=True)
+                ]
+            else:
+                o_idx = int(_OBJ_IDX_LUT[g])
+                oname, oc_name = _OBJ_INFO_LUT[o_idx] if 0 <= o_idx < _NUM_OBJS else ("unknown", "unknown")
+                obj_map[(oy, ox)] = [
+                    ObjectObs(y=oy, x=ox, char=chr(int(chars[oy, ox])), glyph=g, name=oname, oclass_name=oc_name, is_corpse=False)
+                ]
+        # Clear cached floor object when we now directly see a bare non-object tile (except '@').
+        if obj_map:
+            for pos in list(obj_map.keys()):
+                py, px = pos
+                if (py, px) != (y, x) and 0 <= py < h and 0 <= px < w and bool(upd[py, px]):
+                    gv = int(glyphs[py, px])
+                    if not (0 <= gv < _MAX_GLYPH and bool(_IS_VIS_OBJ_LUT[gv] or _IS_MONSTER_LUT[gv])):
+                        del obj_map[pos]
+
+        # Clear locked door status if we now see it opened (no longer a closed door glyph).
+        ld = self.locked_doors_by_level[level_key]
+        if ld:
+            for dpos in list(ld):
+                dy, dx = dpos
+                if 0 <= dy < h and 0 <= dx < w and bool(upd[dy, dx]):
+                    gv = int(glyphs[dy, dx])
+                    if not (0 <= gv < _MAX_GLYPH and bool(_IS_CLOSED_DOOR_LUT[gv])):
+                        ld.discard(dpos)
 
         # Fast C memchr gate before allocating np.nonzero arrays for stairs.
         raw_chars = chars.tobytes()
@@ -388,9 +518,41 @@ class MapMemory:
         return self.visited_by_level[self.last_level]
 
     @property
+    def visit_count_grid(self) -> np.ndarray:
+        self._ensure_level(self.last_level)
+        return self.visit_count[self.last_level]
+
+    @property
     def remembered_chars(self) -> np.ndarray:
         self._ensure_level(self.last_level)
         return self.seen_by_level[self.last_level]
+
+    @property
+    def remembered_glyphs(self) -> np.ndarray:
+        self._ensure_level(self.last_level)
+        return self.glyphs_by_level[self.last_level]
+
+    @property
+    def locked_doors(self) -> set[tuple[int, int]]:
+        self._ensure_level(self.last_level)
+        return self.locked_doors_by_level[self.last_level]
+
+    @property
+    def searched_counts(self) -> dict[tuple[int, int], int]:
+        self._ensure_level(self.last_level)
+        return self.searched_by_level[self.last_level]
+
+    @property
+    def is_oscillating(self) -> bool:
+        if len(self.pos_history) < 4:
+            return False
+        p0, p1, p2, p3 = (
+            self.pos_history[-4],
+            self.pos_history[-3],
+            self.pos_history[-2],
+            self.pos_history[-1],
+        )
+        return p0 == p2 and p1 == p3 and p0 != p1
 
     @property
     def current_stairs_down(self) -> list[tuple[int, int]]:
@@ -445,6 +607,10 @@ class InvItem:
     is_wielded: bool
     is_cursed: bool
     is_blessed: bool
+    quantity: int = 1
+    is_quivered: bool = False
+    unpaid_price: int = 0
+    enchantment: int | None = None
 
 
 class Obs:
@@ -472,8 +638,13 @@ class Obs:
         self.params: dict[str, float | int] = memory.params
         self._msg_override = message_override
         self._passable_cache: np.ndarray | None = None
-        self._frontier_cache: np.ndarray | None = None
-        self._bfs_cache: dict[tuple[bool], np.ndarray] = {}
+        self._safe_passable_cache: np.ndarray | None = None
+        self._door_mask_cache: np.ndarray | None = None
+        self._trap_mask_cache: np.ndarray | None = None
+        self._boulder_mask_cache: np.ndarray | None = None
+        self._frontier_cache_incl: np.ndarray | None = None
+        self._frontier_cache_excl: np.ndarray | None = None
+        self._bfs_cache: dict[tuple[bool, bool], np.ndarray] = {}
         self._mons_cache_excl: list[MonsterObs] | None = None
         self._mons_cache_all: list[MonsterObs] | None = None
         self._objs_cache: list[ObjectObs] | None = None
@@ -640,6 +811,54 @@ class Obs:
             return chr(int(self.chars[y, x]))
         return " "
 
+    def _merged_glyphs(self) -> np.ndarray:
+        mem_g = self.mem.remembered_glyphs
+        cur_c = self._chars
+        cur_g = self._glyphs
+        return np.where(cur_c != ord(" "), cur_g, mem_g)
+
+    @property
+    def door_mask(self) -> np.ndarray:
+        """2D bool mask of all remembered/visible doorway tiles (open, closed, empty) — forbid diag."""
+        if self._door_mask_cache is not None:
+            return self._door_mask_cache
+        mg = self._merged_glyphs()
+        in_range = (mg >= 0) & (mg < _MAX_GLYPH)
+        safe_g = np.where(in_range, mg, 0)
+        dm = in_range & _IS_DOORWAY_LUT[safe_g]
+        self._door_mask_cache = dm
+        return dm
+
+    @property
+    def trap_mask(self) -> np.ndarray:
+        if self._trap_mask_cache is not None:
+            return self._trap_mask_cache
+        mg = self._merged_glyphs()
+        in_range = (mg >= 0) & (mg < _MAX_GLYPH)
+        safe_g = np.where(in_range, mg, 0)
+        self._trap_mask_cache = in_range & _IS_TRAP_LUT[safe_g]
+        return self._trap_mask_cache
+
+    @property
+    def boulder_mask(self) -> np.ndarray:
+        if self._boulder_mask_cache is not None:
+            return self._boulder_mask_cache
+        mg = self._merged_glyphs()
+        in_range = (mg >= 0) & (mg < _MAX_GLYPH)
+        safe_g = np.where(in_range, mg, 0)
+        self._boulder_mask_cache = in_range & _IS_BOULDER_LUT[safe_g]
+        return self._boulder_mask_cache
+
+    @property
+    def boulder_positions(self) -> list[tuple[int, int]]:
+        ys, xs = np.nonzero(self.boulder_mask)
+        return [(int(y), int(x)) for y, x in zip(ys.tolist(), xs.tolist(), strict=False)]
+
+    def is_boulder(self, y: int, x: int) -> bool:
+        bm = self.boulder_mask
+        h, w = int(bm.shape[0]), int(bm.shape[1])
+        return 0 <= y < h and 0 <= x < w and bool(bm[y, x])
+
     @property
     def passable_mask(self) -> np.ndarray:
         if self._passable_cache is not None:
@@ -659,6 +878,24 @@ class Obs:
         return mask
 
     @property
+    def safe_passable_mask(self) -> np.ndarray:
+        """Passable mask excluding known traps, boulders, and locked doors (self always True)."""
+        if self._safe_passable_cache is not None:
+            return self._safe_passable_cache
+        mask = self.passable_mask & (~self.trap_mask) & (~self.boulder_mask)
+        ld = self.mem.locked_doors
+        if ld:
+            mask = mask.copy()
+            h, w = int(mask.shape[0]), int(mask.shape[1])
+            for ly, lx in ld:
+                if 0 <= ly < h and 0 <= lx < w:
+                    mask[ly, lx] = False
+        if 0 <= self._y < int(mask.shape[0]) and 0 <= self._x < int(mask.shape[1]):
+            mask[self._y, self._x] = True
+        self._safe_passable_cache = mask
+        return mask
+
+    @property
     def is_on_stairs_down(self) -> bool:
         return (self._y, self._x) in self.mem.stairs_down.get(self.mem.last_level, set())
 
@@ -674,12 +911,11 @@ class Obs:
         h, w = int(self._glyphs.shape[0]), int(self._glyphs.shape[1])
         if not (0 <= y < h and 0 <= x < w):
             return False
-        if int(self._chars[y, x]) != 43:  # ord('+')
-            return False
         g = int(self._glyphs[y, x])
-        return 0 <= g < _MAX_GLYPH and bool(_IS_CMAP_LUT[g])
+        return 0 <= g < _MAX_GLYPH and bool(_IS_CLOSED_DOOR_LUT[g])
 
     def adjacent_closed_doors(self) -> list[tuple[int, int]]:
+        """Returns **absolute `(y, x)`** coords of adjacent closed doors (convert to `(y - obs.y, x - obs.x)` for `seq(Action.OPEN, ...)`)."""
         out: list[tuple[int, int]] = []
         for dy, dx in _DIRS8:
             ny, nx = self._y + dy, self._x + dx
@@ -687,9 +923,15 @@ class Obs:
                 out.append((ny, nx))
         return out
 
-    def unexplored_frontier_mask(self) -> np.ndarray:
-        if self._frontier_cache is not None:
-            return self._frontier_cache
+    def objects_here(self) -> list[ObjectObs]:
+        """Returns floor objects/corpses remembered under `@` (since `visible_objects()` hides `@`'s tile)."""
+        return list(self.mem.objects_by_level.get(self.mem.last_level, {}).get((self._y, self._x), ()))
+
+    def unexplored_frontier_mask(self, *, include_doors: bool = True) -> np.ndarray:
+        """Boolean mask of passable tiles adjacent to unknown (`' '`) tiles (optionally incl. closed doors)."""
+        cached = self._frontier_cache_incl if include_doors else self._frontier_cache_excl
+        if cached is not None:
+            return cached
         mem_c = self.mem.remembered_chars
         cur_c = self._chars
         merged = np.where(cur_c != ord(" "), cur_c, mem_c)
@@ -702,22 +944,47 @@ class Obs:
             yd = slice(max(0, dy), h - max(0, -dy))
             xd = slice(max(0, dx), w - max(0, -dx))
             adj_unk[yd, xd] |= unknown[ys, xs]
-        self._frontier_cache = self.passable_mask & adj_unk
-        return self._frontier_cache
+        res = self.passable_mask & adj_unk
+        mg = self._merged_glyphs()
+        in_range = (mg >= 0) & (mg < _MAX_GLYPH)
+        safe_g = np.where(in_range, mg, 0)
+        closed_doors = in_range & _IS_CLOSED_DOOR_LUT[safe_g]
+        if include_doors:
+            res = res | closed_doors
+            ld = self.mem.locked_doors
+            if ld:
+                res = res.copy()
+                for ly, lx in ld:
+                    if 0 <= ly < h and 0 <= lx < w:
+                        res[ly, lx] = False
+            self._frontier_cache_incl = res
+        else:
+            res = res & (~closed_doors)
+            self._frontier_cache_excl = res
+        return res
 
     def bfs_distances(
-        self, mask: np.ndarray, start: tuple[int, int] | None = None, *, allow_diagonal: bool = True
+        self,
+        mask: np.ndarray,
+        start: tuple[int, int] | None = None,
+        *,
+        allow_diagonal: bool = True,
+        no_diag: np.ndarray | None = None,
     ) -> np.ndarray:
-        if start is None and mask is self._passable_cache:
-            key = (bool(allow_diagonal),)
+        if (
+            start is None
+            and mask is self._passable_cache
+            and (no_diag is None or no_diag is self._door_mask_cache)
+        ):
+            key = (bool(allow_diagonal), no_diag is not None)
             cached = self._bfs_cache.get(key)
             if cached is not None:
                 return cached
-            arr = bfs_distances(mask, (self._y, self._x), allow_diagonal=allow_diagonal)
+            arr = bfs_distances(mask, (self._y, self._x), allow_diagonal=allow_diagonal, no_diag=no_diag)
             arr.setflags(write=False)
             self._bfs_cache[key] = arr
             return arr
-        return bfs_distances(mask, start or (self._y, self._x), allow_diagonal=allow_diagonal)
+        return bfs_distances(mask, start or (self._y, self._x), allow_diagonal=allow_diagonal, no_diag=no_diag)
 
     def path_step(
         self,
@@ -726,8 +993,15 @@ class Obs:
         start: tuple[int, int] | None = None,
         *,
         allow_diagonal: bool = True,
+        no_diag: np.ndarray | None = None,
     ) -> tuple[int, int]:
-        return path_step(mask, start or (self._y, self._x), target, allow_diagonal=allow_diagonal)
+        return path_step(
+            mask,
+            start or (self._y, self._x),
+            target,
+            allow_diagonal=allow_diagonal,
+            no_diag=no_diag,
+        )
 
     def visible_monsters(self, *, exclude_self: bool = True) -> list[MonsterObs]:
         cached = self._mons_cache_excl if exclude_self else self._mons_cache_all
@@ -829,6 +1103,12 @@ class Obs:
                 continue
             oc_n = OCLASS_NAMES.get(int(inv_oclasses[i]), "unknown")
             low = name.lower()
+            m_q = _QTY_RE.match(name)
+            qty = int(m_q.group(1)) if m_q else 1
+            m_e = _ENCH_RE.search(name)
+            ench = int(m_e.group(1)) if m_e else None
+            m_u = _UNPAID_RE.search(name)
+            unpaid = int(m_u.group(1)) if m_u else 0
             items.append(
                 InvItem(
                     letter=chr(let_i),
@@ -848,6 +1128,10 @@ class Obs:
                     is_wielded=("(weapon in hand)" in low) or ("(in hand)" in low),
                     is_cursed="cursed" in low and "uncursed" not in low,
                     is_blessed="blessed" in low,
+                    quantity=qty,
+                    is_quivered="(in quiver)" in low,
+                    unpaid_price=unpaid,
+                    enchantment=ench,
                 )
             )
         self._inv_cache = items
@@ -1031,6 +1315,23 @@ class NetHackEnv:
             glyphs=tup[OBS_IDX["glyphs"]],
             turn_advanced=turn_adv,
         )
+
+        # Pure engine-message bookkeeping for searched tiles, locked doors, and empty floor tiles.
+        if raw_bytes == b"s":
+            sc = self.mem.searched_counts
+            sc[cur_pos] = sc.get(cur_pos, 0) + 1
+        if "nothing here" in joined_msg.lower() or "there is nothing here" in joined_msg.lower():
+            self.mem.objects_by_level.get((cur_dnum, cur_dlevel), {}).pop(cur_pos, None)
+        elif cur_inv_n > prev_inv_n and raw_bytes[:1] == b",":
+            self.mem.objects_by_level.get((cur_dnum, cur_dlevel), {}).pop(cur_pos, None)
+        if _LOCKED_DOOR_RE.search(joined_msg):
+            move_d = None
+            if len(raw_bytes) == 1:
+                move_d = _MOVE_DELTA_BY_BYTE.get(raw_bytes[0])
+            elif len(raw_bytes) == 2 and raw_bytes[0] in (ord("o"), 4):
+                move_d = _MOVE_DELTA_BY_BYTE.get(raw_bytes[1])
+            if move_d is not None:
+                self.mem.locked_doors.add((prev_pos[0] + move_d[0], prev_pos[1] + move_d[1]))
 
         stalled = (not self.done) and self.mem.consecutive_stalls >= 100
         truncated = (not self.done) and (not stalled) and self.step_count >= self.max_steps

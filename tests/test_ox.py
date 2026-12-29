@@ -1072,3 +1072,174 @@ def test_llm_judge_no_gate_and_reasoning_logging(tmp_path: Path) -> None:
     assert jr.gate is not None and jr.gate.status == "LLM_PROMOTE"
     assert j_arch.trunk.policy_hash == noisy_b.policy_hash
     assert "best_bench" in j_arch.slots
+
+
+def test_perception_doorway_physics_and_memory() -> None:
+    import numpy as np
+
+    from ox.env import _CMAP_OFF, _IS_BOULDER_LUT, _MAX_GLYPH
+
+    # 1. Doorway physics in bfs_distances / path_step: forbid diagonal steps INTO and OUT OF no_diag tiles.
+    walk = np.ones((5, 5), dtype=bool)
+    no_diag = np.zeros((5, 5), dtype=bool)
+    no_diag[2, 2] = True  # doorway at (2, 2)
+    # Without no_diag: (1,1) -> (2,2) is 1 diagonal step.
+    assert bfs_distances(walk, (1, 1), allow_diagonal=True)[2, 2] == 1
+    assert path_step(walk, (1, 1), (2, 2), allow_diagonal=True) == (1, 1)
+    # With no_diag: must enter (2, 2) cardinally -> distance 2, step is cardinal!
+    d_nd = bfs_distances(walk, (1, 1), allow_diagonal=True, no_diag=no_diag)
+    assert d_nd[2, 2] == 2
+    s_in = path_step(walk, (1, 1), (2, 2), allow_diagonal=True, no_diag=no_diag)
+    assert s_in in {(1, 0), (0, 1)}
+    # Stepping OUT of a doorway (2, 2) to (3, 3) also cannot go diagonally!
+    d_out = bfs_distances(walk, (2, 2), allow_diagonal=True, no_diag=no_diag)
+    assert d_out[3, 3] == 2
+    s_out = path_step(walk, (2, 2), (3, 3), allow_diagonal=True, no_diag=no_diag)
+    assert s_out in {(1, 0), (0, 1)}
+
+    # 2. Custom no_diag mask must NOT collide with obs.door_mask in Obs._bfs_cache.
+    env = NetHackEnv(max_steps=80)
+    try:
+        obs = env.reset(seed=7)
+        # Seed 7 has a vertical closed door at (11, 11) (verified NLE 3.6.6 layout).
+        assert obs.is_closed_door(11, 11) is True
+        assert bool(obs.door_mask[11, 11]) is True
+        assert bool(obs.unexplored_frontier_mask(include_doors=True)[11, 11]) is True
+        assert bool(obs.unexplored_frontier_mask(include_doors=False)[11, 11]) is False
+
+        # Verify Obs._bfs_cache isolates custom no_diag from obs.door_mask.
+        pm = obs.passable_mask
+        dm = obs.door_mask
+        custom_nd = np.zeros_like(dm)
+        d_door = obs.bfs_distances(pm, no_diag=dm)
+        d_custom = obs.bfs_distances(pm, no_diag=custom_nd)
+        d_plain = obs.bfs_distances(pm, no_diag=None)
+        assert np.array_equal(d_custom, d_plain)
+        # Ensure custom_nd wasn't poisoned by cached dm result (and vice versa).
+        assert obs.bfs_distances(pm, no_diag=dm) is d_door
+
+        # Verify Valkyrie starting InvItem rich parsing (enchantment incl. leading +N, quantity, quiver/unpaid).
+        inv = obs.inventory
+        assert inv
+        assert any(it.is_weapon and it.enchantment is not None for it in inv), inv
+        assert any(it.is_weapon and it.is_wielded and it.quantity == 1 for it in inv), inv
+        assert any(it.is_food and it.quantity >= 1 for it in inv), inv
+        assert all(not it.is_quivered and it.unpaid_price == 0 for it in inv), inv
+
+        # Leading enchantment regex check (e.g. "+1 long sword" with no leading space)
+        from ox.env import _ENCH_RE, _QTY_RE, _UNPAID_RE
+
+        assert _ENCH_RE.search("+1 long sword (weapon in hand)") is not None
+        assert _ENCH_RE.search("an uncursed +2 dagger") is not None
+        assert _QTY_RE.match("7 +0 daggers (in quiver)") is not None
+        assert _UNPAID_RE.search("a potion of healing (unpaid, 100 zm)") is not None
+
+        # Verify Action.SEARCH updates searched_counts on current tile.
+        start_pos = obs.pos
+        obs, _, _ = env.step(Action.SEARCH)
+        assert obs.mem.searched_counts.get(start_pos, 0) == 1
+
+        # Verify safe_passable_mask excludes traps, boulders, and locked doors (self always True).
+        boulder_gs = np.nonzero(_IS_BOULDER_LUT)[0]
+        assert len(boulder_gs) > 0
+        # Inject a known locked door and verify safe_passable_mask & frontier(include_doors=True) exclude it.
+        obs.mem.locked_doors.add((11, 11))
+        obs._safe_passable_cache = None
+        obs._frontier_cache_incl = None
+        assert bool(obs.safe_passable_mask[11, 11]) is False
+        assert bool(obs.unexplored_frontier_mask(include_doors=True)[11, 11]) is False
+        obs.mem.locked_doors.discard((11, 11))
+        obs._safe_passable_cache = None
+        obs._frontier_cache_incl = None
+
+        # Walk to (12, 11) directly south of horizontal door (11, 11) and open it -> stays in door_mask, no longer closed.
+        for _ in range(15):
+            if obs.pos == (12, 11):
+                break
+            st = obs.path_step(obs.safe_passable_mask, (12, 11), no_diag=obs.door_mask)
+            if st == (0, 0):
+                break
+            obs, _, _ = env.step(st)
+        assert obs.pos == (12, 11)
+        assert obs.adjacent_closed_doors() == [(11, 11)]
+        for _ in range(6):
+            if not obs.is_closed_door(11, 11):
+                break
+            obs, _, _ = env.step(seq(Action.OPEN, (-1, 0)))
+        assert obs.is_closed_door(11, 11) is False
+        assert bool(obs.door_mask[11, 11]) is True
+
+        # Verify is_oscillating detects A->B->A->B and not linear movement.
+        obs.mem.pos_history.clear()
+        for p in [(0, 1, 5, 5), (0, 1, 5, 6), (0, 1, 5, 5), (0, 1, 5, 6)]:
+            obs.mem.pos_history.append(p)
+        assert obs.mem.is_oscillating is True
+        obs.mem.pos_history.append((0, 1, 5, 7))
+        assert obs.mem.is_oscillating is False
+
+        # Verify objects_here(): walk onto a visible floor object (e.g. gold), confirm remembered under '@', then pick up.
+        # (Use a real visible object so a pet cannot race-steal a freshly dropped item underneath us.)
+        target_obj = next((o for o in obs.visible_objects() if o.oclass_name != "boulder"), None)
+        if target_obj is None:
+            drop_item = next(it for it in obs.inventory if "lamp" in it.name.lower())
+            drop_pos = obs.pos
+            obs, _, _ = env.step(seq(Action.DROP, drop_item.letter))
+            for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                ny, nx = drop_pos[0] + dy, drop_pos[1] + dx
+                if 0 <= ny < 21 and 0 <= nx < 79 and bool(obs.safe_passable_mask[ny, nx]) and not obs.is_closed_door(ny, nx):
+                    obs, _, _ = env.step((dy, dx))
+                    break
+            target_obj = next(o for o in obs.visible_objects() if o.oclass_name != "boulder")
+        obj_pos = (target_obj.y, target_obj.x)
+        obj_name = target_obj.name
+        for _ in range(15):
+            if obs.pos == obj_pos:
+                break
+            st = obs.path_step(obs.safe_passable_mask, obj_pos, no_diag=obs.door_mask)
+            if st == (0, 0):
+                break
+            obs, _, _ = env.step(st)
+        assert obs.pos == obj_pos
+        here = obs.objects_here()
+        assert len(here) == 1 and here[0].name == obj_name
+        # Pick it up -> objects_here() clears!
+        obs, _, _ = env.step(Action.PICKUP)
+        if obs.in_menu:
+            obs, _, _ = env.step(Action.ESC)
+        assert len(obs.objects_here()) == 0
+
+        # Verify trap & boulder masks use valid LUTs (synthetic injection into remembered_glyphs).
+        # Find a real trap glyph via _MAX_GLYPH and _CMAP_OFF (trap cmap offsets 42..44).
+        trap_g = _CMAP_OFF + 42
+        boulder_g = int(boulder_gs[0])
+        assert 0 <= trap_g < _MAX_GLYPH
+        ty, tx = 1, 1
+        by, bx = 1, 2
+        obs.mem.remembered_glyphs[ty, tx] = trap_g
+        obs.mem.remembered_glyphs[by, bx] = boulder_g
+        obs.mem.remembered_chars[ty, tx] = ord("^")
+        obs.mem.remembered_chars[by, bx] = ord("`")
+        obs._chars[ty, tx] = ord(" ")
+        obs._chars[by, bx] = ord(" ")
+        obs._trap_mask_cache = None
+        obs._boulder_mask_cache = None
+        obs._passable_cache = None
+        obs._safe_passable_cache = None
+        assert bool(obs.trap_mask[ty, tx]) is True
+        assert obs.is_boulder(by, bx) is True
+        assert (by, bx) in obs.boulder_positions
+        assert bool(obs.safe_passable_mask[ty, tx]) is False
+        assert bool(obs.safe_passable_mask[by, bx]) is False
+
+        # Verify stair_graph records level transition.
+        obs.mem.update(
+            level_key=(0, 2),
+            y=obs.y,
+            x=obs.x,
+            chars=obs.chars,
+            glyphs=obs.glyphs,
+            turn_advanced=True,
+        )
+        assert (0, 2) in obs.mem.stair_graph.get((0, 1), set())
+    finally:
+        env.close()
