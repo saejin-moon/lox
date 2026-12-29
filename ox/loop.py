@@ -126,12 +126,26 @@ def _bench_seeds(n: int) -> list[int]:
     return [900_000 + i for i in range(max(0, int(n)))]
 
 
-def _candidate_rank(vec: VectorScore, *, mode: str, trunk_depth: float, distill_margin: float) -> tuple[bool, tuple[int, float, float, float]]:
+def _candidate_rank(
+    vec: VectorScore,
+    *,
+    mode: str,
+    trunk_depth: float,
+    trunk_stall: float,
+    distill_margin: float,
+) -> tuple[bool, tuple[int, float, float, float]]:
     if mode == "DISTILL":
-        meets = vec.exception_rate == 0.0 and vec.mean_depth >= trunk_depth - distill_margin
+        meets = (
+            vec.exception_rate == 0.0
+            and vec.stall_rate <= trunk_stall + 0.05 + 1e-9
+            and vec.mean_depth >= trunk_depth - distill_margin
+        )
         return meets, (1 if meets else 0, -float(vec.total_sloc), round(vec.mean_depth, 6), vec.mean_xp)
     ok = vec.exception_rate == 0.0
-    return ok, (1 if ok else 0, round(vec.mean_depth, 6), round(vec.mean_dungeons, 4), vec.mean_score)
+    stall_safe = vec.stall_rate <= trunk_stall + 0.05 + 1e-9
+    # Prefer stall-safe candidates first so a 25%-stall branch never hides a 0%-stall winner.
+    tier = 2 if (ok and stall_safe) else (1 if ok else 0)
+    return ok, (tier, round(vec.mean_depth, 6), round(vec.mean_dungeons, 4), vec.mean_score)
 
 
 class OxEngine:
@@ -445,7 +459,11 @@ class OxEngine:
             c_vec = VectorScore.from_episodes(c_eps, total_sloc=br.bundle.total_sloc)
             c_desc = BehavioralDescriptor.from_episodes(c_eps, sloc=br.bundle.total_sloc)
             eligible, rank = _candidate_rank(
-                c_vec, mode=br.hyp.mode, trunk_depth=trunk_vec.mean_depth, distill_margin=self.cfg.distill_margin
+                c_vec,
+                mode=br.hyp.mode,
+                trunk_depth=trunk_vec.mean_depth,
+                trunk_stall=trunk_vec.stall_rate,
+                distill_margin=self.cfg.distill_margin,
             )
             if eligible:
                 scored_branches.append((rank, br, c_vec, c_desc))
@@ -461,43 +479,56 @@ class OxEngine:
         sel_summary = "; ".join(f"B{b.branch_idx}:{b.notes[:90]}" for b in raw_branches)
 
         if scored_branches:
-            _best_r, winner, w_vec, w_desc = scored_branches[0]
-            assert winner.bundle is not None
-            sel_mode = winner.hyp.mode
-            sel_parent = winner.parent_slot
-            gate_verdict = run_adaptive_gate(
-                winner.bundle,
-                trunk_entry.bundle,
-                self.pool,
-                seed_start=_gate_seed_start(gen_idx),
-                mode=sel_mode,
-                screen_n=self.cfg.screen_n,
-                confirm_n=self.cfg.confirm_n,
-                alpha=self.cfg.alpha,
-                distill_min_cut=self.cfg.distill_min_cut,
-                distill_margin=self.cfg.distill_margin,
-                inc_cache=self._inc_cache,
-            )
-            if gate_verdict.n_pairs > 0:
-                self.store.save_runs(gate_verdict.cand_episodes, cohort_id=f"gate_cand_g{gen_idx}", generation=gen_idx)
-                self.store.save_runs(gate_verdict.inc_episodes, cohort_id=f"gate_inc_g{gen_idx}", generation=gen_idx)
-            if gate_verdict.promoted:
-                niches_updated = self.archive.promote_trunk(
-                    winner.bundle, gate_verdict.cand_vec, gate_verdict.cand_desc, generation=gen_idx, mode=sel_mode
+            # Try top candidate; if it rejects on stall, allow stepping-stone niche incubation
+            # (never trunk!) and fall through to the next stall-safe candidate if any.
+            for idx_s, (_best_r, winner, _w_vec, _w_desc) in enumerate(scored_branches):
+                assert winner.bundle is not None
+                gv = run_adaptive_gate(
+                    winner.bundle,
+                    trunk_entry.bundle,
+                    self.pool,
+                    seed_start=_gate_seed_start(gen_idx, offset=idx_s * 1_000),
+                    mode=winner.hyp.mode,
+                    screen_n=self.cfg.screen_n,
+                    confirm_n=self.cfg.confirm_n,
+                    alpha=self.cfg.alpha,
+                    distill_min_cut=self.cfg.distill_min_cut,
+                    distill_margin=self.cfg.distill_margin,
+                    inc_cache=self._inc_cache,
                 )
-                self._inc_cache.clear()
-                promoted = True
-                promoted_slot = "trunk"
-            else:
-                if (
-                    gate_verdict.n_pairs > 0
-                    and gate_verdict.status not in ("REJECT_EXCEPTION", "REJECT_STALL")
-                    and gate_verdict.cand_vec.exception_rate == 0.0
-                ):
-                    niches_updated = self.archive.maybe_insert_niches(
-                        winner.bundle, gate_verdict.cand_vec, gate_verdict.cand_desc, generation=gen_idx
+                if gv.n_pairs > 0:
+                    self.store.save_runs(gv.cand_episodes, cohort_id=f"gate_cand_g{gen_idx}", generation=gen_idx)
+                    self.store.save_runs(gv.inc_episodes, cohort_id=f"gate_inc_g{gen_idx}", generation=gen_idx)
+                if gate_verdict is None or gv.promoted:
+                    gate_verdict = gv
+                    sel_mode = winner.hyp.mode
+                    sel_parent = winner.parent_slot
+                if gv.promoted:
+                    niches_updated.extend(
+                        self.archive.promote_trunk(
+                            winner.bundle, gv.cand_vec, gv.cand_desc, generation=gen_idx, mode=sel_mode
+                        )
                     )
+                    self._inc_cache.clear()
+                    promoted = True
+                    promoted_slot = "trunk"
+                    break
+                if (
+                    gv.n_pairs > 0
+                    and gv.status != "REJECT_EXCEPTION"
+                    and gv.cand_vec.exception_rate == 0.0
+                    and gv.cand_vec.stall_rate <= 0.20
+                ):
+                    niches_updated.extend(
+                        self.archive.maybe_insert_niches(
+                            winner.bundle, gv.cand_vec, gv.cand_desc, generation=gen_idx
+                        )
+                    )
+                if gv.status != "REJECT_STALL":
+                    break
+            if not promoted:
                 self.archive.record_no_promotion(mode=sel_mode)
+            niches_updated = list(dict.fromkeys(niches_updated))
         else:
             self.archive.record_no_promotion(mode=sel_mode)
 

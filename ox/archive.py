@@ -241,7 +241,7 @@ class ParetoArchive:
                 or (vec.mean_xp, vec.mean_score) > (cur_fgt.vector.mean_xp, cur_fgt.vector.mean_score),
             )
 
-        if vec.mean_depth >= 0.85 * trunk_d:
+        if vec.mean_depth >= 0.85 * trunk_d and vec.stall_rate <= 0.05:
             cur_ln = self.slots.get("leanest")
             _try(
                 "leanest",

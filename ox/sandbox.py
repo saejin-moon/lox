@@ -255,6 +255,10 @@ def _check_ast(src: str, filename: str, skill_names: set[str]) -> list[str]:
                 root = al.name.split(".", 1)[0]
                 if root not in ALLOWED_STDLIB and root not in ("ox", "skills"):
                     errs.append(f"{filename}:{node.lineno}: disallowed import `{al.name}`")
+                elif root == "numpy" and "." in al.name:
+                    errs.append(
+                        f"{filename}:{node.lineno}: import `numpy` (not `{al.name}`); access submodules via `np.<attr>`"
+                    )
         elif isinstance(node, ast.ImportFrom):
             mod = str(node.module or "")
             root = mod.split(".", 1)[0]
@@ -272,6 +276,10 @@ def _check_ast(src: str, filename: str, skill_names: set[str]) -> list[str]:
                             errs.append(f"{filename}:{node.lineno}: missing skill module `skills.{al.name}`")
             elif root not in ALLOWED_STDLIB:
                 errs.append(f"{filename}:{node.lineno}: disallowed import from `{mod}`")
+            elif root == "numpy" and "." in mod:
+                errs.append(
+                    f"{filename}:{node.lineno}: import from `numpy` (not `{mod}`); access submodules via `np.<attr>`"
+                )
         elif isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_ATTRS:
             errs.append(f"{filename}:{node.lineno}: forbidden attribute `{node.attr}`")
         elif isinstance(node, ast.ExceptHandler):

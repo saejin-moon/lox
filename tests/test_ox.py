@@ -585,3 +585,44 @@ def test_tuner_gate_llm_and_parallel_engine(tmp_path: Path) -> None:
     assert res.branches_tested == 2
     assert res.trunk_depth >= 3.0
     assert compile_policy(arch.trunk.bundle) is not None
+
+
+def test_stall_safe_ranking_and_numpy_submod_ast_reject(tmp_path: Path) -> None:
+    from ox.loop import _candidate_rank
+
+    clean_v = VectorScore(1.0, 1.0, 146.0, 2.2, 1.0, 0.0, 0.0, 0.0, 180, 32)
+    stall_v = VectorScore(1.0, 1.0, 210.0, 2.7, 1.0, 0.19, 0.0, 0.0, 180, 32)
+    ok_c, rank_c = _candidate_rank(clean_v, mode="PATCH", trunk_depth=1.0, trunk_stall=0.0, distill_margin=0.2)
+    ok_s, rank_s = _candidate_rank(stall_v, mode="PATCH", trunk_depth=1.0, trunk_stall=0.0, distill_margin=0.2)
+    assert ok_c and ok_s and rank_c > rank_s
+
+    # AST rejects numpy.<submod> cleanly before smoke run
+    np_ws = tmp_path / "np_sub"
+    materialize_bundle(
+        PolicyBundle(policy_code="import numpy.random\nclass Policy:\n    def step(self, o): return 0\n"),
+        np_ws,
+    )
+    vr = validate_workspace(np_ws, run_smoke=False)
+    assert not vr.ok and "numpy" in vr.format()
+
+    # Leanest niche refuses stalling stepping stones (stall > 0.05) while fighter accepts them
+    st = OxStore(str(tmp_path / "ss.duckdb"))
+    base = PolicyBundle(policy_code=STARTER_POLICY + "\n" + "\n".join(f"V{i} = {i}" for i in range(10)))
+    small_stall = PolicyBundle(policy_code=STARTER_POLICY)
+    arch = ParetoArchive(st, base)
+    arch.promote_trunk(
+        base,
+        VectorScore(1.0, 1.0, 140.0, 2.0, 1.0, 0.0, 0.0, 0.0, base.total_sloc, 192),
+        BehavioralDescriptor(1.0, 0.3, 2.0, 0.0, base.total_sloc),
+        generation=1,
+        mode="PATCH",
+    )
+    inserted = arch.maybe_insert_niches(
+        small_stall,
+        VectorScore(1.03, 1.0, 216.0, 2.6, 1.0, 0.094, 0.0, 0.0, small_stall.total_sloc, 32),
+        BehavioralDescriptor(1.0, 0.6, 2.5, 0.0, small_stall.total_sloc),
+        generation=2,
+    )
+    assert "fighter" in inserted
+    assert "deepest" in inserted
+    assert "leanest" not in inserted
