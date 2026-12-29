@@ -14,7 +14,9 @@ from pathlib import Path
 from typing import Any
 
 from ox.actions import format_action_bytes
+from ox.diagnoser import aggregate_skill_stats
 from ox.env import NetHackEnv
+from ox.pool import EvalPool
 from ox.sandbox import (
     _SAFE_NP,
     compile_policy,
@@ -22,9 +24,16 @@ from ox.sandbox import (
     validate_workspace,
 )
 from ox.store import OxStore
-from ox.types import EpisodeRecord, SnapshotRecord, count_sloc, unpack_offsets
+from ox.types import (
+    EpisodeRecord,
+    SnapshotRecord,
+    VectorScore,
+    count_sloc,
+    unpack_offsets,
+)
 
 _ENV_LOCK = threading.Lock()
+_POOL_LOCK = threading.Lock()
 
 
 def _render_ascii_map(obs: Any, *, ry: int = 5, rx: int = 16) -> str:
@@ -50,6 +59,9 @@ class OxTools:
         role: str = "val-hum-law-fem",
         smoke_steps: int = 200,
         generation: int = 0,
+        eval_pool: EvalPool | None = None,
+        dev_seeds: list[int] | None = None,
+        dev_max_steps: int = 3_000,
     ) -> None:
         self.ws_dir = Path(ws_dir).resolve()
         self.ws_dir.mkdir(parents=True, exist_ok=True)
@@ -57,9 +69,13 @@ class OxTools:
         self.role = role
         self.smoke_steps = int(smoke_steps)
         self.generation = int(generation)
+        self.eval_pool = eval_pool
+        self.dev_seeds = list(dev_seeds) if dev_seeds else [200_000 + int(generation) * 1_000 + i for i in range(16)]
+        self.dev_max_steps = int(dev_max_steps)
         self.active_episodes: list[EpisodeRecord] = []
         self.active_snapshots: dict[str, SnapshotRecord] = {}
         self._last_pass_hash: str | None = None
+        self.last_eval_cache: dict[str, tuple[list[EpisodeRecord], VectorScore]] = {}
 
     def _safe_path(self, rel: str) -> Path:
         clean = str(rel or "").strip()
@@ -86,8 +102,8 @@ class OxTools:
         self,
         *,
         focus_files: set[str] | None = None,
-        inline_cap_sloc: int = 500,
-        inline_cap_chars: int = 20_000,
+        inline_cap_sloc: int = 950,
+        inline_cap_chars: int = 38_000,
     ) -> str:
         files = [f for f in self.list_files() if f.endswith(".py")]
         if not files:
@@ -125,7 +141,7 @@ class OxTools:
 
         out = [f"Workspace: {tot_sloc} SLOC across {len(entries)} file(s)"]
         for rel, _src, sloc, syms, edges in entries:
-            warn = " [>=190 SLOC: keep Options small]" if sloc >= 190 else ""
+            warn = " [>=310 SLOC: split soon]" if sloc >= 310 else ""
             out.append(f"- `{rel}` ({sloc} SLOC){warn} | {', '.join(syms[:12])}")
             if tot_sloc > inline_cap_sloc and edges:
                 out.append(f"  calls: {'; '.join(edges[:6])}")
@@ -392,6 +408,127 @@ class OxTools:
         )
         return msg
 
+    def _render_tail_from_ep(self, ep: EpisodeRecord, *, tail: int = 10) -> str:
+        if not ep.action_bytes or not ep.step_offsets or ep.steps <= 0:
+            return ""
+        offsets = unpack_offsets(ep.step_offsets)
+        total = max(0, len(offsets) - 1)
+        if total <= 0:
+            return ""
+        s1 = total - 1
+        s0 = max(0, s1 - (tail - 1))
+        with _ENV_LOCK:
+            env = NetHackEnv(role=self.role, max_steps=max(total + 32, 500))
+            try:
+                obs = env.replay_to_step(seed=ep.seed, action_bytes=ep.action_bytes, offsets=offsets, target_step=s0)
+                lines = [
+                    f"#### Tail `{ep.run_id}` (seed={ep.seed}, depth={ep.depth:.0f}, steps={ep.steps}, end={ep.terminal_reason}, cause={str((ep.end_state or {}).get('death_cause') or '-')})",
+                    "| step | turn | d:l | pos | hp | hng | action | delta | msg |",
+                    "| ---: | ---: | --- | --- | --- | ---: | --- | --- | --- |",
+                ]
+                for st in range(s0, s1 + 1):
+                    b0 = offsets[st]
+                    b1 = offsets[st + 1] if st + 1 < len(offsets) else len(ep.action_bytes)
+                    raw = ep.action_bytes[b0:b1]
+                    obs, done, _info = env.step(raw)
+                    msg = str(obs.message).replace("|", "/")[:56]
+                    lines.append(
+                        f"| {st} | {obs.turn} | {obs.dungeon_num}:{obs.dlevel} | {obs.y},{obs.x} | "
+                        f"{obs.hp}/{obs.max_hp} | {obs.hunger_state} | {format_action_bytes(raw)} | "
+                        f"{obs.delta.to_compact()} | {msg} |"
+                    )
+                    if done:
+                        break
+                return "\n".join(lines)[:2_600]
+            finally:
+                env.close()
+
+    def eval_dev(self, n: int = 16, max_steps: int | None = None) -> str:
+        """Validates and evaluates the current workspace on `n` real dev seeds (~1-2s) with failure tails."""
+        with _ENV_LOCK:
+            v_res = validate_workspace(self.ws_dir, role=self.role, smoke_steps=self.smoke_steps)
+        if not v_res.ok:
+            return v_res.format()
+
+        bundle = load_bundle_from_dir(self.ws_dir)
+        self._last_pass_hash = bundle.policy_hash
+        use_n = max(4, min(len(self.dev_seeds), int(n)))
+        seeds = self.dev_seeds[:use_n]
+        ms = int(max_steps) if max_steps is not None else self.dev_max_steps
+
+        if self.eval_pool is not None:
+            with _POOL_LOCK:
+                eps, _snaps = self.eval_pool.evaluate(
+                    bundle,
+                    seeds,
+                    cohort_id=f"ie_g{self.generation}_{bundle.policy_hash[:6]}",
+                    generation=self.generation,
+                    store_replay=True,
+                    max_steps=ms,
+                    capture_snapshots=False,
+                )
+        else:
+            tmp_pool = EvalPool(workers=1, role=self.role, max_steps=ms)
+            try:
+                eps, _snaps = tmp_pool.evaluate(
+                    bundle,
+                    seeds,
+                    cohort_id=f"ie_g{self.generation}_{bundle.policy_hash[:6]}",
+                    generation=self.generation,
+                    store_replay=True,
+                    max_steps=ms,
+                    capture_snapshots=False,
+                )
+            finally:
+                tmp_pool.close()
+
+        vec = VectorScore.from_episodes(eps, total_sloc=bundle.total_sloc)
+        self.last_eval_cache[bundle.policy_hash] = (eps, vec)
+        self.active_episodes = eps
+
+        act_agg: Counter[str] = Counter()
+        dc_agg: Counter[str] = Counter()
+        for e in eps:
+            act_agg.update(e.action_hist or {})
+            dc = str((e.end_state or {}).get("death_cause") or e.terminal_reason)
+            dc_agg[dc] += 1
+        tot_act = sum(act_agg.values()) or 1
+        top_acts = ", ".join(f"{k}:{v / tot_act:.0%}" for k, v in act_agg.most_common(10))
+        top_dc = ", ".join(f"{k}:{v}" for k, v in dc_agg.most_common(5))
+        sk_agg = aggregate_skill_stats(eps)
+        tot_sk = sum(s.activations for s in sk_agg.values()) or 1
+        sk_lines = [
+            f"{nm}:{s.activations / tot_sk:.0%}(mv={s.pos_moves / max(1, s.activations):.0%},zt={s.zero_turn_stalls / max(1, s.activations):.0%},osc={s.oscillations})"
+            for nm, s in sorted(sk_agg.items(), key=lambda kv: -kv[1].activations)[:6]
+        ]
+
+        out = [
+            f"### `eval_dev` `{bundle.policy_hash[:8]}` (n={len(eps)}, max_steps={ms}, {vec.total_sloc} SLOC)",
+            f"depth={vec.mean_depth:.2f} (p90={vec.p90_depth:.1f}, max={max(e.depth for e in eps):.0f}) | "
+            f"xp={vec.mean_xp:.2f} | score={vec.mean_score:.0f} | br={vec.mean_dungeons:.2f} | "
+            f"stall={vec.stall_rate:.1%} | osc={vec.osc_rate:.3f} | exc={vec.exception_rate:.1%}",
+            f"Actions: {top_acts}",
+            f"Options: {', '.join(sk_lines)}" if sk_lines else "Options: (none)",
+            f"End causes: {top_dc}",
+        ]
+        excs = [e for e in eps if e.terminal_reason == "exception"]
+        if excs:
+            out.append(f"Exception sample: {excs[0].exception_msg[:260]}")
+        stalls = [e for e in eps if e.terminal_reason == "zero_turn_stall"]
+        if stalls:
+            t_s = self._render_tail_from_ep(stalls[0], tail=10)
+            if t_s:
+                out.append(t_s)
+        deaths = sorted(
+            [e for e in eps if e.terminal_reason == "death"],
+            key=lambda e: (float(e.depth), int(e.steps)),
+        )
+        if deaths:
+            t_d = self._render_tail_from_ep(deaths[0], tail=10)
+            if t_d:
+                out.append(t_d)
+        return "\n".join(out)[:10_000]
+
     def dispatch(self, name: str, args: dict[str, Any]) -> str:
         if name == "list_files":
             return "\n".join(self.list_files()) or "(empty)"
@@ -420,6 +557,12 @@ class OxTools:
             return self.grep_code("" if pat is None else str(pat))
         if name == "validate_workspace":
             return self.validate()
+        if name == "eval_dev":
+            n_raw, ms_raw = args.get("n"), args.get("max_steps")
+            return self.eval_dev(
+                16 if n_raw is None else int(n_raw),
+                None if ms_raw is None else int(ms_raw),
+            )
         if name == "list_snapshots":
             return self.list_snapshots()
         if name == "branch_from_snapshot":

@@ -11,7 +11,8 @@ OX v2 Policy API (Python 3.11+, sandboxed, zero-heuristic NetHack 3.6.6):
   - Each Option implements: `name: str`, `can_run(self, obs, mem) -> bool`, `score(self, obs, mem) -> float`, `step(self, obs, mem) -> Action`, optional `done(self, obs, mem) -> bool`.
   - The core scheduler selects the highest-scoring runnable Option (with small commitment bonus) and automatically collects **per-Option telemetry** (activations, `mean_dt`, `mean_dhp`, `move%`, `zturn%`, `osc`, `overrides`).
   - Access tuned parameters via `obs.params["name"]` (or `mem.params["name"]`). Do NOT waste turns guessing magic float thresholds; declare them in `PARAMS` and let the Tuner optimize them!
-  - Modular Option files live in `skills/<domain>.py` (max 220 SLOC per file once total workspace SLOC > 300). `class Policy: def step(self, obs)` is also supported if needed.
+  - Modular Option files live in `skills/<domain>.py` (max 350 SLOC per file once total workspace SLOC > 400). `class Policy: def step(self, obs)` is also supported if needed.
+  - Optional `on_level_change(self, obs, mem)` method on any Option is called automatically whenever `obs.delta.level_changed` is True (use it to clear per-floor caches/blocked sets).
 - **Actions** (`from ox.actions import Action, DIR_DELTAS, key, seq, extcmd`):
   - Movement vi-keys: `N=k`, `E=l`, `S=j`, `W=h`, `NE=u`, `SE=n`, `SW=b`, `NW=y`. Prefer `DIR_DELTAS[(dy, dx)]` or `(dy, dx)` tuples in `seq(...)`.
   - Verbs: `UP` (`<`), `DOWN` (`>`), `WAIT` (`.`), `MORE` (` `), `ESC`, `ENTER`, `SEARCH`, `OPEN`, `CLOSE`, `KICK`, `PICKUP`, `DROP`, `EAT`, `QUAFF`, `READ`, `WEAR`, `WIELD`, `TAKEOFF`, `APPLY`, `PRAY`, `LOOT`, `FIGHT`, `FIRE`, `ZAP`, `THROW`, `PUTON`, `REMOVE`, `LOOK`, `PAY`, `CHAT`, `ENGRAVE`, `OFFER`, `INVENTORY`.
@@ -19,7 +20,7 @@ OX v2 Policy API (Python 3.11+, sandboxed, zero-heuristic NetHack 3.6.6):
   - `noautopickup` is ON. 100 consecutive zero-turn steps end the episode as `zero_turn_stall`. Episodes end immediately when `hp <= 0` (no post-death prompts).
 - **`obs` (`Obs`)**:
   - Scalars: `.x`, `.y`, `.pos`, `.hp`, `.max_hp`, `.ac`, `.xp_level`, `.xp_points`, `.gold`, `.score`, `.depth`, `.dlevel`, `.dungeon_num`, `.turn`, `.step_count`, `.hunger_state` (0=Satiated..6=Starved), `.hunger_name`, `.encumbrance`, `.condition_mask`, `.is_blind`, `.is_confused`, `.is_stunned`, `.consecutive_stalls`, `.turn_advanced`, `.terrain_under_player` (remembered tile under `@` before stepping on it!).
-  - **`obs.delta` (`EventDelta`)**: `.turn_delta`, `.pos_delta`, `.hp_delta`, `.dlevel_delta`, `.dnum_delta`, `.inv_delta`, `.new_msg`, `.prompt_type`, `.prev_pos_terrain`. (No manual `self.last_turn` boilerplate needed!)
+  - **`obs.delta` (`EventDelta`)**: `.turn_delta`, `.pos_delta`, `.hp_delta`, `.dlevel_delta`, `.dnum_delta`, `.inv_delta`, `.level_changed`, `.new_msg`, `.prompt_type`, `.prev_pos_terrain`. (No manual `self.last_turn` boilerplate needed!)
   - Prompts: `.message`, `.prompt_type`, `.waiting_for_space`, `.in_yn_prompt`, `.in_menu`, `.in_text_prompt`, `.in_getdir_prompt`, `.in_getobj_prompt`, `.in_gameover_prompt`.
   - Spatial: `.chars` (21x79 int), `.glyphs` (21x79 int), `.char_at(y, x)`, `.passable_mask` (2D bool ndarray — never `if mask:` or `mask.get()`), `.is_on_stairs_down`, `.stairs_down_positions`, `.stairs_up_positions`, `.is_closed_door(y, x)`, `.adjacent_closed_doors()`, `.unexplored_frontier_mask()`, `.bfs_distances(mask, start=None, allow_diagonal=True)` (int32 ndarray where **`-1` = unreachable** — always test `d >= 0`, NOT `d < INF`!), `.path_step(mask, target, start=None, allow_diagonal=True)` (returns relative `(dy, dx)` or `(0, 0)` if unreachable/at target). For speed, scan 2D masks with `np.nonzero(mask)` rather than nested `for y/for x` loops.
   - Entities: `.visible_monsters(exclude_self=True)` (`MonsterObs`), `.visible_objects()` (`ObjectObs`, food/corpse `oclass_name == "food"`), `.inventory` (`InvItem`).
@@ -42,16 +43,45 @@ Your job is FAST, sharp hypothesis design (1–2 turns max):
 """
 
 IMPLEMENTER_PROMPT = f"""\
-You are an **Implementer** for OX v2 executing ONE focused hypothesis inside an isolated branch workspace.
+You are an **Implementer** for OX v3 executing a hypothesis inside an isolated branch workspace.
 
 {OX_API_BRIEF}
 
-Workflow (be crisp and fast):
-1. Edit **only** what your hypothesis requires (prefer creating/updating one Option module in `skills/*.py` before updating `OPTIONS` in `policy.py`). Declare tunable numeric thresholds/weights in `PARAMS = {{name: (default, lo, hi)}}`.
-2. **Test immediately** with `branch_from_snapshot(snap_id, steps=35)` (~50ms!) on your target snapshot(s) to verify the exact failure is fixed before finishing.
-3. If you empirically confirm a reusable environment mechanic via a stored run trace or SQL, call `record_fact(text, evidence_run_id, evidence_step)`.
-4. Run `validate_workspace` (AST sandbox + ruff + 220-SLOC cap + 200-step NLE smoke). Fix any errors.
-5. Once `validate_workspace` passes, stop calling tools and summarize your change + snapshot result in 2–3 sentences.
+Workflow (never ship blind!):
+1. You may edit `policy.py` and any coordinated `skills/*.py` files (create/edit dependency `skills/*.py` BEFORE updating `policy.py`). Declare tunable numeric thresholds/weights in `PARAMS = {{name: (default, lo, hi)}}`.
+2. Call **`eval_dev(n=16)`** after your edits to run 16 real episodes (~1–2s) and inspect `depth`, `xp`, `score`, `stall%`, `Actions`, `Options`, and auto-attached **stall/death tail traces**!
+3. If `stall% > 0`, `Actions` shows stuck loops, or `eval_dev` exposes a bug, fix it right here and call `eval_dev(n=16)` again. Use `branch_from_snapshot(snap_id, steps=35)` when debugging one exact transition.
+4. Only record objective environment mechanics via `record_fact(text, evidence_run_id, evidence_step)` — never code changelogs.
+5. Once `eval_dev` is clean (or improved with low stalls), stop calling tools and summarize your change + `eval_dev` metrics in 2–3 sentences.
+"""
+
+REBUILD_PROMPT = f"""\
+You are the **Clean-Slate Architect & Builder** for OX v3. You are building a complete policy **from scratch in an empty workspace** — **zero old code is carried over or relied upon**.
+
+{OX_API_BRIEF}
+
+You MUST first plan and structure your fresh build cleanly across all **five layers** (explicitly labeling modules/responsibilities for each in your brief summary and comments):
+1. **Core**: shared state/memory representation, per-floor reset lifecycle (`on_level_change` / `obs.delta.level_changed`), safe movement/blocked-tile tracking (note: block the **adjacent step tile** that produced `dt=0, pos_delta=(0,0)`, not just a distant target!), and clean prompt/action helpers.
+2. **Meta**: global objective priorities & utility-score hierarchy (what matters most, how competing Options compare without thrashing).
+3. **Macro**: multi-step progression & exploration architecture (how you cover levels, handle barriers/unknown areas, transition across floors/branches, and recover from resource or safety deficits).
+4. **Meso**: modular Options in `skills/*.py` (`can_run`, `score`, `step`, optional `done` / `on_level_change`) + declarative `PARAMS` + clean wiring in `policy.py`.
+5. **Micro**: concrete per-step mechanics, edge-case guards, zero-turn stall prevention, 2-cycle oscillation breaking, and verified environment lessons from the Retrospective.
+
+Workflow (plan -> build in full -> verify with real rollouts -> fix):
+1. Read the **Retrospective** of past builds & verified facts carefully so you keep every proven lesson and drop every failed pattern/bloat.
+2. Write the complete modular codebase (`skills/*.py` dependencies first, then `policy.py` with `OPTIONS` and `PARAMS`). Keep each file clean and under 350 SLOC.
+3. Call **`eval_dev(n=16)`** repeatedly to test your full build on real episodes, inspect `depth`, `xp`, `score`, `stall%`, `Actions`, `Options`, and auto-attached stall/death tail traces, and **fix every failure mode you observe inside this session** until gains flatten or stalls hit ~0%.
+4. Stop calling tools once `eval_dev` passes cleanly and summarize your **Core / Meta / Macro / Meso / Micro** architecture + final `eval_dev` numbers in 5–8 lines.
+"""
+
+RETROSPECT_PROMPT = """\
+You are writing a **terse, brutally factual Retrospective** (<= 220 words, bullet points ONLY, NO code snippets) so the next clean-slate rebuild (which will NOT see any old code) can design a stronger architecture across **core, meta, macro, meso, and micro**.
+
+Include strictly:
+- **What worked** (quantified by metrics/actions from past eras)
+- **What failed or stalled** (exact causes: stalls, unused verbs, thrashing, bloat)
+- **Drop completely** (patterns/complexity that did not pay rent)
+- **Top 2–3 architectural bets** for the fresh rebuild across core, meta, macro, meso, micro.
 """
 
 
@@ -140,5 +170,11 @@ IMPLEMENTER_TOOLS = _READ_TOOLS + [
         },
         ["text", "evidence_run_id", "evidence_step"],
     ),
-    _fn("validate_workspace", "Run AST sandbox + ruff + 220-SLOC cap + 200-step NLE smoke check.", {}, []),
+    _fn(
+        "eval_dev",
+        "Validate + evaluate current workspace on `n` real dev seeds (~1-2s); returns metrics, action/Option shares, and auto-attached stall/death tail traces.",
+        {"n": {"type": "integer"}, "max_steps": {"type": "integer"}},
+        [],
+    ),
+    _fn("validate_workspace", "Run AST sandbox + ruff + 350-SLOC cap + 200-step NLE smoke check.", {}, []),
 ]

@@ -1,4 +1,15 @@
-"""OX v2 Orchestrator: 0-token Diagnoser -> Thin Architect -> Parallel Fan-Out -> Gate -> 0-token Tuner."""
+"""OX v3 Orchestrator: BUILD -> ITERATE (with eval_dev) -> RETROSPECT & Clean-Slate REBUILD.
+
+Loop philosophy (zero hardcoded game strategy):
+1. BUILD (fresh start): plan and build a complete cohesive architecture from scratch
+   across core, meta, macro, meso, and micro with live `eval_dev()` feedback.
+2. ITERATE: run parallel hypotheses (`K=2` default) where every Implementer sees real
+   `eval_dev(n=16)` metrics + failure tail traces BEFORE handing off to the gate.
+3. REBUILD (when iteration stalls >= `rebuild_patience`): synthesize a factual
+   Retrospective of past epochs (what worked / failed, NO old code), wipe the branch
+   workspace clean, and rebuild from scratch broken down across core, meta, macro, meso,
+   and micro — gated honestly against `trunk` on strictly unseen paired seeds.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +17,7 @@ import json
 import logging
 import shutil
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,6 +38,8 @@ from ox.prompts import (
     ARCHITECT_TOOLS,
     IMPLEMENTER_PROMPT,
     IMPLEMENTER_TOOLS,
+    REBUILD_PROMPT,
+    RETROSPECT_PROMPT,
 )
 from ox.sandbox import load_bundle_from_dir, materialize_bundle, validate_workspace
 from ox.store import OxStore
@@ -66,8 +80,6 @@ class BranchResult:
     hyp: Hypothesis
     parent_slot: str
     bundle: PolicyBundle | None
-    vec: VectorScore | None
-    desc: BehavioralDescriptor | None
     notes: str
     turns: int
 
@@ -79,16 +91,21 @@ class OxConfig:
     role: str = "val-hum-law-fem"
     workers: int = 6
     max_steps: int = 10_000
-    dev_seeds_n: int = 32
+    dev_max_steps: int = 3_000
+    dev_seeds_n: int = 24
     screen_n: int = 32
     confirm_n: int = 192
     bench_seeds_n: int = 128
     alpha: float = 0.10
-    fan_out: int = 3
+    fan_out: int = 2
     architect_turns: int = 2
     builder_turns: int = 10
+    rebuild_turns: int = 16
+    rebuild_patience: int = 4
+    rebuild_margin: float = 0.15
     tune_evals: int = 12
-    tune_interval: int = 4
+    tune_interval: int = 6
+    tune_min_depth: float = 2.0
     distill_interval: int = 6
     distill_sloc_trigger: int = 850
     distill_min_cut: float = 0.15
@@ -126,6 +143,14 @@ def _bench_seeds(n: int) -> list[int]:
     return [900_000 + i for i in range(max(0, int(n)))]
 
 
+def _action_summary(episodes: list[EpisodeRecord], *, top_k: int = 8) -> str:
+    agg: Counter[str] = Counter()
+    for e in episodes:
+        agg.update(e.action_hist or {})
+    tot = sum(agg.values()) or 1
+    return ", ".join(f"{k}:{v / tot:.0%}" for k, v in agg.most_common(top_k))
+
+
 def _candidate_rank(
     vec: VectorScore,
     *,
@@ -143,13 +168,12 @@ def _candidate_rank(
         return meets, (1 if meets else 0, -float(vec.total_sloc), round(vec.mean_depth, 6), vec.mean_xp)
     ok = vec.exception_rate == 0.0
     stall_safe = vec.stall_rate <= trunk_stall + 0.05 + 1e-9
-    # Prefer stall-safe candidates first so a 25%-stall branch never hides a 0%-stall winner.
     tier = 2 if (ok and stall_safe) else (1 if ok else 0)
     return ok, (tier, round(vec.mean_depth, 6), round(vec.mean_dungeons, 4), vec.mean_score)
 
 
 class OxEngine:
-    """OX v2 parallel hypothesis synthesis engine."""
+    """OX v3 BUILD -> ITERATE -> RETROSPECT & Clean-Slate REBUILD engine."""
 
     def __init__(
         self,
@@ -172,22 +196,172 @@ class OxEngine:
         self.ws_dir = Path(cfg.workspace_dir).resolve()
         self._inc_cache: dict[tuple[str, int], EpisodeRecord] = {}
         self._bench_cache: dict[str, tuple[float, float]] = {}
+        self._last_rebuild_gen: int = store.last_rebuild_gen()
+        self._epoch_start_gen: int = 1
+        self._epoch_peak_depth: float = float(archive.trunk.vector.mean_depth)
 
-    def _default_mode(self) -> str:
+    def _choose_phase(self, gen_idx: int) -> str:
+        # Fresh starter policy (unmodified tiny stub) -> full cohesive BUILD from scratch.
+        if gen_idx == 1 and self.archive.trunk.generation == 0 and self.archive.trunk.bundle.total_sloc <= 50:
+            return "BUILD"
         if (
-            self.archive.trunk.bundle.total_sloc > self.cfg.distill_sloc_trigger
-            and self.archive.promotions_since_distill >= self.cfg.distill_interval
+            self.cfg.rebuild_patience > 0
+            and self.archive.gens_since_promotion >= self.cfg.rebuild_patience
+            and (gen_idx - self._last_rebuild_gen) >= self.cfg.rebuild_patience
         ):
-            return "DISTILL"
-        if self.archive.gens_since_promotion >= 3:
-            return "FEATURE"
-        return "PATCH"
+            return "REBUILD"
+        return "ITERATE"
+
+    def _run_retrospective(self, *, gen_idx: int, packet: DiagnosticPacket, base_eps: list[EpisodeRecord]) -> str:
+        """Synthesizes a concise, code-free Retrospective from past epochs & diagnostics."""
+        epochs_md = self.store.render_epochs_md(limit=6)
+        failed_md = self.store.failed_ideas_summary(limit=10)
+        knowledge_md = self.store.render_knowledge_md(limit=16)
+        act_sum = _action_summary(base_eps, top_k=10)
+        user_msg = "\n\n".join(
+            p
+            for p in [
+                f"Current Generation: {gen_idx} | Stalled gens: {self.archive.gens_since_promotion} | Trunk SLOC: {self.archive.trunk.bundle.total_sloc} | Actions: {act_sum}",
+                "### Past Epochs\n" + epochs_md,
+                "### Current Archive\n" + self.archive.format_summary(),
+                "### Verified Environment Facts\n" + knowledge_md,
+                ("### Recent Failed Ideas\n" + failed_md) if failed_md else "",
+                packet.markdown,
+                "Write the terse Retrospective across core, meta, macro, meso, and micro. NO code snippets.",
+            ]
+            if p
+        )
+        msgs = [
+            {"role": "system", "content": RETROSPECT_PROMPT},
+            {"role": "user", "content": user_msg},
+        ]
+        try:
+            resp = self.architect_llm(msgs, None, "retrospect")
+            txt = str(resp.get("content") or "").strip()
+            if txt:
+                return txt[:3000]
+        except Exception as exc:
+            _LOG.warning("Retrospective LLM failed at g%d (%s); using diagnostic summary.", gen_idx, exc)
+        return (
+            f"- Top hazard: {packet.top_hazard or 'unknown'}\n"
+            f"- Trunk actions: {act_sum}\n"
+            f"- Trunk SLOC: {self.archive.trunk.bundle.total_sloc} (stalled {self.archive.gens_since_promotion} gens)\n"
+            f"- Rebuild cleanly across core, meta, macro, meso, and micro to eliminate stalls and sprawl."
+        )
+
+    def _run_clean_slate_build(
+        self,
+        *,
+        gen_idx: int,
+        mode: str,
+        retro_md: str,
+        packet: DiagnosticPacket,
+        snaps_map: dict[str, SnapshotRecord],
+        dev_seeds: list[int],
+    ) -> BranchResult:
+        """Runs a full from-scratch build in an EMPTY workspace (zero old code carried over)."""
+        b_dir = self.ws_dir.parent / f"{self.ws_dir.name}_g{gen_idx}_{mode.lower()}"
+        if b_dir.exists():
+            shutil.rmtree(b_dir, ignore_errors=True)
+        b_dir.mkdir(parents=True, exist_ok=True)
+        tools = OxTools(
+            b_dir,
+            self.store,
+            role=self.cfg.role,
+            smoke_steps=self.cfg.smoke_steps,
+            generation=gen_idx,
+            eval_pool=self.pool,
+            dev_seeds=dev_seeds,
+            dev_max_steps=self.cfg.dev_max_steps,
+        )
+        tools.active_snapshots = snaps_map
+        try:
+            knowledge_md = self.store.render_knowledge_md(limit=16)
+            epochs_md = self.store.render_epochs_md(limit=5)
+            user_msg = "\n\n".join(
+                p
+                for p in [
+                    f"### Clean-Slate {mode} (Generation {gen_idx}, Epoch {self.store.next_epoch_idx()})",
+                    "The workspace is **intentionally EMPTY**. Do NOT ask for or rely on old code. "
+                    "Design and build a complete modular solution from scratch explicitly broken down across "
+                    "**core**, **meta**, **macro**, **meso**, and **micro**, then test and refine it with `eval_dev(n=16)`.",
+                    ("### Past Epochs (metrics & lessons only — no code)\n" + epochs_md) if epochs_md else "",
+                    ("### Retrospective (what worked / what failed)\n" + retro_md) if retro_md else "",
+                    "### Verified Environment Facts\n" + knowledge_md,
+                    packet.markdown,
+                ]
+                if p
+            )
+            msgs: list[dict[str, Any]] = [
+                {"role": "system", "content": REBUILD_PROMPT},
+                {"role": "user", "content": user_msg},
+            ]
+            max_turns = max(1, int(self.cfg.rebuild_turns))
+            notes = ""
+            turns = 0
+            seen_calls: set[tuple[str, str]] = set()
+            role_tag = "build" if mode == "BUILD" else "rebuild"
+            for turn in range(max_turns):
+                turns += 1
+                if turn == max_turns - 1 and turn > 0:
+                    msgs.append(
+                        {
+                            "role": "user",
+                            "content": "Final turn: call `eval_dev(n=16)` (or `validate_workspace`) to verify your clean-slate build, then summarize across core/meta/macro/meso/micro.",
+                        }
+                    )
+                try:
+                    resp = self.builder_llm(msgs, IMPLEMENTER_TOOLS, role_tag)
+                except ReasoningOverflowError as exc:
+                    _LOG.warning("%s overflow turn %d: %s", mode, turn + 1, exc)
+                    notes = f"ReasoningOverflowError: {exc}"
+                    break
+                content = str(resp.get("content") or "").strip()
+                if content:
+                    notes = content
+                tcalls = resp.get("tool_calls") or []
+                if not tcalls:
+                    break
+                msgs.append(normalize_assistant_message(resp))
+                for tc in tcalls:
+                    fn = tc.get("function") or {}
+                    nm = str(fn.get("name") or "")
+                    args, err = parse_args(fn.get("arguments"))
+                    if err is not None:
+                        msgs.append({"role": "tool", "tool_call_id": tc.get("id", nm), "name": nm, "content": err})
+                        continue
+                    key = (nm, json.dumps(args, sort_keys=True))
+                    if nm not in ("write_file", "edit_file", "delete_file", "branch_from_snapshot", "eval_dev") and key in seen_calls:
+                        reply = f"Skipped duplicate `{nm}` call; reuse prior output."
+                    else:
+                        reply = tools.dispatch(nm, args)
+                        if nm in ("write_file", "edit_file", "delete_file"):
+                            seen_calls.clear()
+                        elif not reply.startswith("Error:"):
+                            seen_calls.add(key)
+                    msgs.append({"role": "tool", "tool_call_id": tc.get("id", nm), "name": nm, "content": reply})
+
+            with _ENV_LOCK:
+                v_res = validate_workspace(b_dir, role=self.cfg.role, smoke_steps=self.cfg.smoke_steps)
+            hyp = Hypothesis(
+                mode=mode,
+                parent_slot="scratch",
+                target_module="core/meta/macro/meso/micro",
+                snapshot_ids=[s.snap_id for s in packet.selected_snapshots[:2]],
+                brief=f"Clean-slate {mode} from scratch across core, meta, macro, meso, and micro.",
+            )
+            if not v_res.ok:
+                return BranchResult(1, hyp, "scratch", None, f"INVALID: {v_res.format()[:220]}", turns)
+            cand_bundle = load_bundle_from_dir(b_dir)
+            return BranchResult(1, hyp, "scratch", cand_bundle, notes, turns)
+        finally:
+            if b_dir.exists():
+                shutil.rmtree(b_dir, ignore_errors=True)
 
     def _run_architect(
         self,
         *,
         gen_idx: int,
-        default_mode: str,
         packet: DiagnosticPacket,
         tools: OxTools,
     ) -> list[Hypothesis]:
@@ -198,14 +372,14 @@ class OxEngine:
         user_msg = "\n\n".join(
             p
             for p in [
-                f"Generation: {gen_idx} | Requested hypotheses K={k} | Suggested mode: `{default_mode}` | Top hazard: `{packet.top_hazard or 'none'}`",
+                f"Generation: {gen_idx} | Requested hypotheses K={k} | Top hazard: `{packet.top_hazard or 'none'}`",
                 "### Behavioral MAP-Elites Archive\n" + self.archive.format_summary(),
-                "### Verified Knowledge Base\n" + knowledge_md,
+                "### Verified Environment Facts\n" + knowledge_md,
                 "### Recent History\n" + history_md,
                 ("### Failed Ideas Ledger (do not repeat unchanged)\n" + failed_md) if failed_md else "",
                 packet.markdown,
                 "### Current Trunk Workspace\n" + tools.describe_workspace(),
-                f"Call `submit_hypotheses` with {k} orthogonal, falsifiable hypotheses (target different Options/mechanisms when possible).",
+                f"Call `submit_hypotheses` with {k} orthogonal, falsifiable hypotheses (Implementers have `eval_dev(n=16)` and may coordinate edits across files).",
             ]
             if p
         )
@@ -249,9 +423,9 @@ class OxEngine:
                         for item in raw_list[:k]:
                             if not isinstance(item, dict):
                                 continue
-                            md = str(item.get("mode") or default_mode).upper()
+                            md = str(item.get("mode") or "PATCH").upper()
                             if md not in ("PATCH", "FEATURE", "DISTILL"):
-                                md = default_mode
+                                md = "PATCH"
                             ps = str(item.get("parent_slot") or "trunk")
                             tm = str(item.get("target_module") or "").strip()
                             snaps_raw = item.get("snapshot_ids") or []
@@ -259,10 +433,7 @@ class OxEngine:
                             br = str(item.get("brief") or f"Improve ({md}).")
                             hyps.append(Hypothesis(mode=md, parent_slot=ps, target_module=tm, snapshot_ids=sids, brief=br))
                     if hyps:
-                        # Enforce MAP-Elites parent diversity: if K>=3 and every hypothesis
-                        # targets trunk while distinct non-trunk niches exist, route the last
-                        # branch to a rotating eligible niche (pure island evolution).
-                        if len(hyps) >= 3 and all(h.parent_slot == "trunk" for h in hyps):
+                        if len(hyps) >= 2 and all(h.parent_slot == "trunk" for h in hyps):
                             trunk_h = self.archive.trunk.policy_hash
                             niches = [
                                 sk
@@ -290,11 +461,11 @@ class OxEngine:
         snap_ids = [s.snap_id for s in packet.selected_snapshots[:2]]
         return [
             Hypothesis(
-                mode=default_mode,
+                mode="PATCH",
                 parent_slot="trunk",
                 target_module="",
                 snapshot_ids=snap_ids,
-                brief=f"Address top hazard ({packet.top_hazard or 'general progression'}) via a clean Option update.",
+                brief=f"Address top hazard ({packet.top_hazard or 'general progression'}) and verify with eval_dev(n=16).",
             )
         ]
 
@@ -307,13 +478,23 @@ class OxEngine:
         packet: DiagnosticPacket,
         snaps_map: dict[str, SnapshotRecord],
         active_eps: list[EpisodeRecord],
+        dev_seeds: list[int],
     ) -> BranchResult:
         parent = self.archive.choose_parent(hyp.parent_slot)
         b_dir = self.ws_dir.parent / f"{self.ws_dir.name}_g{gen_idx}_b{branch_idx}"
         if b_dir.exists():
             shutil.rmtree(b_dir, ignore_errors=True)
         materialize_bundle(parent.bundle, b_dir)
-        tools = OxTools(b_dir, self.store, role=self.cfg.role, smoke_steps=self.cfg.smoke_steps, generation=gen_idx)
+        tools = OxTools(
+            b_dir,
+            self.store,
+            role=self.cfg.role,
+            smoke_steps=self.cfg.smoke_steps,
+            generation=gen_idx,
+            eval_pool=self.pool,
+            dev_seeds=dev_seeds,
+            dev_max_steps=self.cfg.dev_max_steps,
+        )
         tools.active_episodes = active_eps
         tools.active_snapshots = snaps_map
 
@@ -336,7 +517,7 @@ class OxEngine:
                     f"### Hypothesis B{branch_idx} ({hyp.mode} | parent={parent.slot_key} | module={hyp.target_module or '-'})",
                     hyp.brief,
                     snap_block,
-                    "### Verified Knowledge Base\n" + self.store.render_knowledge_md(limit=12),
+                    "### Verified Environment Facts\n" + self.store.render_knowledge_md(limit=12),
                     tools.describe_workspace(focus_files=focus),
                     packet.markdown,
                 ]
@@ -356,7 +537,7 @@ class OxEngine:
                     msgs.append(
                         {
                             "role": "user",
-                            "content": "Final turn: call `validate_workspace` now and fix/finalize your edit, then summarize.",
+                            "content": "Final turn: call `eval_dev(n=16)` (or `validate_workspace`) to verify your edit, then summarize.",
                         }
                     )
                 try:
@@ -380,7 +561,7 @@ class OxEngine:
                         msgs.append({"role": "tool", "tool_call_id": tc.get("id", nm), "name": nm, "content": err})
                         continue
                     key = (nm, json.dumps(args, sort_keys=True))
-                    if nm not in ("write_file", "edit_file", "delete_file", "branch_from_snapshot") and key in seen_calls:
+                    if nm not in ("write_file", "edit_file", "delete_file", "branch_from_snapshot", "eval_dev") and key in seen_calls:
                         reply = f"Skipped duplicate `{nm}` call; reuse prior output."
                     else:
                         reply = tools.dispatch(nm, args)
@@ -393,11 +574,11 @@ class OxEngine:
             with _ENV_LOCK:
                 v_res = validate_workspace(b_dir, role=self.cfg.role, smoke_steps=self.cfg.smoke_steps)
             if not v_res.ok:
-                return BranchResult(branch_idx, hyp, parent.slot_key, None, None, None, f"INVALID: {v_res.format()[:200]}", turns)
+                return BranchResult(branch_idx, hyp, parent.slot_key, None, f"INVALID: {v_res.format()[:200]}", turns)
             cand_bundle = load_bundle_from_dir(b_dir)
             if cand_bundle.policy_hash == parent.policy_hash:
-                return BranchResult(branch_idx, hyp, parent.slot_key, None, None, None, "unchanged from parent", turns)
-            return BranchResult(branch_idx, hyp, parent.slot_key, cand_bundle, None, None, notes, turns)
+                return BranchResult(branch_idx, hyp, parent.slot_key, None, "unchanged from parent", turns)
+            return BranchResult(branch_idx, hyp, parent.slot_key, cand_bundle, notes, turns)
         finally:
             if b_dir.exists():
                 shutil.rmtree(b_dir, ignore_errors=True)
@@ -408,7 +589,7 @@ class OxEngine:
             return None, None
         h = bundle.policy_hash
         if h not in self._bench_cache:
-            eps, _ = self.pool.evaluate(bundle, seeds, cohort_id=f"bench_{h[:6]}", store_replay=False)
+            eps, _ = self.pool.evaluate(bundle, seeds, cohort_id=f"bench_{h[:6]}", store_replay=False, max_steps=self.cfg.max_steps)
             vec = VectorScore.from_episodes(eps, total_sloc=bundle.total_sloc)
             self._bench_cache[h] = (vec.mean_depth, vec.p90_depth)
         return self._bench_cache[h]
@@ -426,6 +607,7 @@ class OxEngine:
             cohort_id=f"base_g{gen_idx}",
             generation=gen_idx,
             store_replay=True,
+            max_steps=self.cfg.dev_max_steps,
             capture_snapshots=True,
         )
         self.store.save_runs(base_eps, cohort_id=f"base_g{gen_idx}", generation=gen_idx, store_replay=True)
@@ -439,39 +621,63 @@ class OxEngine:
             self.store.save_snapshots(packet.selected_snapshots)
         snaps_map = {s.snap_id: s for s in packet.selected_snapshots}
 
-        tools = OxTools(self.ws_dir, self.store, role=self.cfg.role, smoke_steps=self.cfg.smoke_steps, generation=gen_idx)
-        tools.active_episodes = base_eps
-        tools.active_snapshots = snaps_map
-
-        default_mode = self._default_mode()
-        hyps = self._run_architect(gen_idx=gen_idx, default_mode=default_mode, packet=packet, tools=tools)
-
-        # Parallel Implementer Fan-Out across isolated branch workspaces.
+        phase = self._choose_phase(gen_idx)
+        retro_md = ""
         raw_branches: list[BranchResult] = []
-        max_par = min(len(hyps), max(1, int(self.cfg.fan_out)))
-        if max_par <= 1:
-            for idx, h in enumerate(hyps, 1):
-                raw_branches.append(
-                    self._run_implementer_branch(
-                        gen_idx=gen_idx, branch_idx=idx, hyp=h,
-                        packet=packet, snaps_map=snaps_map, active_eps=base_eps,
-                    )
-                )
-        else:
-            with ThreadPoolExecutor(max_workers=max_par) as ex:
-                futs = [
-                    ex.submit(
-                        self._run_implementer_branch,
-                        gen_idx=gen_idx, branch_idx=idx, hyp=h,
-                        packet=packet, snaps_map=snaps_map, active_eps=base_eps,
-                    )
-                    for idx, h in enumerate(hyps, 1)
-                ]
-                for f in as_completed(futs):
-                    raw_branches.append(f.result())
-        raw_branches.sort(key=lambda b: b.branch_idx)
+        hyps: list[Hypothesis] = []
 
-        # Screen unique valid candidates on dev_seeds (zero duplicate policy_hash evals!).
+        if phase in ("BUILD", "REBUILD"):
+            if phase == "REBUILD":
+                self._last_rebuild_gen = gen_idx
+                retro_md = self._run_retrospective(gen_idx=gen_idx, packet=packet, base_eps=base_eps)
+            br = self._run_clean_slate_build(
+                gen_idx=gen_idx,
+                mode=phase,
+                retro_md=retro_md,
+                packet=packet,
+                snaps_map=snaps_map,
+                dev_seeds=dev_seeds,
+            )
+            raw_branches = [br]
+            hyps = [br.hyp]
+        else:
+            tools = OxTools(
+                self.ws_dir,
+                self.store,
+                role=self.cfg.role,
+                smoke_steps=self.cfg.smoke_steps,
+                generation=gen_idx,
+                eval_pool=self.pool,
+                dev_seeds=dev_seeds,
+                dev_max_steps=self.cfg.dev_max_steps,
+            )
+            tools.active_episodes = base_eps
+            tools.active_snapshots = snaps_map
+            hyps = self._run_architect(gen_idx=gen_idx, packet=packet, tools=tools)
+            max_par = min(len(hyps), max(1, int(self.cfg.fan_out)))
+            if max_par <= 1:
+                for idx, h in enumerate(hyps, 1):
+                    raw_branches.append(
+                        self._run_implementer_branch(
+                            gen_idx=gen_idx, branch_idx=idx, hyp=h,
+                            packet=packet, snaps_map=snaps_map, active_eps=base_eps, dev_seeds=dev_seeds,
+                        )
+                    )
+            else:
+                with ThreadPoolExecutor(max_workers=max_par) as ex:
+                    futs = [
+                        ex.submit(
+                            self._run_implementer_branch,
+                            gen_idx=gen_idx, branch_idx=idx, hyp=h,
+                            packet=packet, snaps_map=snaps_map, active_eps=base_eps, dev_seeds=dev_seeds,
+                        )
+                        for idx, h in enumerate(hyps, 1)
+                    ]
+                    for f in as_completed(futs):
+                        raw_branches.append(f.result())
+            raw_branches.sort(key=lambda b: b.branch_idx)
+
+        # Screen unique valid candidates on dev_seeds (dev_max_steps).
         seen_hashes: set[str] = {trunk_entry.policy_hash}
         scored_branches: list[tuple[tuple[int, float, float, float], BranchResult, VectorScore, BehavioralDescriptor]] = []
         for br in raw_branches:
@@ -479,7 +685,12 @@ class OxEngine:
                 continue
             seen_hashes.add(br.bundle.policy_hash)
             c_eps, _ = self.pool.evaluate(
-                br.bundle, dev_seeds, cohort_id=f"dev_g{gen_idx}_b{br.branch_idx}", generation=gen_idx, store_replay=True
+                br.bundle,
+                dev_seeds,
+                cohort_id=f"dev_g{gen_idx}_b{br.branch_idx}",
+                generation=gen_idx,
+                store_replay=True,
+                max_steps=self.cfg.dev_max_steps,
             )
             self.store.save_runs(c_eps, cohort_id=f"dev_g{gen_idx}_b{br.branch_idx}", generation=gen_idx, store_replay=True)
             c_vec = VectorScore.from_episodes(c_eps, total_sloc=br.bundle.total_sloc)
@@ -500,21 +711,20 @@ class OxEngine:
         promoted_slot = ""
         niches_updated: list[str] = []
         tuned = False
-        sel_mode = hyps[0].mode if hyps else default_mode
-        sel_parent = hyps[0].parent_slot if hyps else "trunk"
-        sel_summary = "; ".join(f"B{b.branch_idx}:{b.notes[:90]}" for b in raw_branches)
+        sel_mode = phase if phase in ("BUILD", "REBUILD") else (hyps[0].mode if hyps else "PATCH")
+        sel_parent = "scratch" if phase in ("BUILD", "REBUILD") else (hyps[0].parent_slot if hyps else "trunk")
+        sel_summary = "; ".join(f"B{b.branch_idx}:{b.notes[:120]}" for b in raw_branches)
 
         if scored_branches:
-            # Try top candidate; if it rejects on stall, allow stepping-stone niche incubation
-            # (never trunk!) and fall through to the next stall-safe candidate if any.
             for idx_s, (_best_r, winner, _w_vec, _w_desc) in enumerate(scored_branches):
                 assert winner.bundle is not None
+                gate_mode = "PATCH" if phase in ("BUILD", "REBUILD") else winner.hyp.mode
                 gv = run_adaptive_gate(
                     winner.bundle,
                     trunk_entry.bundle,
                     self.pool,
                     seed_start=_gate_seed_start(gen_idx, offset=idx_s * 1_000),
-                    mode=winner.hyp.mode,
+                    mode=gate_mode,
                     screen_n=self.cfg.screen_n,
                     confirm_n=self.cfg.confirm_n,
                     alpha=self.cfg.alpha,
@@ -522,14 +732,28 @@ class OxEngine:
                     distill_margin=self.cfg.distill_margin,
                     inc_cache=self._inc_cache,
                 )
+                # For clean-slate REBUILD: also allow promotion if it matches trunk within
+                # rebuild_margin AND reduces SLOC by >= 20% with zero exceptions and no stall spike.
+                rebuild_compress_ok = False
+                if (
+                    phase == "REBUILD"
+                    and not gv.promoted
+                    and gv.status not in ("REJECT_EXCEPTION", "REJECT_STALL", "REJECT_SCREEN")
+                    and gv.cand_vec.exception_rate == 0.0
+                    and gv.mean_delta >= -self.cfg.rebuild_margin
+                    and winner.bundle.total_sloc <= int(trunk_entry.bundle.total_sloc * 0.80)
+                    and trunk_entry.bundle.total_sloc >= 300
+                ):
+                    rebuild_compress_ok = True
+
                 if gv.n_pairs > 0:
                     self.store.save_runs(gv.cand_episodes, cohort_id=f"gate_cand_g{gen_idx}", generation=gen_idx)
                     self.store.save_runs(gv.inc_episodes, cohort_id=f"gate_inc_g{gen_idx}", generation=gen_idx)
-                if gate_verdict is None or gv.promoted:
+                if gate_verdict is None or gv.promoted or rebuild_compress_ok:
                     gate_verdict = gv
-                    sel_mode = winner.hyp.mode
+                    sel_mode = phase if phase in ("BUILD", "REBUILD") else winner.hyp.mode
                     sel_parent = winner.parent_slot
-                if gv.promoted:
+                if gv.promoted or rebuild_compress_ok:
                     niches_updated.extend(
                         self.archive.promote_trunk(
                             winner.bundle, gv.cand_vec, gv.cand_desc, generation=gen_idx, mode=sel_mode
@@ -537,7 +761,7 @@ class OxEngine:
                     )
                     self._inc_cache.clear()
                     promoted = True
-                    promoted_slot = "trunk"
+                    promoted_slot = "trunk+compress" if rebuild_compress_ok else "trunk"
                     break
                 if (
                     gv.n_pairs > 0
@@ -558,9 +782,12 @@ class OxEngine:
         else:
             self.archive.record_no_promotion(mode=sel_mode)
 
-        # 0-token black-box PARAMS tuning pass only after promotion or every `tune_interval` gens.
+        # Only run 0-token Tuner once structure is mature enough (avoid wasting CPU on broken loops).
+        cur_tv = self.archive.trunk.vector
+        tuner_ready = cur_tv.mean_depth >= float(self.cfg.tune_min_depth) and cur_tv.stall_rate <= 0.05
         if (
             self.cfg.tune_evals > 0
+            and tuner_ready
             and (promoted or (self.cfg.tune_interval > 0 and gen_idx % self.cfg.tune_interval == 0))
         ):
             t_res = tune_bundle_params(
@@ -607,6 +834,45 @@ class OxEngine:
 
         materialize_bundle(self.archive.trunk.bundle, self.ws_dir)
         bench_d, bench_p90 = self._eval_bench(self.archive.trunk.bundle)
+        if bench_d is not None:
+            self._epoch_peak_depth = max(self._epoch_peak_depth, float(bench_d))
+
+        if phase in ("BUILD", "REBUILD"):
+            ep_idx = self.store.next_epoch_idx()
+            ep_vec = gate_verdict.cand_vec.to_dict() if gate_verdict else self.archive.trunk.vector.to_dict()
+            ep_hash = (
+                raw_branches[0].bundle.policy_hash
+                if raw_branches and raw_branches[0].bundle is not None
+                else self.archive.trunk.policy_hash
+            )
+            ep_sloc = (
+                raw_branches[0].bundle.total_sloc
+                if raw_branches and raw_branches[0].bundle is not None
+                else self.archive.trunk.bundle.total_sloc
+            )
+            ep_acts = (
+                _action_summary(gate_verdict.cand_episodes, top_k=8)
+                if gate_verdict and gate_verdict.cand_episodes
+                else _action_summary(base_eps, top_k=8)
+            )
+            self.store.save_epoch(
+                epoch_idx=ep_idx,
+                start_gen=self._epoch_start_gen if phase == "BUILD" else gen_idx,
+                end_gen=gen_idx,
+                mode=phase,
+                policy_hash=ep_hash,
+                total_sloc=ep_sloc,
+                bench_depth=bench_d,
+                peak_depth=self._epoch_peak_depth,
+                vector=ep_vec,
+                action_summary=ep_acts,
+                retro_md=retro_md or sel_summary[:1000],
+                promoted=promoted,
+            )
+            if promoted:
+                self._epoch_start_gen = gen_idx
+                self._epoch_peak_depth = float(bench_d) if bench_d is not None else 0.0
+
         self.store.save_generation(
             gen_idx=gen_idx,
             mode=sel_mode,
@@ -659,7 +925,7 @@ class OxEngine:
             out.append(res)
             gate_s = res.gate.reason if res.gate else "no-candidate"
             print(
-                f"[OX g{g:03d}] {res.mode:7s} K={res.branches_tested} par={res.parent_slot:10s} "
+                f"[OX g{g:03d}] {res.mode:7s} K={res.branches_tested} par={res.parent_slot:8s} "
                 f"prom={res.promoted} tuned={res.tuned} niches={res.niches_updated} "
                 f"trunk={res.trunk_depth:.2f} bench={res.bench_depth} "
                 f"{res.elapsed_secs:.1f}s ${res.cost_usd:.4f} | {gate_s}"

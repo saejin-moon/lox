@@ -529,7 +529,7 @@ def validate_workspace(
     *,
     smoke_seed: int = 1,
     smoke_steps: int = 200,
-    max_file_sloc: int = 220,
+    max_file_sloc: int = 350,
     role: str = "val-hum-law-fem",
     run_smoke: bool = True,
 ) -> ValidationResult:
@@ -547,7 +547,7 @@ def validate_workspace(
     for k, src in sorted(bundle.skills.items()):
         errors.extend(_check_ast(src, f"skills/{k}.py", skill_names))
 
-    if bundle.total_sloc > 300:
+    if bundle.total_sloc > 400:
         pol_s = count_sloc(bundle.policy_code)
         if pol_s > max_file_sloc:
             errors.append(f"policy.py has {pol_s} SLOC (cap {max_file_sloc}). Split into skills/*.py Options.")

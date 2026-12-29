@@ -68,6 +68,10 @@ class EventDelta:
     prompt_type: str = "none"
     prev_pos_terrain: str = ""
 
+    @property
+    def level_changed(self) -> bool:
+        return self.dnum_delta != 0 or self.dlevel_delta != 0
+
     def to_compact(self) -> str:
         parts = [f"dt={self.turn_delta}", f"dp={self.pos_delta[0]},{self.pos_delta[1]}", f"dhp={self.hp_delta:+d}"]
         if self.dnum_delta or self.dlevel_delta:

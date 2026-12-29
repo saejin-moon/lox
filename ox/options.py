@@ -145,6 +145,14 @@ class OptionScheduler:
 
         self._record_prev_outcome(obs)
 
+        # Notify Options cleanly when transitioning floors so per-floor state never goes stale.
+        delta: EventDelta | None = getattr(obs, "delta", None)
+        if delta is not None and delta.level_changed:
+            for opt in self.options:
+                reset_fn = getattr(opt, "on_level_change", None)
+                if callable(reset_fn):
+                    reset_fn(obs, mem)
+
         if not self.options:
             self._last_opt = "fallback"
             self._stat("fallback").activations += 1

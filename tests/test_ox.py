@@ -592,7 +592,7 @@ def test_tuner_gate_llm_and_parallel_engine(tmp_path: Path) -> None:
         architect_llm=_arch_llm,
         builder_llm=_impl_llm,
     )
-    res = eng.run_generation(1)
+    res = eng.run_generation(2)
     assert res.promoted is True
     assert res.branches_tested == 2
     assert res.trunk_depth >= 3.0
@@ -708,3 +708,189 @@ def test_sequential_gate_futility_early_confirm_and_idle_alert(tmp_path: Path) -
     )
     fi = st.failed_ideas_summary()
     assert "G1 [REJECT_STALL]" in fi and "skills/descend.py" in fi
+
+
+def test_ox_v3_build_iterate_rebuild_and_eval_dev(tmp_path: Path) -> None:
+    from ox.prompts import REBUILD_PROMPT, RETROSPECT_PROMPT
+
+    # Prompts explicitly name-drop all five architectural layers
+    for layer in ("core", "meta", "macro", "meso", "micro"):
+        assert layer in REBUILD_PROMPT.lower(), f"Missing `{layer}` in REBUILD_PROMPT"
+        assert layer in RETROSPECT_PROMPT.lower(), f"Missing `{layer}` in RETROSPECT_PROMPT"
+
+    # OptionScheduler calls on_level_change when obs.delta.level_changed is True
+    reset_calls = {"n": 0}
+
+    class _ResetOpt:
+        name = "r"
+
+        def on_level_change(self, obs: Any, mem: Any) -> None:
+            _ = (obs, mem)
+            reset_calls["n"] += 1
+
+        def can_run(self, obs: Any, mem: Any) -> bool:
+            return True
+
+        def score(self, obs: Any, mem: Any) -> float:
+            return 1.0
+
+        def step(self, obs: Any, mem: Any) -> Any:
+            return Action.WAIT
+
+    class _LvlObs:
+        def __init__(self, dlevel: int, dl_delta: int) -> None:
+            self.dungeon_num = 0
+            self.dlevel = dlevel
+            self.y = 1
+            self.x = 1
+            self.delta = EventDelta(turn_delta=1, pos_delta=(0, 0), dlevel_delta=dl_delta)
+            self.mem = type("M", (), {"params": {}})()
+
+    sched = OptionScheduler([_ResetOpt()])
+    sched.step(_LvlObs(1, 0))
+    assert reset_calls["n"] == 0
+    sched.step(_LvlObs(2, 1))
+    assert reset_calls["n"] == 1
+
+    # Live NLE eval_dev tool runs end-to-end and reports metrics/actions/options/tails
+    ws = tmp_path / "ed_ws"
+    materialize_bundle(PolicyBundle(policy_code=STARTER_POLICY), ws)
+    ed_store = OxStore(str(tmp_path / "ed.duckdb"))
+    ed_tools = OxTools(ws, ed_store, generation=1, dev_seeds=[1, 2, 3, 4], dev_max_steps=40)
+    ed_out = ed_tools.eval_dev(n=4, max_steps=40)
+    assert "eval_dev" in ed_out and "Actions:" in ed_out and "Options:" in ed_out
+
+    # Full BUILD (g1, empty ws) -> ITERATE (g2) -> REBUILD (g5, zero old code!) lifecycle
+    base_b = PolicyBundle(policy_code=STARTER_POLICY)
+    build_code = STARTER_POLICY + "\n# UNIQUE_OLD_BUILD_MARKER\n"
+    rebuild_code = STARTER_POLICY + "\n# CLEAN_REBUILD_V2\n"
+
+    class _LifecyclePool:
+        def evaluate(
+            self,
+            bundle: PolicyBundle,
+            seeds: list[int],
+            *,
+            cohort_id: str,
+            generation: int = 0,
+            store_replay: bool = False,
+            max_steps: int | None = None,
+            capture_snapshots: bool = False,
+        ) -> tuple[list[EpisodeRecord], list[Any]]:
+            _ = (generation, store_replay, max_steps, capture_snapshots)
+            if "CLEAN_REBUILD_V2" in bundle.policy_code:
+                d = 3.5
+            elif "UNIQUE_OLD_BUILD_MARKER" in bundle.policy_code:
+                d = 1.8
+            else:
+                d = 1.0
+            return (
+                [
+                    EpisodeRecord(
+                        run_id=f"{cohort_id}_{s}", policy_hash=bundle.policy_hash, seed=s,
+                        depth=d, score=d * 100.0, xp_level=max(1, int(d)), dungeons_seen=1,
+                        steps=50, turns=45, terminal_reason="death",
+                    )
+                    for s in seeds
+                ],
+                [],
+            )
+
+    seen_rebuild_prompt: list[str] = []
+    seen_build_files: list[list[str]] = []
+
+    def _arch_fn(msgs: Any, tools: Any, role: str) -> dict[str, Any]:
+        _ = (msgs, tools)
+        if role == "retrospect":
+            return {"role": "assistant", "content": "- Worked: moving\n- Failed: stalls\n- Next: core/meta/macro/meso/micro"}
+        return {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "sh",
+                    "type": "function",
+                    "function": {
+                        "name": "submit_hypotheses",
+                        "arguments": json.dumps({
+                            "hypotheses": [
+                                {"mode": "PATCH", "parent_slot": "trunk", "brief": "No-op iter"},
+                            ]
+                        }),
+                    },
+                }
+            ],
+        }
+
+    def _impl_fn(msgs: Any, tools: Any, role: str) -> dict[str, Any]:
+        _ = tools
+        user_txt = str(msgs[1]["content"])
+        if role == "build" and len(msgs) == 2:
+            seen_build_files.append(["empty"])
+            return {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "wb1",
+                        "type": "function",
+                        "function": {"name": "write_file", "arguments": json.dumps({"path": "policy.py", "content": build_code})},
+                    }
+                ],
+            }
+        if role == "rebuild" and len(msgs) == 2:
+            seen_rebuild_prompt.append(user_txt)
+            return {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "wr1",
+                        "type": "function",
+                        "function": {"name": "write_file", "arguments": json.dumps({"path": "policy.py", "content": rebuild_code})},
+                    }
+                ],
+            }
+        return {"role": "assistant", "content": f"Done {role}."}
+
+    lc_store = OxStore(str(tmp_path / "lc.duckdb"))
+    lc_arch = ParetoArchive(lc_store, base_b)
+    lc_cfg = OxConfig(
+        workspace_dir=str(tmp_path / "lc_ws"),
+        db_path=str(tmp_path / "lc.duckdb"),
+        dev_seeds_n=8,
+        screen_n=8,
+        confirm_n=16,
+        bench_seeds_n=8,
+        fan_out=1,
+        architect_turns=1,
+        builder_turns=2,
+        rebuild_turns=2,
+        rebuild_patience=2,
+        tune_evals=10,
+        tune_min_depth=2.0,  # Must NOT trigger on d=1.8!
+        smoke_steps=10,
+    )
+    eng = OxEngine(
+        cfg=lc_cfg,
+        store=lc_store,
+        archive=lc_arch,
+        pool=_LifecyclePool(),  # type: ignore[arg-type]
+        architect_llm=_arch_fn,
+        builder_llm=_impl_fn,
+    )
+    # Gen 1: fresh BUILD promotes d=1.8
+    r1 = eng.run_generation(1)
+    assert r1.mode == "BUILD" and r1.promoted is True
+    assert r1.tuned is False  # d=1.8 < tune_min_depth=2.0
+    # Gen 2 & 3: stalled ITERATE (unchanged) raises gens_since_promotion -> 2
+    r2 = eng.run_generation(2)
+    r3 = eng.run_generation(3)
+    assert r2.mode == "PATCH" and r2.promoted is False
+    assert r3.mode == "PATCH" and r3.promoted is False
+    # Gen 4: triggers clean-slate REBUILD with ZERO old code in prompt!
+    r4 = eng.run_generation(4)
+    assert r4.mode == "REBUILD" and r4.promoted is True
+    assert r4.trunk_depth == 3.5
+    assert seen_rebuild_prompt and "UNIQUE_OLD_BUILD_MARKER" not in seen_rebuild_prompt[0]
+    assert "core" in seen_rebuild_prompt[0].lower() and "micro" in seen_rebuild_prompt[0].lower()
+    assert lc_store.next_epoch_idx() == 3  # Epoch 1 (BUILD) + Epoch 2 (REBUILD)
+    epochs_md = lc_store.render_epochs_md()
+    assert "Epoch 1" in epochs_md and "Epoch 2" in epochs_md

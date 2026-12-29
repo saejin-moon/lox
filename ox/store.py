@@ -117,6 +117,22 @@ CREATE TABLE IF NOT EXISTS tuning_runs (
     promoted BOOLEAN,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS epochs (
+    epoch_idx INTEGER PRIMARY KEY,
+    start_gen INTEGER,
+    end_gen INTEGER,
+    mode TEXT,
+    policy_hash TEXT,
+    total_sloc INTEGER,
+    bench_depth DOUBLE,
+    peak_depth DOUBLE,
+    vector_json TEXT,
+    action_summary TEXT,
+    retro_md TEXT,
+    promoted BOOLEAN,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 _FORBIDDEN_SQL = re.compile(
@@ -597,6 +613,94 @@ class OxStore:
         finally:
             con.close()
 
+    def save_epoch(
+        self,
+        *,
+        epoch_idx: int,
+        start_gen: int,
+        end_gen: int,
+        mode: str,
+        policy_hash: str,
+        total_sloc: int,
+        bench_depth: float | None,
+        peak_depth: float,
+        vector: dict[str, Any],
+        action_summary: str,
+        retro_md: str,
+        promoted: bool,
+    ) -> None:
+        with self._lock:
+            con = self.connect(read_only=False)
+            try:
+                con.execute(
+                    """
+                    INSERT OR REPLACE INTO epochs (
+                        epoch_idx, start_gen, end_gen, mode, policy_hash, total_sloc,
+                        bench_depth, peak_depth, vector_json, action_summary, retro_md, promoted
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    [
+                        int(epoch_idx),
+                        int(start_gen),
+                        int(end_gen),
+                        str(mode),
+                        str(policy_hash),
+                        int(total_sloc),
+                        bench_depth,
+                        float(peak_depth),
+                        json.dumps(vector),
+                        str(action_summary)[:600],
+                        str(retro_md)[:4000],
+                        bool(promoted),
+                    ],
+                )
+            finally:
+                con.close()
+
+    def next_epoch_idx(self) -> int:
+        if not os.path.exists(self.db_path):
+            return 1
+        with self._lock:
+            con = self.connect(read_only=True)
+            try:
+                row = con.execute("SELECT MAX(epoch_idx) FROM epochs").fetchone()
+                return int(row[0]) + 1 if (row is not None and row[0] is not None) else 1
+            finally:
+                con.close()
+
+    def render_epochs_md(self, *, limit: int = 8) -> str:
+        if not os.path.exists(self.db_path):
+            return "(no prior epochs yet)"
+        with self._lock:
+            con = self.connect(read_only=True)
+            try:
+                rows = con.execute(
+                    """
+                    SELECT epoch_idx, start_gen, end_gen, mode, policy_hash, total_sloc,
+                           bench_depth, peak_depth, vector_json, action_summary, retro_md, promoted
+                    FROM epochs ORDER BY epoch_idx DESC LIMIT ?
+                    """,
+                    [max(1, int(limit))],
+                ).fetchall()
+            finally:
+                con.close()
+        if not rows:
+            return "(no prior epochs yet)"
+        lines: list[str] = []
+        for ep_i, sg, eg, md, ph, sloc, bd, pd, vj, asum, rmd, prom in reversed(rows):
+            v = json.loads(str(vj or "{}"))
+            bd_s = f"{float(bd):.2f}" if bd is not None else "-"
+            status = "PROMOTED" if prom else "REJECTED"
+            lines.append(
+                f"### Epoch {ep_i} (`{md}`, g{sg}–g{eg}, `{str(ph)[:8]}`, {sloc} SLOC, {status})\n"
+                f"- Metrics: bench={bd_s}, peak={float(pd):.2f}, mean_d={v.get('mean_depth', 0.0):.2f}, "
+                f"xp={v.get('mean_xp', 0.0):.2f}, score={v.get('mean_score', 0.0):.0f}, stall={v.get('stall_rate', 0.0):.1%}\n"
+                f"- Actions: {asum or '-'}"
+            )
+            if rmd:
+                lines.append(f"- Lessons:\n{str(rmd).strip()[:1000]}")
+        return "\n\n".join(lines)
+
     def failed_ideas_summary(self, limit: int = 8) -> str:
         if not os.path.exists(self.db_path):
             return ""
@@ -683,12 +787,24 @@ class OxStore:
             finally:
                 con.close()
 
+    def last_rebuild_gen(self) -> int:
+        if not os.path.exists(self.db_path):
+            return 0
+        with self._lock:
+            con = self.connect(read_only=True)
+            try:
+                row = con.execute("SELECT MAX(end_gen) FROM epochs WHERE mode = 'REBUILD'").fetchone()
+                return int(row[0]) if (row is not None and row[0] is not None) else 0
+            finally:
+                con.close()
+
     def schema_markdown(self) -> str:
         return "\n".join(
             [
-                "### OX v2 DuckDB Schema (`query_sql`)",
+                "### OX v3 DuckDB Schema (`query_sql`)",
                 "- `runs`: run_id, cohort_id, generation, policy_hash, seed, depth, score, xp_level, dungeons_seen, steps, turns, osc_count, terminal_reason, end_state_json, action_hist_json, skill_stats_json, exception_msg",
                 "- `archive`: slot_key, policy_hash, total_sloc, generation, label, descriptor_json",
+                "- `epochs`: epoch_idx, start_gen, end_gen, mode, policy_hash, total_sloc, bench_depth, peak_depth, action_summary, retro_md, promoted",
                 "- `snapshots`: snap_id, policy_hash, generation, seed, step, dnum, dlevel, depth, hp_frac, hunger_state, reason",
                 "- `knowledge`: fact_id, text, evidence_run_id, evidence_step, verified, created_gen",
                 "- `tuning_runs`: tune_id, generation, policy_hash, evals, base_dev_score, best_dev_score, promoted",

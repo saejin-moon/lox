@@ -27,16 +27,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--fresh", action="store_true")
     p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) // 2))
     p.add_argument("--max-steps", type=int, default=10_000)
-    p.add_argument("--dev-seeds", type=int, default=32)
+    p.add_argument("--dev-max-steps", type=int, default=3_000)
+    p.add_argument("--dev-seeds", type=int, default=24)
     p.add_argument("--screen-n", type=int, default=32)
     p.add_argument("--confirm-n", type=int, default=192)
     p.add_argument("--bench-seeds", type=int, default=128)
     p.add_argument("--alpha", type=float, default=0.10)
-    p.add_argument("--fan-out", type=int, default=3)
+    p.add_argument("--fan-out", type=int, default=2)
     p.add_argument("--architect-turns", type=int, default=2)
     p.add_argument("--builder-turns", type=int, default=10)
+    p.add_argument("--rebuild-turns", type=int, default=16)
+    p.add_argument("--rebuild-patience", type=int, default=4)
+    p.add_argument("--rebuild-margin", type=float, default=0.15)
     p.add_argument("--tune-evals", type=int, default=12)
-    p.add_argument("--tune-interval", type=int, default=4)
+    p.add_argument("--tune-interval", type=int, default=6)
+    p.add_argument("--tune-min-depth", type=float, default=2.0)
     p.add_argument("--distill-interval", type=int, default=6)
     p.add_argument("--distill-sloc", type=int, default=850)
 
@@ -70,6 +75,7 @@ def main(argv: list[str] | None = None) -> int:
         role=str(args.role),
         workers=max(1, int(args.workers)),
         max_steps=int(args.max_steps),
+        dev_max_steps=int(args.dev_max_steps),
         dev_seeds_n=int(args.dev_seeds),
         screen_n=int(args.screen_n),
         confirm_n=int(args.confirm_n),
@@ -78,8 +84,12 @@ def main(argv: list[str] | None = None) -> int:
         fan_out=max(1, int(args.fan_out)),
         architect_turns=int(args.architect_turns),
         builder_turns=int(args.builder_turns),
+        rebuild_turns=int(args.rebuild_turns),
+        rebuild_patience=max(0, int(args.rebuild_patience)),
+        rebuild_margin=float(args.rebuild_margin),
         tune_evals=max(0, int(args.tune_evals)),
         tune_interval=max(0, int(args.tune_interval)),
+        tune_min_depth=float(args.tune_min_depth),
         distill_interval=int(args.distill_interval),
         distill_sloc_trigger=int(args.distill_sloc),
     )
@@ -127,8 +137,9 @@ def main(argv: list[str] | None = None) -> int:
             usage=usage,
         )
         print(
-            f"[OX v2 boot] start_gen={start_gen} gens={args.generations} K={cfg.fan_out} "
-            f"tune={cfg.tune_evals} rmax={builder_cfg.reasoning_max_tokens}/{architect_cfg.reasoning_max_tokens} "
+            f"[OX v3 boot] start_gen={start_gen} gens={args.generations} K={cfg.fan_out} "
+            f"rebuild_pat={cfg.rebuild_patience} dev_max={cfg.dev_max_steps} "
+            f"tune={cfg.tune_evals}(>=d{cfg.tune_min_depth:.1f}) rmax={builder_cfg.reasoning_max_tokens}/{architect_cfg.reasoning_max_tokens} "
             f"builder={builder_cfg.provider}:{builder_cfg.model} "
             f"architect={architect_cfg.provider}:{architect_cfg.model} "
             f"workers={cfg.workers} screen={cfg.screen_n} confirm={cfg.confirm_n}"
