@@ -218,7 +218,11 @@ class EvalPool:
             for s in seeds
         ]
         pool = self._ensure_pool()
-        raw_out = [_run_episode_worker(t) for t in tasks] if pool is None else pool.map(_run_episode_worker, tasks)
+        raw_out = (
+            [_run_episode_worker(t) for t in tasks]
+            if pool is None
+            else pool.map(_run_episode_worker, tasks, chunksize=1)
+        )
         eps: list[EpisodeRecord] = []
         snaps: list[SnapshotRecord] = []
         for ep, s_list in raw_out:

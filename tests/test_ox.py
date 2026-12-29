@@ -76,6 +76,9 @@ def test_actions_bfs_and_prompts() -> None:
     d2 = bfs_distances(grid, (0, 0), allow_diagonal=False)
     assert d2[4, 0] == -1
     assert path_step(grid, (0, 0), (4, 0), allow_diagonal=False) == (0, 0)
+    assert path_step(grid, (0, 0), (1, 1), allow_diagonal=True) == (1, 1)
+    assert path_step(grid, (0, 0), (1, 1), allow_diagonal=False) != (1, 1)
+    assert path_step(grid, (0, 0), (2, 0), allow_diagonal=True) == (0, 0)
 
 
 def test_options_params_and_oscillation_tracking() -> None:

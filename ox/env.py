@@ -198,26 +198,32 @@ def _extract_death_cause(messages: list[str], *, hp: int) -> str:
 
 def _prompt_type_of(tup: tuple[Any, ...]) -> str:
     internal = tup[OBS_IDX["internal"]]
-    tty = tup[OBS_IDX["tty_chars"]]
     if bool(internal[3]):
         return "more"
     if bool(internal[2]):
         return "text"
     msg = _decode_cstr(tup[OBS_IDX["message"]]).lower()
-    if "possessions identified" in msg or "see your attributes" in msg or "creatures vanquished" in msg or "see your conduct" in msg:
-        return "gameover"
-    if "in what direction" in msg:
-        return "getdir"
-    if any(p in msg for p in ("what do you want to ", "which ", "drop what", "eat what", "quaff what", "read what", "wield what", "wear what")):
-        return "getobj"
+    if msg:
+        if "possessions identified" in msg or "see your attributes" in msg or "creatures vanquished" in msg or "see your conduct" in msg:
+            return "gameover"
+        if "in what direction" in msg:
+            return "getdir"
+        if any(p in msg for p in ("what do you want to ", "which ", "drop what", "eat what", "quaff what", "read what", "wield what", "wear what")):
+            return "getobj"
     if bool(internal[1]):
         return "yn"
-    # Detect popup menus rendered on upper tty rows
+    # Fast byte scan over upper tty rows (1 bytes call instead of 10 _decode_cstr calls).
+    tty = tup[OBS_IDX["tty_chars"]]
     rows = min(10, int(tty.shape[0]))
-    for r in range(1, rows):
-        line = _decode_cstr(tty[r])
-        if "(end)" in line or "--more--" in line.lower() or " - " in line[:8]:
+    if rows > 1:
+        blob = tty[1:rows].tobytes()
+        if b"(end)" in blob or b"--More--" in blob or b"--more--" in blob:
             return "menu"
+        if b" - " in blob:
+            for r in range(1, rows):
+                raw_ln = tty[r].tobytes().lstrip(b" \x00")
+                if b" - " in raw_ln[:8]:
+                    return "menu"
     return "none"
 
 
@@ -227,32 +233,37 @@ def bfs_distances(
     *,
     allow_diagonal: bool = True,
 ) -> np.ndarray:
-    """Fast flat-list BFS returning int32 distance grid (**-1 = unreachable**)."""
+    """Fast padded 1D-list BFS returning int32 distance grid (**-1 = unreachable**)."""
     h, w = int(walkable.shape[0]), int(walkable.shape[1])
     sy, sx = int(start[0]), int(start[1])
     if not (0 <= sy < h and 0 <= sx < w):
         return np.full((h, w), -1, dtype=np.int32)
-    # Flat Python lists avoid per-element numpy scalar boxing (~6x faster than ndarray indexing).
-    walk_flat = np.asarray(walkable, dtype=bool).ravel().tolist()
-    n_cells = h * w
-    dists_flat = [-1] * n_cells
-    s_idx = sy * w + sx
-    dists_flat[s_idx] = 0
-    q: deque[int] = deque([s_idx])
-    dirs = _DIRS8 if allow_diagonal else _DIRS4
-    while q:
-        ci = q.popleft()
-        cy, cx = divmod(ci, w)
-        nd = dists_flat[ci] + 1
-        for dy, dx in dirs:
-            ny = cy + dy
-            nx = cx + dx
-            if 0 <= ny < h and 0 <= nx < w:
-                ni = ny * w + nx
-                if dists_flat[ni] == -1 and walk_flat[ni]:
-                    dists_flat[ni] = nd
-                    q.append(ni)
-    return np.asarray(dists_flat, dtype=np.int32).reshape((h, w))
+    pw = w + 2
+    padded = np.zeros((h + 2, pw), dtype=bool)
+    padded[1 : h + 1, 1 : w + 1] = walkable
+    wf = padded.ravel().tolist()
+    df = [-1] * ((h + 2) * pw)
+    si = (sy + 1) * pw + (sx + 1)
+    df[si] = 0
+    q = [si]
+    qi = 0
+    q_len = 1
+    offs = (
+        (-pw - 1, -pw, -pw + 1, -1, 1, pw - 1, pw, pw + 1)
+        if allow_diagonal
+        else (-pw, -1, 1, pw)
+    )
+    while qi < q_len:
+        ci = q[qi]
+        qi += 1
+        nd = df[ci] + 1
+        for o in offs:
+            ni = ci + o
+            if df[ni] == -1 and wf[ni]:
+                df[ni] = nd
+                q.append(ni)
+                q_len += 1
+    return np.asarray(df, dtype=np.int32).reshape((h + 2, pw))[1 : h + 1, 1 : w + 1]
 
 
 def path_step(
@@ -265,11 +276,15 @@ def path_step(
     """Returns first relative `(dy, dx)` step from `start` toward `target`, or `(0, 0)` if unreachable."""
     sy, sx = int(start[0]), int(start[1])
     ty, tx = int(target[0]), int(target[1])
-    if (sy, sx) == (ty, tx):
+    dy0, dx0 = ty - sy, tx - sx
+    if dy0 == 0 and dx0 == 0:
         return (0, 0)
     h, w = int(walkable.shape[0]), int(walkable.shape[1])
-    if not (0 <= ty < h and 0 <= tx < w):
+    if not (0 <= ty < h and 0 <= tx < w) or not bool(walkable[ty, tx]):
         return (0, 0)
+    # Instant return for directly adjacent walkable targets (skips BFS entirely).
+    if abs(dy0) <= 1 and abs(dx0) <= 1 and (allow_diagonal or dy0 == 0 or dx0 == 0):
+        return (dy0, dx0)
     dists = bfs_distances(walkable, (ty, tx), allow_diagonal=allow_diagonal)
     dirs = _DIRS8 if allow_diagonal else _DIRS4
     best_d = 10**9
@@ -347,15 +362,18 @@ class MapMemory:
         seen[upd] = chars[upd]
         mg[upd] = glyphs[upd]
 
-        # Update stairs sets from visible cells (skip self tile since '@' masks it).
-        sd = self.stairs_down[level_key]
-        su = self.stairs_up[level_key]
-        ys_d, xs_d = np.nonzero((chars == _STAIR_DOWN_CHAR) & (~is_self))
-        for sy, sx in zip(ys_d.tolist(), xs_d.tolist(), strict=False):
-            sd.add((int(sy), int(sx)))
-        ys_u, xs_u = np.nonzero((chars == _STAIR_UP_CHAR) & (~is_self))
-        for sy, sx in zip(ys_u.tolist(), xs_u.tolist(), strict=False):
-            su.add((int(sy), int(sx)))
+        # Fast C memchr gate before allocating np.nonzero arrays for stairs.
+        raw_chars = chars.tobytes()
+        if b">" in raw_chars:
+            sd = self.stairs_down[level_key]
+            ys_d, xs_d = np.nonzero((chars == _STAIR_DOWN_CHAR) & (~is_self))
+            for sy, sx in zip(ys_d.tolist(), xs_d.tolist(), strict=False):
+                sd.add((int(sy), int(sx)))
+        if b"<" in raw_chars:
+            su = self.stairs_up[level_key]
+            ys_u, xs_u = np.nonzero((chars == _STAIR_UP_CHAR) & (~is_self))
+            for sy, sx in zip(ys_u.tolist(), xs_u.tolist(), strict=False):
+                su.add((int(sy), int(sx)))
 
         self.last_turn_advanced = bool(turn_advanced)
         if turn_advanced:
@@ -440,6 +458,7 @@ class Obs:
         memory: MapMemory,
         message_override: str | None = None,
         delta: EventDelta | None = None,
+        prompt_cache: str | None = None,
     ) -> None:
         self._t = tup
         self._bl: np.ndarray = tup[OBS_IDX["blstats"]]
@@ -450,15 +469,16 @@ class Obs:
         self.step_count = int(step_count)
         self.mem = memory
         self.delta: EventDelta = delta if delta is not None else EventDelta()
-        self.params: dict[str, float | int] = dict(memory.params)
+        self.params: dict[str, float | int] = memory.params
         self._msg_override = message_override
         self._passable_cache: np.ndarray | None = None
         self._frontier_cache: np.ndarray | None = None
+        self._bfs_cache: dict[tuple[bool], np.ndarray] = {}
         self._mons_cache_excl: list[MonsterObs] | None = None
         self._mons_cache_all: list[MonsterObs] | None = None
         self._objs_cache: list[ObjectObs] | None = None
         self._inv_cache: list[InvItem] | None = None
-        self._prompt_cache: str | None = None
+        self._prompt_cache: str | None = prompt_cache
 
     @property
     def blstats(self) -> np.ndarray:
@@ -688,6 +708,15 @@ class Obs:
     def bfs_distances(
         self, mask: np.ndarray, start: tuple[int, int] | None = None, *, allow_diagonal: bool = True
     ) -> np.ndarray:
+        if start is None and mask is self._passable_cache:
+            key = (bool(allow_diagonal),)
+            cached = self._bfs_cache.get(key)
+            if cached is not None:
+                return cached
+            arr = bfs_distances(mask, (self._y, self._x), allow_diagonal=allow_diagonal)
+            arr.setflags(write=False)
+            self._bfs_cache[key] = arr
+            return arr
         return bfs_distances(mask, start or (self._y, self._x), allow_diagonal=allow_diagonal)
 
     def path_step(
@@ -905,8 +934,9 @@ class NetHackEnv:
             glyphs=tup[OBS_IDX["glyphs"]],
             turn_advanced=True,
         )
-        delta = EventDelta(new_msg=self._last_msg, prompt_type=_prompt_type_of(tup), prev_pos_terrain=under)
-        return Obs(tup, step_count=0, memory=self.mem, message_override=self._last_msg, delta=delta)
+        pt = _prompt_type_of(tup)
+        delta = EventDelta(new_msg=self._last_msg, prompt_type=pt, prev_pos_terrain=under)
+        return Obs(tup, step_count=0, memory=self.mem, message_override=self._last_msg, delta=delta, prompt_cache=pt)
 
     def step(self, action: Any, *, auto_more: bool = True) -> tuple[Obs, bool, dict[str, Any]]:
         raw_bytes, act_name = encode_action(action)
@@ -1013,6 +1043,7 @@ class NetHackEnv:
                 [joined_msg, *reversed(self._recent_msgs)], hp=cur_hp
             )
 
+        pt = _prompt_type_of(tup)
         delta = EventDelta(
             turn_delta=cur_turn - prev_turn,
             pos_delta=(cur_pos[0] - prev_pos[0], cur_pos[1] - prev_pos[1]),
@@ -1021,10 +1052,10 @@ class NetHackEnv:
             dnum_delta=cur_dnum - prev_dnum,
             inv_delta=cur_inv_n - prev_inv_n,
             new_msg=joined_msg,
-            prompt_type=_prompt_type_of(tup),
+            prompt_type=pt,
             prev_pos_terrain=under,
         )
-        obs = Obs(tup, step_count=self.step_count, memory=self.mem, message_override=joined_msg, delta=delta)
+        obs = Obs(tup, step_count=self.step_count, memory=self.mem, message_override=joined_msg, delta=delta, prompt_cache=pt)
         return obs, self.done, {
             "action_name": act_name,
             "action_bytes_label": format_action_bytes(raw_bytes),
