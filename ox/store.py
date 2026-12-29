@@ -851,8 +851,8 @@ class OxStore:
                         str(rec.get("finish_reason") or ""),
                         bool(rec.get("aborted") or False),
                         float(rec.get("elapsed_secs") or 0.0),
-                        str(rec.get("reasoning_text") or "")[:200_000],
-                        str(rec.get("content_text") or "")[:100_000],
+                        str(rec.get("reasoning_text") or "")[:600_000],
+                        str(rec.get("content_text") or "")[:300_000],
                         str(rec.get("tool_calls_json") or "[]")[:100_000],
                     ],
                 )

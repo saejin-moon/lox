@@ -339,7 +339,7 @@ class ModelConfig:
     base_url: str | None = None
     max_tokens: int = 262144
     reasoning_effort: str = "medium"
-    reasoning_max_tokens: int | None = 32768
+    reasoning_max_tokens: int | None = 131072
     temperature: float = 0.3
 
     def make_caller(
@@ -439,7 +439,7 @@ class ModelConfig:
                     payload["stream_options"] = {"include_usage": True}
 
             headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-            timeout = httpx.Timeout(connect=10.0, read=600.0 if is_local else 180.0, write=30.0, pool=30.0)
+            timeout = httpx.Timeout(connect=10.0, read=600.0 if is_local else 300.0, write=30.0, pool=30.0)
 
             last_err: Exception | None = None
             data: dict[str, Any] = {}
