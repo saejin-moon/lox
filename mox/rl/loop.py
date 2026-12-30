@@ -170,6 +170,8 @@ class MoxRLEngine:
         self.start_gen = 0
         self._lock = threading.RLock()
         self._obs_dim: int | None = None
+        self._act_dim: int | None = None
+        self._max_ts: int | None = None
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         with self._lock:
             con = duckdb.connect(self.db_path)
@@ -184,13 +186,19 @@ class MoxRLEngine:
         if resume:
             self._load_resume_state()
 
-    def _ensure_obs_dim(self) -> int:
-        if self._obs_dim is None:
+    def _ensure_env_dims(self) -> tuple[int, int, int]:
+        if self._obs_dim is None or self._act_dim is None or self._max_ts is None:
             from craftax.craftax_env import make_craftax_env_from_name
 
             env: Any = make_craftax_env_from_name(self.ppo_cfg.env_name, auto_reset=True)
-            self._obs_dim = int(env.observation_space(env.default_params).shape[0])
-        return self._obs_dim
+            ep = env.default_params
+            self._obs_dim = int(env.observation_space(ep).shape[0])
+            self._act_dim = int(env.action_space(ep).n)
+            self._max_ts = int(getattr(ep, "max_timesteps", 1000))
+        return self._obs_dim, self._act_dim, self._max_ts
+
+    def _ensure_obs_dim(self) -> int:
+        return self._ensure_env_dims()[0]
 
     def _save_checkpoint(self, params: dict[str, np.ndarray] | None) -> None:
         self.ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -387,17 +395,22 @@ class MoxRLEngine:
                 con.close()
 
     def _build_diagnostics_md(self) -> str:
+        import math
+
         br = self.best_result
         if br is None:
             return "No baseline yet."
+        _obs_dim, act_dim, max_ts = self._ensure_env_dims()
+        n_total = len(br.achievement_rates)
         unlocked, partial, zero = br.achievement_breakdown()
         u_s = ", ".join(f"{k}:{v:.0%}" for k, v in unlocked) or "(none)"
         p_s = ", ".join(f"{k}:{v:.0%}" for k, v in partial) or "(none)"
         z_s = ", ".join(zero) or "(none)"
         return "\n".join(
             [
-                f"Best incumbent: `ach={br.mean_achievements:.2f}±{br.ach_se:.2f}` (max={br.max_achievements}), "
+                f"Best incumbent: `ach={br.mean_achievements:.2f}±{br.ach_se:.2f}/{n_total}` (max={br.max_achievements}/{n_total}), "
                 f"`ret={br.mean_return:+.2f}±{br.ret_se:.2f}` (p90={br.p90_return:+.2f}), `n_seeds={br.n_seeds}`",
+                f"Env: `obs_dim={_obs_dim}`, `act_dim={act_dim}` (`max_ent={math.log(max(1, act_dim)):.2f}`), `max_timesteps={max_ts}`",
                 f"Training diagnostics: `mean_len={br.mean_length:.0f}`, `survival={br.survival_rate:.0%}`, "
                 f"`pg={br.last_pg_loss:.4f}`, `vf={br.last_vf_loss:.4f}`, `ent={br.last_entropy:.3f}`, "
                 f"`mean|shaping|={br.mean_shaping_abs:.4f}`, `clip_frac={br.shaping_clip_frac:.1%}`",
@@ -405,15 +418,15 @@ class MoxRLEngine:
                 f"`updates={self.ppo_cfg.num_updates}`, `hidden={self.ppo_cfg.hidden_dim}` "
                 f"({'sep' if self.ppo_cfg.separate_trunks else 'shared'}), `gamma={self.ppo_cfg.gamma}`, "
                 f"`shaping_coef={self.ppo_cfg.shaping_coef}`",
-                f"- **Unlocked (>=80%)**: {u_s}",
-                f"- **Partial (0–80%)**: {p_s}",
-                f"- **Zero / Stuck (0%)**: {z_s}",
+                f"- **Unlocked (>=80%) [{len(unlocked)}/{n_total}]**: {u_s}",
+                f"- **Partial (0–80%) [{len(partial)}/{n_total}]**: {p_s}",
+                f"- **Zero / Stuck (0%) [{len(zero)}/{n_total}]**: {z_s}",
             ]
         )
 
     def _propose_hook(self, gen_idx: int, axis: str) -> tuple[str, Any | None, str, str]:
         """Returns `(code, fn_or_none, status, error_note)`."""
-        obs_dim = self._ensure_obs_dim()
+        obs_dim, act_dim, max_ts = self._ensure_env_dims()
         cur_code = {
             "shaping": self.hooks.shaping_code,
             "advantage": self.hooks.advantage_code,
@@ -423,7 +436,10 @@ class MoxRLEngine:
         if axis == "shaping":
             obs_guide = _CLASSIC_OBS_GUIDE if "Classic" in self.ppo_cfg.env_name else f"{_FULL_CRAFTAX_OBS_GUIDE}\nobs_dim={obs_dim}"
         else:
-            obs_guide = f"Environment: `{self.ppo_cfg.env_name}` (obs_dim={obs_dim}, sparse long-horizon achievements)."
+            obs_guide = (
+                f"Environment: `{self.ppo_cfg.env_name}` (obs_dim={obs_dim}, act_dim={act_dim}, "
+                f"max_timesteps={max_ts}, sparse long-horizon achievements)."
+            )
         user_p = "\n\n".join(
             [
                 f"### Generation {gen_idx} — Evolve `{axis}` hook for `{self.ppo_cfg.env_name}`",

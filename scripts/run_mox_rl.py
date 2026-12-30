@@ -107,8 +107,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     eng.llm = llm_cfg.make_caller(usage=usage, call_logger=eng.log_llm_call, gen_getter=lambda: gen_box["g"])
     steps_per_seed = cfg.num_envs * cfg.rollout_len * cfg.num_updates
+    obs_dim_est = eng._ensure_obs_dim()
+    obs_buf_gb = (cfg.num_envs * cfg.rollout_len * obs_dim_est * 4) / 1e9
+    if obs_buf_gb >= 3.0:
+        print(
+            f"[MOX-RL WARN] rollout obs_b is ~{obs_buf_gb:.2f} GB float32 "
+            f"(peak ~{obs_buf_gb * 2:.1f} GB w/ scan/grad copies) — risk of OOM on 12 GiB VRAM!"
+        )
     print(
-        f"[MOX-RL boot] env={cfg.env_name} gens={args.generations} start={eng.start_gen} "
+        f"[MOX-RL boot] env={cfg.env_name} obs_dim={obs_dim_est} gens={args.generations} start={eng.start_gen} "
         f"envs={cfg.num_envs} rollout={cfg.rollout_len} updates={cfg.num_updates} "
         f"hidden={cfg.hidden_dim}({'sep' if cfg.separate_trunks else 'shared'}) "
         f"seeds={train_seeds} steps/seed={steps_per_seed:,} axes={axes} shaping_coef={cfg.shaping_coef}"
@@ -120,9 +127,10 @@ def main(argv: list[str] | None = None) -> int:
         if r is None:
             print(f"[MOX-RL g{g:02d}] {rec.axis:9s} status={rec.status:7s} prom=False ${rec.cost_usd:.4f} | {rec.notes}")
             continue
+        n_ach = len(r.achievement_rates)
         print(
             f"[MOX-RL g{g:02d}] {rec.axis:9s} prom={str(rec.promoted):5s} "
-            f"ach={r.mean_achievements:.2f}±{r.ach_se:.2f}(max={r.max_achievements}) "
+            f"ach={r.mean_achievements:.2f}±{r.ach_se:.2f}/{n_ach}(max={r.max_achievements}) "
             f"ret={r.mean_return:+.2f} surv={r.survival_rate:.0%} len={r.mean_length:.0f} "
             f"ent={r.last_entropy:.2f} vf={r.last_vf_loss:.3f} shap={r.mean_shaping_abs:.3f}|{r.shaping_clip_frac:.0%} "
             f"sps={r.steps_per_sec:,.0f} {r.elapsed_secs:.1f}s ${rec.cost_usd:.4f} | top=[{r.top_achievements_str()}]"

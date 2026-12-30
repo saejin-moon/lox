@@ -14,7 +14,7 @@ def compute_shaping_reward(obs, next_obs, reward, done, gamma):
 ```
 Rules:
 - Your output is applied as `shaped_reward = reward + shaping_coef * clip(bonus, -5.0, 5.0) * (1.0 - done)`.
-- **Pay attention to scale!** Inventory/intrinsic obs entries are often divided by `10.0`, so a `+1` item delta is `+0.1` in `obs`. If `shaping_coef=0.25`, a weight of `0.5` only gives `0.0125` per item vs `+1.0` env reward (nearly invisible). Size your weights deliberately using the `shaping_coef` shown in the prompt.
+- **Pay attention to scale!** Follow the exact scaling in the Obs Layout below: in `Craftax-Classic` inventory/intrinsics are `/10.0` (`+1` item = `+0.1`), whereas in full `Craftax` resource counts & potions are `sqrt(count)/10.0` (`0->1` = `+0.100`, `1->2` = `+0.041`, `4->5` = `+0.024`), `books/2`, `pickaxe/4`, `sword/4`, `armour/2`, and intrinsics `/10.0`. Size your weights deliberately using the `shaping_coef` shown in the prompt.
 - Prefer smooth potential-based shaping `gamma * Phi(next_obs) - Phi(obs)` (zero-centered when `obs == next_obs`!). The trainer masks `done == 1.0` transitions.
 - **Evaluation uses strictly unmodified raw env return & raw achievements on unseen seeds** — reward hacking or farming loops fails!
 - Study the **Partial** and **Zero (0%)** achievements and **Attempt History** — do NOT repeat already-failed ideas.
