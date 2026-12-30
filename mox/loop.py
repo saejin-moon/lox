@@ -1,0 +1,419 @@
+"""Dual-speed MOX orchestrator: Surprise -> PoE Experts -> Macros/Value -> CausalPlanner Gate."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import time
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from mox.archive import MoxLibrary
+from mox.core import (
+    CausalPlanner,
+    CompiledExpert,
+    CompiledMacro,
+    ExpertReport,
+    ReplayBuffer,
+    compute_bank_surprise,
+    evaluate_expert,
+    load_expert,
+    load_macro,
+    load_value_fn,
+)
+from mox.env.protocol import BatchedEnvAdapter
+from mox.synth import (
+    EXPERT_SYSTEM_PROMPT,
+    VALUE_SYSTEM_PROMPT,
+    LLMAbortError,
+    MoxUsage,
+    build_surprise_clusters,
+    extract_python_block,
+    format_no_change_contrast,
+)
+
+_LOG = logging.getLogger(__name__)
+
+_DEFAULT_VALUE_CODE = """\
+def value(state: dict[str, float]) -> float:
+    return 0.0
+"""
+
+
+@dataclass(frozen=True)
+class MoxConfig:
+    db_path: str = "data/mox.duckdb"
+    env_name: str = "Craftax-Classic-Symbolic-v1"
+    collect_envs: int = 64
+    collect_steps: int = 200
+    eval_envs: int = 32
+    eval_max_steps: int = 500
+    planner_horizon: int = 2
+    planner_beam: int = 6
+    curiosity_weight: float = 0.05
+    experts_per_gen: int = 2
+    epsilon_explore: float = 0.25
+    replay_max: int = 120_000
+    grade_limit: int = 2_500
+
+
+@dataclass(frozen=True)
+class MoxGenResult:
+    gen_idx: int
+    n_experts: int
+    n_macros: int
+    accepted_experts: list[str]
+    mean_surprise: float
+    mean_return: float
+    mean_achievements: float
+    max_achievements: int
+    cost_usd: float
+    elapsed_secs: float
+    summary: str
+
+
+class MoxEngine:
+    """Domain-agnostic Causal Triad synthesis engine (Belief/Experts/Macros/Value + Generic Planner)."""
+
+    def __init__(
+        self,
+        *,
+        cfg: MoxConfig,
+        adapter: BatchedEnvAdapter,
+        library: MoxLibrary,
+        llm: Any,
+        usage: MoxUsage | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.adapter = adapter
+        self.library = library
+        self.llm = llm
+        self.usage = usage if usage is not None else MoxUsage()
+        self.replay = ReplayBuffer(max_size=cfg.replay_max, state_dim=len(adapter.schema.scalar_fields))
+        self.experts: dict[str, CompiledExpert] = {}
+        self.macros: dict[str, CompiledMacro] = {}
+        self.value_code: str = _DEFAULT_VALUE_CODE
+        vfn, _ = load_value_fn(self.value_code)
+        assert vfn is not None
+        self.value_fn: Any = vfn
+        self.best_score: tuple[float, float] = (-1.0, -1e9)
+        self.last_eval: dict[str, Any] = {}
+        self.current_gen: int = 0
+        self._load_existing()
+
+    def _load_existing(self) -> None:
+        fields = self.adapter.schema.scalar_fields
+        for row in self.library.load_experts():
+            exp, _ = load_expert(row["code"], valid_fields=fields)
+            if exp is not None:
+                self.experts[exp.name] = CompiledExpert(
+                    name=exp.name,
+                    claims=exp.claims,
+                    code=exp.code,
+                    predict_fn=exp.predict_fn,
+                    heldout_mae=row["expert_mae"],
+                    baseline_mae=row["baseline_mae"],
+                    event_f1=row["event_f1"],
+                )
+        for row in self.library.load_macros():
+            mac, _ = load_macro(row["code"])
+            if mac is not None:
+                self.macros[mac.name] = mac
+        bv = self.library.load_best_value()
+        if bv is not None:
+            vfn, _ = load_value_fn(bv["code"])
+            if vfn is not None:
+                self.value_code = bv["code"]
+                self.value_fn = vfn
+                self.best_score = (float(bv["mean_achievements"]), float(bv["mean_return"]))
+
+    def _make_planner(self) -> CausalPlanner:
+        return CausalPlanner(
+            num_actions=self.adapter.schema.num_actions,
+            fields=self.adapter.schema.scalar_fields,
+            experts=list(self.experts.values()),
+            value_fn=self.value_fn,
+            macros=list(self.macros.values()),
+            horizon=self.cfg.planner_horizon,
+            beam_width=self.cfg.planner_beam,
+            curiosity_weight=self.cfg.curiosity_weight,
+        )
+
+    def _synthesize_expert(
+        self,
+        *,
+        gen_idx: int,
+        cluster_md: str,
+        contrast_md: str,
+        field_name: str,
+        tr_s: np.ndarray,
+        tr_ns: np.ndarray,
+        tr_a: np.ndarray,
+        ho_s: np.ndarray,
+        ho_ns: np.ndarray,
+        ho_a: np.ndarray,
+    ) -> ExpertReport | None:
+        fields = self.adapter.schema.scalar_fields
+        existing_md = (
+            ", ".join(f"`{e.name}`(claims={list(e.claims)}, F1={e.event_f1:.2f})" for e in self.experts.values())
+            or "(none yet)"
+        )
+        user_msg = "\n\n".join(
+            p
+            for p in [
+                self.adapter.schema.to_markdown(),
+                f"Existing PoE Experts: {existing_md}",
+                cluster_md,
+                contrast_md,
+                f"Write a single tiny, accurate PoE Expert module claiming `{field_name}` (and any tightly coupled fields seen in the same transitions).",
+            ]
+            if p
+        )
+        last_err = ""
+        for attempt in range(2):
+            prompt = user_msg if attempt == 0 else f"{user_msg}\n\n### Repair attempt (previous failed)\n{last_err}"
+            try:
+                raw = self.llm(EXPERT_SYSTEM_PROMPT, prompt, "expert")
+            except LLMAbortError as exc:
+                _LOG.warning("g%d expert LLM aborted: %s", gen_idx, exc)
+                return None
+            code = extract_python_block(raw)
+            exp, errs = load_expert(code, valid_fields=fields)
+            if exp is None:
+                last_err = "\n".join(errs)
+                continue
+            rep = evaluate_expert(exp, states=ho_s, next_states=ho_ns, actions=ho_a, fields=fields)
+            if not rep.ok:
+                last_err = rep.error_msg
+                continue
+            _ = (tr_s, tr_ns, tr_a)
+            prev = self.experts.get(exp.name)
+            improves_prev = prev is None or (rep.mae_gain > (prev.baseline_mae - prev.heldout_mae) + 1e-5) or (rep.nonzero_f1 > prev.event_f1 + 0.02)
+            if (rep.mae_gain > 1e-5 or rep.nonzero_f1 > 0.10) and improves_prev:
+                self.experts[exp.name] = CompiledExpert(
+                    name=exp.name,
+                    claims=exp.claims,
+                    code=exp.code,
+                    predict_fn=exp.predict_fn,
+                    heldout_mae=rep.expert_mae,
+                    baseline_mae=rep.baseline_mae,
+                    event_f1=rep.nonzero_f1,
+                )
+                self.library.save_expert(
+                    name=exp.name,
+                    claims=exp.claims,
+                    code=exp.code,
+                    baseline_mae=rep.baseline_mae,
+                    expert_mae=rep.expert_mae,
+                    mae_gain=rep.mae_gain,
+                    event_f1=rep.nonzero_f1,
+                    generation=gen_idx,
+                )
+                return rep
+            last_err = (
+                f"Did not beat zero-delta baseline on held-out transitions:\n{rep.to_markdown()}\n"
+                f"Top misses: {rep.top_misses[:4]}"
+            )
+        return None
+
+    def _synthesize_value(self, *, gen_idx: int) -> tuple[bool, dict[str, Any] | None]:
+        schema_md = self.adapter.schema.to_markdown()
+        exp_md = "\n".join(
+            f"- `{e.name}` claims={list(e.claims)} MAE={e.heldout_mae:.4f} F1={e.event_f1:.2f}"
+            for e in self.experts.values()
+        ) or "(none yet)"
+        ach_md = ""
+        if self.last_eval.get("achievement_rates"):
+            ar = self.last_eval["achievement_rates"]
+            ach_md = "### Current Achievement Rates\n" + ", ".join(
+                f"{k}:{v:.1%}" for k, v in sorted(ar.items(), key=lambda kv: -kv[1])[:16]
+            )
+        user_msg = "\n\n".join(
+            p
+            for p in [
+                schema_md,
+                f"### Verified PoE Experts\n{exp_md}",
+                ach_md,
+                f"### Current Best Value Function\n```python\n{self.value_code}\n```",
+                "Write an improved `value(state: dict[str, float]) -> float` aligned with what our PoE Experts actually predict and long-horizon achievement progression.",
+            ]
+            if p
+        )
+        try:
+            raw = self.llm(VALUE_SYSTEM_PROMPT, user_msg, "value")
+        except LLMAbortError as exc:
+            _LOG.warning("g%d value LLM aborted: %s", gen_idx, exc)
+            return False, None
+        code = extract_python_block(raw)
+        vfn, errs = load_value_fn(code)
+        if vfn is None:
+            _LOG.warning("g%d invalid value fn: %s", gen_idx, errs)
+            return False, None
+
+        old_code, old_fn = self.value_code, self.value_fn
+        self.value_code, self.value_fn = code, vfn
+        planner = self._make_planner()
+        ev = self.adapter.evaluate_policy(
+            step_fn=planner.step_batch,
+            num_envs=self.cfg.eval_envs,
+            max_steps=self.cfg.eval_max_steps,
+            seed=900_000 + gen_idx,
+        )
+        cand_score = (float(ev["mean_achievements"]), float(ev["mean_return"]))
+        is_best = cand_score > (self.best_score[0] + 1e-6, self.best_score[1] + 1e-6) or self.best_score[0] < 0.0
+        vid = hashlib.blake2b(code.encode("utf-8"), digest_size=6).hexdigest()
+        self.library.save_value(
+            value_id=vid,
+            code=code,
+            mean_return=float(ev["mean_return"]),
+            mean_achievements=float(ev["mean_achievements"]),
+            max_achievements=int(ev["max_achievements"]),
+            is_best=is_best,
+            generation=gen_idx,
+        )
+        if is_best:
+            self.best_score = cand_score
+            self.last_eval = ev
+            return True, ev
+        self.value_code, self.value_fn = old_code, old_fn
+        return False, ev
+
+    def run_generation(self, gen_idx: int) -> MoxGenResult:
+        self.current_gen = int(gen_idx)
+        t0 = time.monotonic()
+        cost0 = self.usage.cost_usd
+        fields = self.adapter.schema.scalar_fields
+
+        # 1. Collect transitions (pure random on cold start, else ε-greedy CausalPlanner)
+        if len(self.replay) < self.cfg.collect_envs * 10 or not self.experts:
+            batch = self.adapter.collect_transitions(
+                num_envs=self.cfg.collect_envs,
+                num_steps=self.cfg.collect_steps,
+                seed=100_000 + gen_idx * 97,
+            )
+        else:
+            planner = self._make_planner()
+            rng = np.random.default_rng(100_000 + gen_idx * 97)
+            n_act = self.adapter.schema.num_actions
+            eps = float(self.cfg.epsilon_explore)
+
+            def _eps_step(s: np.ndarray, v: np.ndarray, m: np.ndarray) -> np.ndarray:
+                acts = planner.step_batch(s, v, m)
+                rand_mask = rng.random(len(acts)) < eps
+                if rand_mask.any():
+                    acts[rand_mask] = rng.integers(0, n_act, size=int(rand_mask.sum()), dtype=np.int32)
+                return acts
+
+            batch = self.adapter.collect_transitions(
+                num_envs=self.cfg.collect_envs,
+                num_steps=max(40, self.cfg.collect_steps // 2),
+                seed=100_000 + gen_idx * 97,
+                action_fn=_eps_step,
+            )
+        self.replay.add(batch)
+
+        # 2. Disjoint train/holdout split & bank surprise measurement
+        tr_idx, ho_idx = self.replay.split_indices(seed=gen_idx)
+        tr_bal = self.replay.event_balanced_indices(tr_idx, limit=self.cfg.grade_limit, seed=gen_idx)
+        ho_bal = self.replay.event_balanced_indices(ho_idx, limit=self.cfg.grade_limit, seed=gen_idx + 1)
+        tr_s, tr_ns, tr_a, tr_r = self.replay.slice(tr_bal)
+        ho_s, ho_ns, ho_a, _ho_r = self.replay.slice(ho_bal)
+
+        surp, _pf_mae = compute_bank_surprise(
+            list(self.experts.values()),
+            states=ho_s,
+            next_states=ho_ns,
+            actions=ho_a,
+            fields=fields,
+        )
+        mean_surp = float(surp.mean()) if len(surp) else 0.0
+
+        # 3. Synthesize PoE Experts on top real surprise clusters
+        clusters = build_surprise_clusters(
+            states=tr_s,
+            next_states=tr_ns,
+            actions=tr_a,
+            rewards=tr_r,
+            schema=self.adapter.schema,
+            top_k=max(2, self.cfg.experts_per_gen * 2),
+            examples_per_cluster=5,
+        )
+        accepted: list[str] = []
+        for cl in clusters[: max(1, self.cfg.experts_per_gen)]:
+            contrast_md = format_no_change_contrast(
+                states=tr_s,
+                next_states=tr_ns,
+                actions=tr_a,
+                schema=self.adapter.schema,
+                field_name=cl.field_name,
+                action_id=cl.action_id,
+            )
+            rep = self._synthesize_expert(
+                gen_idx=gen_idx,
+                cluster_md=cl.to_markdown(),
+                contrast_md=contrast_md,
+                field_name=cl.field_name,
+                tr_s=tr_s,
+                tr_ns=tr_ns,
+                tr_a=tr_a,
+                ho_s=ho_s,
+                ho_ns=ho_ns,
+                ho_a=ho_a,
+            )
+            if rep is not None:
+                accepted.append(f"{rep.name}(+{rep.mae_gain:.3f},F1={rep.nonzero_f1:.2f})")
+
+        # 4. Synthesize / refine Value function and evaluate CausalPlanner on unseen seeds
+        val_improved = False
+        ev: dict[str, Any] = self.last_eval
+        if self.experts:
+            val_improved, cand_ev = self._synthesize_value(gen_idx=gen_idx)
+            if cand_ev is not None and (val_improved or not ev):
+                ev = cand_ev
+
+        mean_ret = float(ev.get("mean_return", 0.0)) if ev else 0.0
+        mean_ach = float(ev.get("mean_achievements", 0.0)) if ev else 0.0
+        max_ach = int(ev.get("max_achievements", 0)) if ev else 0
+        elapsed = time.monotonic() - t0
+        cost = self.usage.cost_usd - cost0
+        summary = f"experts+={accepted or ['none']} val_prom={val_improved} surp={mean_surp:.3f} ach={mean_ach:.2f}(max={max_ach}) ret={mean_ret:.2f}"
+        self.library.save_generation(
+            gen_idx=gen_idx,
+            phase="TRIAD",
+            summary=summary,
+            n_experts=len(self.experts),
+            n_macros=len(self.macros),
+            mean_surprise=mean_surp,
+            mean_return=mean_ret,
+            mean_achievements=mean_ach,
+            max_achievements=max_ach,
+            cost_usd=cost,
+            elapsed_secs=elapsed,
+        )
+        return MoxGenResult(
+            gen_idx=gen_idx,
+            n_experts=len(self.experts),
+            n_macros=len(self.macros),
+            accepted_experts=accepted,
+            mean_surprise=mean_surp,
+            mean_return=mean_ret,
+            mean_achievements=mean_ach,
+            max_achievements=max_ach,
+            cost_usd=cost,
+            elapsed_secs=elapsed,
+            summary=summary,
+        )
+
+    def run_campaign(self, *, start_gen: int = 1, generations: int = 10) -> list[MoxGenResult]:
+        out: list[MoxGenResult] = []
+        for g in range(int(start_gen), int(start_gen) + max(0, int(generations))):
+            res = self.run_generation(g)
+            out.append(res)
+            print(
+                f"[MOX g{g:02d}] exp={res.n_experts} mac={res.n_macros} "
+                f"surp={res.mean_surprise:.3f} ach={res.mean_achievements:.2f}(max={res.max_achievements}) "
+                f"ret={res.mean_return:.2f} {res.elapsed_secs:.1f}s ${res.cost_usd:.4f} | {res.accepted_experts}"
+            )
+        return out
