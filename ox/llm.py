@@ -219,7 +219,7 @@ def _record_usage(usage: UsageStats | None, role: str, u: dict[str, Any]) -> tup
 
 def _has_repetition_loop(text: str) -> str | None:
     """Detects degenerate CoT repetition loops (e.g. 'Let me write.' repeated 8+ times)."""
-    lines = [ln.strip() for ln in text.splitlines() if len(ln.strip()) >= 6]
+    lines = [ln.strip() for ln in text.splitlines() if len(ln.strip()) >= 12]
     if len(lines) < 12:
         return None
     tail = lines[-24:]

@@ -1389,3 +1389,36 @@ def test_v4_five_layer_safeguards(tmp_path: Path) -> None:
     assert "seq(WIELD,a):80" in pkt.markdown
     assert "Barely-used verbs (<0.1%):" in pkt.markdown
     assert "DOWN:4" in pkt.markdown
+
+    # 7. Pure C permonst flags, corpse_monster resolution, adjacent_monsters, & short-line loop guard
+    from ox.env.memory import monster_meta_from_corpse_name
+
+    kob = monster_meta_from_corpse_name("a fresh kobold corpse")
+    assert kob is not None and kob.is_poisonous is True and kob.is_undead is False
+    kz = monster_meta_from_corpse_name("a partly eaten kobold zombie corpse")
+    assert kz is not None and kz.is_poisonous is True and kz.is_undead is True
+    ab = monster_meta_from_corpse_name("an acid blob corpse")
+    assert ab is not None and ab.is_acidic is True
+    jk = monster_meta_from_corpse_name("a jackal corpse")
+    assert jk is not None and jk.is_poisonous is False and jk.is_acidic is False and jk.nutrition == 250
+    kit = monster_meta_from_corpse_name("a kitten corpse")
+    assert kit is not None and kit.is_domestic is True
+
+    # Short token-split lines from BPE streaming must NOT false-positive
+    bpe_lines = "\n".join(['. "What', "you want"] * 12)
+    assert _has_repetition_loop(bpe_lines) is None
+
+    # OX_API_BRIEF documents priority cascade + pure C flags
+    assert "adjacent_monsters" in OX_API_BRIEF and "corpse_monster" in OX_API_BRIEF
+    assert "is_poisonous" in OX_API_BRIEF and "class Policy" in OX_API_BRIEF
+
+    # Live NLE adjacent_monsters(exclude_pets=True/False) on seed 7 (starting little dog/kitten is adjacent)
+    env = NetHackEnv(max_steps=10)
+    try:
+        obs = env.reset(seed=7)
+        adj_all = obs.adjacent_monsters(exclude_pets=False)
+        adj_hostile = obs.adjacent_monsters(exclude_pets=True)
+        assert any(m.is_pet and m.is_domestic for m in adj_all)
+        assert all(not m.is_pet for m in adj_hostile)
+    finally:
+        env.close()

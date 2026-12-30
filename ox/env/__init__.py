@@ -33,7 +33,7 @@ from ox.env.luts import (
     _extract_death_cause,
     nh,
 )
-from ox.env.memory import InvItem, MapMemory, MonsterObs, ObjectObs
+from ox.env.memory import InvItem, MapMemory, MonsterMeta, MonsterObs, ObjectObs
 from ox.env.obs import Obs
 from ox.env.path import bfs_distances, path_step
 
@@ -60,6 +60,7 @@ __all__ = [
     "OCLASS_NAMES",
     "InvItem",
     "MapMemory",
+    "MonsterMeta",
     "MonsterObs",
     "NetHackEnv",
     "ObjectObs",

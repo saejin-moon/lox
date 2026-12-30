@@ -5,14 +5,11 @@ from __future__ import annotations
 from typing import Any
 
 OX_API_BRIEF = """\
-OX v2 Policy API (Python 3.11+, sandboxed, zero-heuristic NetHack 3.6.6):
-- **Composable Option architecture (preferred)**:
-  - `policy.py` defines `PARAMS = {name: (default, lo, hi)}` (numeric thresholds/weights tuned automatically by the 0-token Tuner!) and `OPTIONS = [OptA(), OptB(), ...]`.
-  - Each Option implements: `name: str`, `can_run(self, obs, mem) -> bool`, `score(self, obs, mem) -> float`, `step(self, obs, mem) -> Action`, optional `done(self, obs, mem) -> bool`.
-  - The core scheduler selects the highest-scoring runnable Option (with small commitment bonus) and automatically collects **per-Option telemetry** (activations, `mean_dt`, `mean_dhp`, `move%`, `zturn%`, `osc`, `overrides`).
-  - Access tuned parameters via `obs.params["name"]` (or `mem.params["name"]`). Do NOT waste turns guessing magic float thresholds; declare them in `PARAMS` and let the Tuner optimize them!
-  - Modular Option files live in `skills/<domain>.py` (max 350 SLOC per file once total workspace SLOC > 400). `class Policy: def step(self, obs)` is also supported if needed.
-  - Optional `on_level_change(self, obs, mem)` method on any Option is called automatically whenever `obs.delta.level_changed` is True (use it to clear per-floor caches/blocked sets).
+OX Policy API (Python 3.11+, sandboxed, zero-heuristic NetHack 3.6.6):
+- **Simple Priority Cascade (preferred — clean, zero score-inversion bugs)**:
+  - `policy.py` defines `class Policy: def step(self, obs) -> Action` (delegating cleanly to 1–3 focused modules in `skills/*.py` if helpful, max 350 SLOC per file once total workspace SLOC > 400).
+  - Return the first applicable action in an explicit priority order (easy to debug, never fights utility scores or commitment bonuses).
+  - **Optional**: `PARAMS = {name: (default, lo, hi)}` + `OPTIONS = [OptA(), ...]` (`name`, `can_run(obs, mem)`, `score(obs, mem)`, `step(obs, mem)`, optional `done`, `on_level_change`) are also supported if you specifically want per-Option telemetry or 0-token parameter tuning.
 - **Actions** (`from ox.actions import Action, DIR_DELTAS, key, seq, extcmd`):
   - Movement vi-keys: `N=k`, `E=l`, `S=j`, `W=h`, `NE=u`, `SE=n`, `SW=b`, `NW=y`. Prefer `DIR_DELTAS[(dy, dx)]` or `(dy, dx)` tuples in `seq(...)`.
   - Verbs: `UP` (`<`), `DOWN` (`>`), `WAIT` (`.`), `MORE` (` `), `ESC`, `ENTER`, `SEARCH`, `OPEN`, `CLOSE`, `KICK`, `PICKUP`, `DROP`, `EAT`, `QUAFF`, `READ`, `WEAR`, `WIELD`, `TAKEOFF`, `APPLY`, `PRAY`, `LOOT`, `FIGHT`, `FIRE`, `ZAP`, `THROW`, `PUTON`, `REMOVE`, `LOOK`, `PAY`, `CHAT`, `ENGRAVE`, `OFFER`, `INVENTORY`.
@@ -23,7 +20,7 @@ OX v2 Policy API (Python 3.11+, sandboxed, zero-heuristic NetHack 3.6.6):
   - **`obs.delta` (`EventDelta`)**: `.turn_delta`, `.pos_delta`, `.hp_delta`, `.dlevel_delta`, `.dnum_delta`, `.inv_delta`, `.level_changed`, `.new_msg`, `.prompt_type`, `.prev_pos_terrain`. (No manual `self.last_turn` boilerplate needed!)
   - Prompts: `.message`, `.prompt_type`, `.waiting_for_space`, `.in_yn_prompt`, `.in_menu`, `.in_text_prompt`, `.in_getdir_prompt`, `.in_getobj_prompt`, `.in_gameover_prompt`.
   - Spatial: `.chars` (21x79 int), `.glyphs` (21x79 int), `.char_at(y, x)`, `.passable_mask` (2D bool ndarray — never `if mask:` or `mask.get()`), `.safe_passable_mask` (excludes known traps, boulders, and locked doors), `.door_mask` (all doorway tiles: empty/open/closed), `.trap_mask`, `.boulder_mask`, `.boulder_positions`, `.is_boulder(y, x)`, `.is_on_stairs_down`, `.stairs_down_positions`, `.stairs_up_positions`, `.is_closed_door(y, x)`, `.adjacent_closed_doors()` (returns **absolute `(y, x)`** coords — subtract `(obs.y, obs.x)` before `seq(Action.OPEN, (dy, dx))`!), `.unexplored_frontier_mask(include_doors=True)` (passable tiles adjacent to unknown `' '` plus unlocked closed doors), `.bfs_distances(mask, start=None, allow_diagonal=True, no_diag=None)` (int32 ndarray where **`-1` = unreachable** — always test `d >= 0`, NOT `d < INF`!), `.path_step(mask, target, start=None, allow_diagonal=True, no_diag=None)` (returns relative `(dy, dx)` or `(0, 0)` if unreachable/at target). **Doorway physics**: pass `no_diag=obs.door_mask` to `bfs_distances` / `path_step` so diagonal steps into and out of doorways are forbidden! For speed, scan 2D masks with `np.nonzero(mask)` rather than nested `for y/for x` loops.
-  - Entities: `.visible_monsters(exclude_self=True)` (`MonsterObs`: `.y`, `.x`, `.char`, `.glyph`, `.name`, `.is_pet`, `.difficulty`, `.level`, `.speed`, `.ac`), `.visible_objects()` (`ObjectObs`: `.y`, `.x`, `.char`, `.glyph`, `.name`, `.oclass_name`, `.is_corpse`; food/corpse `oclass_name == "food"`; excludes `@`'s tile), `.objects_here()` (list of `ObjectObs` remembered directly under `@`!), `.inventory` (`InvItem`: `.letter`, `.name`, `.oclass_name`, `.glyph`, `.is_food`, `.is_corpse`, `.is_weapon`, `.is_armor`, `.is_potion`, `.is_scroll`, `.is_wand`, `.is_ring`, `.is_tool`, `.is_worn`, `.is_wielded`, `.is_cursed`, `.is_blessed`, `.quantity`, `.is_quivered`, `.unpaid_price`, `.enchantment`).
+  - Entities: `.adjacent_monsters(exclude_pets=True)` (distance-1 monsters, pets excluded by default!), `.visible_monsters(exclude_self=True)` (`MonsterObs`: `.y`, `.x`, `.char`, `.glyph`, `.name`, `.is_pet`, `.difficulty`, `.level`, `.speed`, `.ac`, `.mr`, `.nutrition`, `.is_poisonous`, `.is_acidic`, `.is_undead`, `.is_demon`, `.is_domestic`), `.visible_objects()` (`ObjectObs`: `.y`, `.x`, `.char`, `.glyph`, `.name`, `.oclass_name`, `.is_corpse`, `.corpse_monster`; excludes `@`'s tile), `.objects_here()` (list of `ObjectObs` remembered directly under `@`!), `.inventory` (`InvItem`: `.letter`, `.name`, `.oclass_name`, `.glyph`, `.is_food`, `.is_corpse`, `.corpse_monster`, `.is_weapon`, `.is_armor`, `.is_potion`, `.is_scroll`, `.is_wand`, `.is_ring`, `.is_tool`, `.is_worn`, `.is_wielded`, `.is_cursed`, `.is_blessed`, `.quantity`, `.is_quivered`, `.unpaid_price`, `.enchantment`). `corpse_monster` mirrors NLE C `permonst` flags (`.is_poisonous`, `.is_acidic`, `.is_undead`, `.is_demon`, `.is_domestic`, `.nutrition`, `.conveys_*_res`).
   - Persistent memory (`obs.mem`): `.visited`, `.visit_count_grid`, `.remembered_chars`, `.remembered_glyphs`, `.current_stairs_down`, `.current_stairs_up`, `.locked_doors`, `.searched_counts`, `.stair_graph`, `.is_oscillating`, `.consecutive_stalls`, `.last_turn_advanced`, `.params`.
 - Allowed imports: `math`, `collections`, `heapq`, `itertools`, `functools`, `re`, `enum`, `dataclasses`, `typing`, `random`, `operator`, `bisect`, `copy`, `numpy`/`np`, `ox.actions`, `ox.env`, `skills.*`. No bare `except:` or `except Exception: pass`.
 """
@@ -64,7 +61,7 @@ You MUST first plan and structure your fresh build cleanly across all **five lay
 1. **Core**: shared state/memory representation, per-floor reset lifecycle (`on_level_change` / `obs.delta.level_changed`), safe movement/blocked-tile tracking (note: block the **adjacent step tile** that produced `dt=0, pos_delta=(0,0)`, not just a distant target!), and clean prompt/action helpers.
 2. **Meta**: global objective priorities & utility-score hierarchy (what matters most, how competing Options compare without thrashing).
 3. **Macro**: multi-step progression & exploration architecture (how you cover levels, handle barriers/unknown areas, transition across floors/branches, and recover from resource or safety deficits).
-4. **Meso**: modular Options (`can_run`, `score`, `step`, optional `done` / `on_level_change`) + declarative `PARAMS` + clean wiring in `policy.py`. Keep the layout **cohesive and minimal: 1–3 files total** (you may put Options in `policy.py` directly or split 1–2 helpers into `skills/*.py`; do NOT fragment into 5–7 tiny cross-importing files unless complexity genuinely demands it).
+4. **Meso**: clean modular functions/handlers across **1–3 cohesive files** (`policy.py` with a flat `class Policy: def step(self, obs)` priority cascade, optionally delegating helpers into 1–2 `skills/*.py` files; `OPTIONS`/`PARAMS` are optional). Do NOT fragment into 5–7 tiny cross-importing files unless complexity genuinely demands it.
 5. **Micro**: concrete per-step mechanics, edge-case guards, zero-turn stall prevention, 2-cycle oscillation breaking, and verified environment lessons from the Retrospective.
 
 Workflow (plan -> build in full -> verify with real rollouts -> fix):
@@ -88,9 +85,9 @@ JUDGE_PROMPT = """\
 You are the **Decision Maker** for OX v3. There is **no automatic statistical promotion gate** — you receive the full raw comparison metrics between the current `trunk` and the new `candidate` (on both dev and paired unseen seeds), plus archive/epoch history, action shares, Option telemetry, and death causes.
 
 Decide what moves the research forward fastest **without fooling yourself with noise**:
-- `promote`: make `candidate` the new `trunk` (even if a metric is slightly noisy/non-significant when the behavioral or structural improvement is real and sets up bigger gains, e.g. more doors/exploration/survival/lower SLOC!).
+- `promote`: make `candidate` the new `trunk` (even if a metric is slightly noisy/non-significant when the behavioral or structural improvement is real and sets up bigger gains, e.g. more doors/exploration/descent/survival/lower SLOC!). Do NOT rubber-stamp `0W-0L-64T` ties parked at `d=1.000` with starved `DOWN`/`OPEN`/`KICK` — if trunk is still stuck on floor 1 and candidate didn't break out, prefer `rebuild` or `reject`.
 - `keep_niche`: keep current `trunk`, save `candidate` in the archive as a stepping stone to build on next.
-- `reject`: discard `candidate` (clearly worse or broken).
+- `reject`: discard `candidate` (clearly worse, broken, or stalled tie at `d=1.000`).
 - `rebuild`: keep current `trunk` and trigger a clean-slate 5-layer rebuild (`core`, `meta`, `macro`, `meso`, `micro`) next generation.
 
 Call `decide_candidate(decision, rationale)` directly.

@@ -53,7 +53,14 @@ from ox.env.luts import (
     _prompt_type_of,
     nh,
 )
-from ox.env.memory import InvItem, MapMemory, MonsterObs, ObjectObs
+from ox.env.memory import (
+    InvItem,
+    MapMemory,
+    MonsterObs,
+    ObjectObs,
+    monster_meta_by_idx,
+    monster_meta_from_corpse_name,
+)
 from ox.env.path import bfs_distances, path_step
 from ox.types import EventDelta
 
@@ -465,9 +472,11 @@ class Obs:
             g = int(glyphs[yy, xx])
             m_idx = int(_MON_IDX_LUT[g])
             if 0 <= m_idx < _NUM_MONS:
-                mname, diff, lvl, spd, ac = _MON_INFO_LUT[m_idx]
+                mname, diff, lvl, spd, ac, mr, nut, f1, f2, f3, conv, res = _MON_INFO_LUT[m_idx]
             else:
-                mname, diff, lvl, spd, ac = "unknown", 0, 0, 0, 10
+                mname, diff, lvl, spd, ac, mr, nut, f1, f2, f3, conv, res = (
+                    "unknown", 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0,
+                )
             out.append(
                 MonsterObs(
                     y=yy,
@@ -480,6 +489,13 @@ class Obs:
                     level=lvl,
                     speed=spd,
                     ac=ac,
+                    mr=mr,
+                    nutrition=nut,
+                    flags1=f1,
+                    flags2=f2,
+                    flags3=f3,
+                    conveys=conv,
+                    resists=res,
                 )
             )
         if exclude_self:
@@ -487,6 +503,15 @@ class Obs:
         else:
             self._mons_cache_all = out
         return out
+
+    def adjacent_monsters(self, *, exclude_pets: bool = True) -> list[MonsterObs]:
+        """Returns Chebyshev-distance-1 monsters (excluding pets by default)."""
+        sy, sx = self._y, self._x
+        return [
+            m
+            for m in self.visible_monsters(exclude_self=True)
+            if max(abs(m.y - sy), abs(m.x - sx)) == 1 and (not exclude_pets or not m.is_pet)
+        ]
 
     def visible_objects(self) -> list[ObjectObs]:
         if self._objs_cache is not None:
@@ -501,7 +526,8 @@ class Obs:
             g = int(glyphs[yy, xx])
             if _IS_BODY_LUT[g]:
                 m_idx = g - _BODY_OFF
-                cname = f"{_MON_INFO_LUT[m_idx][0]} corpse" if 0 <= m_idx < _NUM_MONS else "corpse"
+                cm = monster_meta_by_idx(m_idx)
+                cname = f"{cm.name} corpse" if cm is not None else "corpse"
                 out.append(
                     ObjectObs(
                         y=yy,
@@ -511,6 +537,7 @@ class Obs:
                         name=cname,
                         oclass_name="food",
                         is_corpse=True,
+                        corpse_monster=cm,
                     )
                 )
             else:
@@ -554,6 +581,8 @@ class Obs:
             ench = int(m_e.group(1)) if m_e else None
             m_u = _UNPAID_RE.search(name)
             unpaid = int(m_u.group(1)) if m_u else 0
+            is_corpse = "corpse" in low
+            cm = monster_meta_from_corpse_name(name) if is_corpse else None
             items.append(
                 InvItem(
                     letter=chr(let_i),
@@ -561,7 +590,7 @@ class Obs:
                     oclass_name=oc_n,
                     glyph=int(inv_glyphs[i]),
                     is_food=oc_n == "food",
-                    is_corpse="corpse" in low,
+                    is_corpse=is_corpse,
                     is_weapon=oc_n == "weapon",
                     is_armor=oc_n == "armor",
                     is_potion=oc_n == "potion",
@@ -577,6 +606,7 @@ class Obs:
                     is_quivered="(in quiver)" in low,
                     unpaid_price=unpaid,
                     enchantment=ench,
+                    corpse_monster=cm,
                 )
             )
         self._inv_cache = items

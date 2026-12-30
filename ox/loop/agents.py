@@ -360,6 +360,51 @@ def run_clean_slate_build(
         )
         if not v_res.ok:
             return BranchResult(1, hyp, "scratch", None, f"INVALID: {v_res.format()[:220]}", turns)
+
+        pass1_bundle = load_bundle_from_dir(b_dir)
+
+        # Pass 2 (within the same generation): run a real eval_dev(n=16) and polish if still
+        # stuck below depth 2.0 or stalling — matches multi-iteration early gains.
+        dev_n = min(16, max(4, len(dev_seeds)))
+        eval_out = tools.eval_dev(n=dev_n, max_steps=cfg.dev_max_steps)
+        import re
+
+        m_d = re.search(r"depth=([0-9]+(?:\.[0-9]+)?)", eval_out)
+        m_st = re.search(r"stall=([0-9]+)/", eval_out)
+        p1_depth = float(m_d.group(1)) if m_d else 0.0
+        p1_stalls = int(m_st.group(1)) if m_st else 0
+        needs_pass2 = p1_depth < 2.0 or p1_stalls > 0
+        if needs_pass2 and cfg.rebuild_turns >= 4:
+            msgs.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "### Pass 2 — Live Rollout Fix (inside same generation)\n"
+                        "Your Pass 1 build validated, now inspect its real `eval_dev` result and failure tails below. "
+                        "Fix the top 1–2 concrete bottlenecks (e.g., door-open/locked-door handling, descending stairs, "
+                        "WAIT/SEARCH loops, pet-swaps, or tainted corpses via `corpse_monster`), re-run `eval_dev(n=16)`, and stop once improved:\n\n"
+                        f"{eval_out[:3600]}"
+                    ),
+                }
+            )
+            p2_notes, p2_turns = _run_tool_loop(
+                llm=builder_llm,
+                role_tag=role_tag,
+                msgs=msgs,
+                tools=tools,
+                max_turns=max(4, cfg.rebuild_turns // 2),
+                final_turn_prompt="Final turn: call `eval_dev(n=16)` to verify your Pass 2 fixes, then summarize.",
+                log_label=f"{mode}_P2",
+                retry_on_overflow=True,
+            )
+            turns += p2_turns
+            if p2_notes:
+                notes = p2_notes
+            with _ENV_LOCK:
+                v_res2 = validate_workspace(b_dir, role=cfg.role, smoke_steps=cfg.smoke_steps)
+            if not v_res2.ok:
+                return BranchResult(1, hyp, "scratch", pass1_bundle, f"{notes} (P2 invalid; kept P1)", turns)
+
         return BranchResult(1, hyp, "scratch", load_bundle_from_dir(b_dir), notes, turns)
     finally:
         if b_dir.exists():

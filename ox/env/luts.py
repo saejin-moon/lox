@@ -136,12 +136,31 @@ _MOVE_DELTA_BY_BYTE: dict[int, tuple[int, int]] = {
     ord("n"): (1, 1),
 }
 
-_MON_INFO_LUT: list[tuple[str, int, int, int, int]] = []
+_MON_INFO_LUT: list[tuple[str, int, int, int, int, int, int, int, int, int, int, int]] = []
+_MON_NAME_TO_IDX: dict[str, int] = {}
 for _mi in range(_NUM_MONS):
     _pm = nh.permonst(_mi)
+    _mname = str(_pm.mname)
     _MON_INFO_LUT.append(
-        (str(_pm.mname), int(_pm.difficulty), int(_pm.mlevel), int(_pm.mmove), int(_pm.ac))
+        (
+            _mname,
+            int(_pm.difficulty),
+            int(_pm.mlevel),
+            int(_pm.mmove),
+            int(_pm.ac),
+            int(_pm.mr),
+            int(_pm.cnutrit),
+            int(_pm.mflags1),
+            int(_pm.mflags2),
+            int(_pm.mflags3),
+            int(_pm.mconveys),
+            int(_pm.mresists),
+        )
     )
+    _ml = _mname.lower().strip()
+    if _ml and _ml not in _MON_NAME_TO_IDX:
+        _MON_NAME_TO_IDX[_ml] = _mi
+_MON_NAMES_BY_LEN: tuple[str, ...] = tuple(sorted(_MON_NAME_TO_IDX.keys(), key=len, reverse=True))
 
 _OBJ_INFO_LUT: list[tuple[str, str]] = []
 for _oi in range(_NUM_OBJS):

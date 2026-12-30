@@ -15,6 +15,8 @@ from ox.env.luts import (
     _IS_VIS_OBJ_LUT,
     _MAX_GLYPH,
     _MON_INFO_LUT,
+    _MON_NAME_TO_IDX,
+    _MON_NAMES_BY_LEN,
     _NUM_MONS,
     _NUM_OBJS,
     _OBJ_IDX_LUT,
@@ -23,6 +25,109 @@ from ox.env.luts import (
     _STAIR_UP_CHAR,
     nh,
 )
+
+
+@dataclass(frozen=True)
+class MonsterMeta:
+    """1-to-1 mirror of NLE's C `permonst` struct flags/stats (zero hardcoded heuristics)."""
+
+    name: str
+    difficulty: int
+    level: int
+    speed: int
+    ac: int
+    mr: int = 0
+    nutrition: int = 0
+    flags1: int = 0
+    flags2: int = 0
+    flags3: int = 0
+    conveys: int = 0
+    resists: int = 0
+
+    @property
+    def is_acidic(self) -> bool:
+        return bool(self.flags1 & 0x08000000)
+
+    @property
+    def is_poisonous(self) -> bool:
+        return bool(self.flags1 & 0x10000000)
+
+    @property
+    def is_undead(self) -> bool:
+        return bool(self.flags2 & 0x00000002)
+
+    @property
+    def is_human(self) -> bool:
+        return bool(self.flags2 & 0x00000008)
+
+    @property
+    def is_demon(self) -> bool:
+        return bool(self.flags2 & 0x00000100)
+
+    @property
+    def is_giant(self) -> bool:
+        return bool(self.flags2 & 0x00002000)
+
+    @property
+    def is_domestic(self) -> bool:
+        return bool(self.flags2 & 0x00400000)
+
+    @property
+    def conveys_fire_res(self) -> bool:
+        return bool(self.conveys & 0x01)
+
+    @property
+    def conveys_cold_res(self) -> bool:
+        return bool(self.conveys & 0x02)
+
+    @property
+    def conveys_sleep_res(self) -> bool:
+        return bool(self.conveys & 0x04)
+
+    @property
+    def conveys_disint_res(self) -> bool:
+        return bool(self.conveys & 0x08)
+
+    @property
+    def conveys_shock_res(self) -> bool:
+        return bool(self.conveys & 0x10)
+
+    @property
+    def conveys_poison_res(self) -> bool:
+        return bool(self.conveys & 0x20)
+
+
+def monster_meta_by_idx(mon_idx: int) -> MonsterMeta | None:
+    if 0 <= mon_idx < _NUM_MONS:
+        mname, diff, lvl, spd, ac, mr, nut, f1, f2, f3, conv, res = _MON_INFO_LUT[mon_idx]
+        return MonsterMeta(
+            name=mname,
+            difficulty=diff,
+            level=lvl,
+            speed=spd,
+            ac=ac,
+            mr=mr,
+            nutrition=nut,
+            flags1=f1,
+            flags2=f2,
+            flags3=f3,
+            conveys=conv,
+            resists=res,
+        )
+    return None
+
+
+def monster_meta_from_corpse_name(item_name: str) -> MonsterMeta | None:
+    """Resolves a corpse description (e.g. 'a fresh kobold corpse') via exact C `permonst.mname`."""
+    low = item_name.lower()
+    idx_c = low.find(" corpse")
+    if idx_c < 0:
+        return None
+    head = low[:idx_c]
+    for nm in _MON_NAMES_BY_LEN:
+        if head.endswith(nm):
+            return monster_meta_by_idx(_MON_NAME_TO_IDX[nm])
+    return None
 
 
 @dataclass(frozen=True)
@@ -37,6 +142,37 @@ class MonsterObs:
     level: int
     speed: int
     ac: int
+    mr: int = 0
+    nutrition: int = 0
+    flags1: int = 0
+    flags2: int = 0
+    flags3: int = 0
+    conveys: int = 0
+    resists: int = 0
+
+    @property
+    def is_acidic(self) -> bool:
+        return bool(self.flags1 & 0x08000000)
+
+    @property
+    def is_poisonous(self) -> bool:
+        return bool(self.flags1 & 0x10000000)
+
+    @property
+    def is_undead(self) -> bool:
+        return bool(self.flags2 & 0x00000002)
+
+    @property
+    def is_demon(self) -> bool:
+        return bool(self.flags2 & 0x00000100)
+
+    @property
+    def is_domestic(self) -> bool:
+        return bool(self.flags2 & 0x00400000)
+
+    @property
+    def info(self) -> MonsterObs:
+        return self
 
 
 @dataclass(frozen=True)
@@ -48,6 +184,7 @@ class ObjectObs:
     name: str
     oclass_name: str
     is_corpse: bool
+    corpse_monster: MonsterMeta | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +210,7 @@ class InvItem:
     is_quivered: bool = False
     unpaid_price: int = 0
     enchantment: int | None = None
+    corpse_monster: MonsterMeta | None = None
 
 
 class MapMemory:
@@ -160,9 +298,19 @@ class MapMemory:
             g = int(glyphs[oy, ox])
             if _IS_BODY_LUT[g]:
                 m_idx = g - _BODY_OFF
-                cname = f"{_MON_INFO_LUT[m_idx][0]} corpse" if 0 <= m_idx < _NUM_MONS else "corpse"
+                cm = monster_meta_by_idx(m_idx)
+                cname = f"{cm.name} corpse" if cm is not None else "corpse"
                 obj_map[(oy, ox)] = [
-                    ObjectObs(y=oy, x=ox, char=chr(int(chars[oy, ox])), glyph=g, name=cname, oclass_name="food", is_corpse=True)
+                    ObjectObs(
+                        y=oy,
+                        x=ox,
+                        char=chr(int(chars[oy, ox])),
+                        glyph=g,
+                        name=cname,
+                        oclass_name="food",
+                        is_corpse=True,
+                        corpse_monster=cm,
+                    )
                 ]
             else:
                 o_idx = int(_OBJ_IDX_LUT[g])
