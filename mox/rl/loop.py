@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS rl_runs (
     last_entropy DOUBLE,
     mean_shaping_abs DOUBLE,
     shaping_clip_frac DOUBLE,
+    mean_rnd_bonus DOUBLE,
     n_seeds INTEGER,
     steps_per_sec DOUBLE,
     total_env_steps INTEGER,
@@ -87,6 +88,7 @@ _MIGRATE_COLS: tuple[tuple[str, str], ...] = (
     ("last_entropy", "DOUBLE"),
     ("mean_shaping_abs", "DOUBLE"),
     ("shaping_clip_frac", "DOUBLE"),
+    ("mean_rnd_bonus", "DOUBLE"),
     ("n_seeds", "INTEGER"),
 )
 
@@ -347,6 +349,60 @@ class MoxRLEngine:
             finally:
                 con.close()
 
+    def _last_diff_md(self) -> str:
+        """Compares the most recent evaluated run against the incumbent (or previous promoted run)."""
+        with self._lock:
+            con = duckdb.connect(self.db_path, read_only=True)
+            try:
+                rows = con.execute(
+                    """
+                    SELECT gen_idx, axis, promoted, mean_achievements, mean_length,
+                           last_entropy, top_achievements
+                    FROM rl_runs
+                    WHERE status IN ('ok', 'baseline') AND top_achievements IS NOT NULL
+                    ORDER BY gen_idx DESC
+                    LIMIT 12
+                    """
+                ).fetchall()
+            finally:
+                con.close()
+        if len(rows) < 2:
+            return ""
+        last = rows[0]
+        last_g, last_ax, last_prom, last_ach, last_len, last_ent, last_json = last
+        ref = None
+        for cand in rows[1:]:
+            if last_prom:
+                if cand[2]:
+                    ref = cand
+                    break
+            else:
+                if cand[2]:
+                    ref = cand
+                    break
+        if ref is None:
+            ref = rows[1]
+        ref_g, _ref_ax, _ref_p, ref_ach, ref_len, ref_ent, ref_json = ref
+        a = json.loads(str(ref_json))
+        b = json.loads(str(last_json))
+        diffs = [(k, (float(b.get(k, 0.0)) - float(a.get(k, 0.0))) * 100.0) for k in sorted(set(a) | set(b))]
+        gains = [(k, d) for k, d in sorted(diffs, key=lambda x: -x[1]) if d >= 0.5][:8]
+        drops = [(k, d) for k, d in sorted(diffs, key=lambda x: x[1]) if d <= -0.5][:8]
+        g_s = ", ".join(f"{k} {d:+.1f}pp" for k, d in gains) or "(none)"
+        d_s = ", ".join(f"{k} {d:+.1f}pp" for k, d in drops) or "(none)"
+        status_s = "PROMOTED" if last_prom else "rejected"
+        d_ach = (float(last_ach) if last_ach is not None else 0.0) - (float(ref_ach) if ref_ach is not None else 0.0)
+        d_len = (float(last_len) if last_len is not None else 0.0) - (float(ref_len) if ref_len is not None else 0.0)
+        d_ent = (float(last_ent) if last_ent is not None else 0.0) - (float(ref_ent) if ref_ent is not None else 0.0)
+        return "\n".join(
+            [
+                f"### Last Attempt Per-Achievement Diff (G{int(last_g)} {last_ax}, {status_s}, vs G{int(ref_g)}: "
+                f"`ach {d_ach:+.2f}`, `len {d_len:+.0f}`, `ent {d_ent:+.2f}`)",
+                f"- **Top Gains**: {g_s}",
+                f"- **Top Regressions**: {d_s}",
+            ]
+        )
+
     def _save_run(self, rec: RLRunRecord, code: str) -> None:
         r = rec.result
         with self._lock:
@@ -358,10 +414,11 @@ class MoxRLEngine:
                         gen_idx, axis, status, promoted, mean_achievements, ach_se,
                         max_achievements, mean_return, ret_se, p90_return,
                         mean_length, survival_rate, last_pg_loss, last_vf_loss,
-                        last_entropy, mean_shaping_abs, shaping_clip_frac, n_seeds,
+                        last_entropy, mean_shaping_abs, shaping_clip_frac,
+                        mean_rnd_bonus, n_seeds,
                         steps_per_sec, total_env_steps, elapsed_secs, cost_usd,
                         top_achievements, code, notes
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     [
                         int(rec.gen_idx),
@@ -381,6 +438,7 @@ class MoxRLEngine:
                         None if r is None else float(r.last_entropy),
                         None if r is None else float(r.mean_shaping_abs),
                         None if r is None else float(r.shaping_clip_frac),
+                        None if r is None else float(r.mean_rnd_bonus),
                         None if r is None else int(r.n_seeds),
                         None if r is None else float(r.steps_per_sec),
                         None if r is None else int(r.total_env_steps),
@@ -413,11 +471,13 @@ class MoxRLEngine:
                 f"Env: `obs_dim={_obs_dim}`, `act_dim={act_dim}` (`max_ent={math.log(max(1, act_dim)):.2f}`), `max_timesteps={max_ts}`",
                 f"Training diagnostics: `mean_len={br.mean_length:.0f}`, `survival={br.survival_rate:.0%}`, "
                 f"`pg={br.last_pg_loss:.4f}`, `vf={br.last_vf_loss:.4f}`, `ent={br.last_entropy:.3f}`, "
-                f"`mean|shaping|={br.mean_shaping_abs:.4f}`, `clip_frac={br.shaping_clip_frac:.1%}`",
+                f"`mean|shaping|={br.mean_shaping_abs:.4f}`, `clip_frac={br.shaping_clip_frac:.1%}`, "
+                f"`mean_rnd={br.mean_rnd_bonus:.4f}`",
                 f"PPO config: `envs={self.ppo_cfg.num_envs}`, `rollout={self.ppo_cfg.rollout_len}`, "
                 f"`updates={self.ppo_cfg.num_updates}`, `hidden={self.ppo_cfg.hidden_dim}` "
                 f"({'sep' if self.ppo_cfg.separate_trunks else 'shared'}), `gamma={self.ppo_cfg.gamma}`, "
-                f"`shaping_coef={self.ppo_cfg.shaping_coef}`",
+                f"`shaping_coef={self.ppo_cfg.shaping_coef}` (`anneal={self.ppo_cfg.shaping_anneal}`), "
+                f"`rnd_coef={self.ppo_cfg.rnd_coef}`",
                 f"- **Unlocked (>=80%) [{len(unlocked)}/{n_total}]**: {u_s}",
                 f"- **Partial (0–80%) [{len(partial)}/{n_total}]**: {p_s}",
                 f"- **Zero / Stuck (0%) [{len(zero)}/{n_total}]**: {z_s}",
@@ -440,16 +500,22 @@ class MoxRLEngine:
                 f"Environment: `{self.ppo_cfg.env_name}` (obs_dim={obs_dim}, act_dim={act_dim}, "
                 f"max_timesteps={max_ts}, sparse long-horizon achievements)."
             )
-        user_p = "\n\n".join(
+        diff_md = self._last_diff_md()
+        parts = [
+            f"### Generation {gen_idx} — Evolve `{axis}` hook for `{self.ppo_cfg.env_name}`",
+            self._build_diagnostics_md(),
+        ]
+        if diff_md:
+            parts.append(diff_md)
+        parts.extend(
             [
-                f"### Generation {gen_idx} — Evolve `{axis}` hook for `{self.ppo_cfg.env_name}`",
-                self._build_diagnostics_md(),
                 f"### Attempt History\n{self._history_markdown()}",
                 obs_guide,
                 f"### Current Best `{axis}.py`\n```python\n{cur_code}\n```",
-                f"Propose a clean, distinct, mathematically sound improvement to `{axis}.py` targeting the stuck/partial metrics above.",
+                f"Propose a clean, structurally distinct, mathematically sound improvement to `{axis}.py` targeting the stuck/partial metrics and fixing regressions above.",
             ]
         )
+        user_p = "\n\n".join(parts)
         last_err = ""
         aborts = 0
         for attempt in range(2):

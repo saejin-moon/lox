@@ -178,9 +178,9 @@ def verify_shaping_code(
             return None, [f"compute_shaping_reward returned shape {out.shape}, expected (8,)."]
         if not bool(jnp.all(jnp.isfinite(out))):
             return None, ["compute_shaping_reward returned NaN or Inf on normal inputs."]
-        out_done = jit_fn(o, no, r, d_one, 0.99)
+        out_done = jit_fn(no, jnp.zeros_like(no), r, d_one, 0.99)
         if out_done.shape != (8,) or not bool(jnp.all(jnp.isfinite(out_done))):
-            return None, ["compute_shaping_reward returned invalid/NaN values when done=1.0."]
+            return None, ["compute_shaping_reward returned invalid/NaN values on terminal death (done=1.0, next_obs=0)."]
         out_eq = jit_fn(no, no, jnp.zeros((8,), dtype=jnp.float32), d_zero, 0.99)
         if not bool(jnp.all(jnp.isfinite(out_eq))):
             return None, ["compute_shaping_reward returned NaN or Inf when obs == next_obs."]

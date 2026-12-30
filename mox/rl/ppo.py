@@ -102,6 +102,9 @@ class PPOConfig:
     ent_coef: float = 0.01
     max_grad_norm: float = 0.5
     shaping_coef: float = 0.25
+    shaping_anneal: str = "cosine"
+    rnd_coef: float = 0.0
+    rnd_dim: int = 64
     eval_envs: int = 256
     eval_max_steps: int = 2000
     seed: int = 42
@@ -124,6 +127,7 @@ class PPOResult:
     achievement_rates: dict[str, float] = field(default_factory=dict)
     mean_shaping_abs: float = 0.0
     shaping_clip_frac: float = 0.0
+    mean_rnd_bonus: float = 0.0
     ach_se: float = 0.0
     ret_se: float = 0.0
     n_seeds: int = 1
@@ -241,6 +245,40 @@ def _ac_forward(
     return logits, value
 
 
+def _init_rnd_params(jax: Any, jnp: Any, key: Any, obs_dim: int, rnd_dim: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    k1, k2, k3, k4 = jax.random.split(key, 4)
+    hid = max(64, int(rnd_dim) * 2)
+    s = float(np.sqrt(2.0))
+    target = {
+        "w1": _ortho(jax, jnp, k1, (obs_dim, hid), s),
+        "b1": jnp.zeros((hid,), dtype=jnp.float32),
+        "w2": _ortho(jax, jnp, k2, (hid, rnd_dim), 1.0),
+        "b2": jnp.zeros((rnd_dim,), dtype=jnp.float32),
+    }
+    pred = {
+        "w1": _ortho(jax, jnp, k3, (obs_dim, hid), s),
+        "b1": jnp.zeros((hid,), dtype=jnp.float32),
+        "w2": _ortho(jax, jnp, k4, (hid, rnd_dim), 1.0),
+        "b2": jnp.zeros((rnd_dim,), dtype=jnp.float32),
+    }
+    return target, pred
+
+
+def _rnd_fwd(jax: Any, jnp: Any, p: dict[str, Any], x: Any) -> Any:
+    return jax.nn.relu(x @ p["w1"] + p["b1"]) @ p["w2"] + p["b2"]
+
+
+def _shaping_schedule(jnp: Any, base: float, upd_idx: Any, total_updates: int, mode: str) -> Any:
+    m = str(mode).strip().lower()
+    if m == "none" or total_updates <= 1:
+        return jnp.float32(base)
+    prog = jnp.clip(upd_idx.astype(jnp.float32) / float(max(1, total_updates - 1)), 0.0, 1.0)
+    if m == "linear":
+        return jnp.float32(base) * (1.0 - prog)
+    # Default: cosine decay to 0 so late training optimizes pure raw return & survival
+    return jnp.float32(base) * 0.5 * (1.0 + jnp.cos(jnp.float32(np.pi) * prog))
+
+
 def _categorical_logprob_entropy(jax: Any, jnp: Any, logits: Any, action: Any) -> tuple[Any, Any]:
     log_probs_all = jax.nn.log_softmax(logits, axis=-1)
     probs = jnp.exp(log_probs_all)
@@ -284,7 +322,7 @@ def train_ppo(
     act_name = str(cfg.activation).strip().lower() or "tanh"
 
     rng = jax.random.PRNGKey(int(cfg.seed))
-    rng, k_init, k_reset = jax.random.split(rng, 3)
+    rng, k_init, k_reset, k_rnd = jax.random.split(rng, 4)
     params = _init_ac_params(jax, jnp, k_init, obs_dim, act_dim, int(cfg.hidden_dim), sep)
 
     total_opt_steps = int(cfg.num_updates) * int(cfg.update_epochs) * int(cfg.num_minibatches)
@@ -296,10 +334,19 @@ def train_ppo(
     tx = optax.chain(optax.clip_by_global_norm(float(cfg.max_grad_norm)), optax.adam(lr_sched, eps=1e-5))
     opt_state = tx.init(params)
 
+    use_rnd = float(cfg.rnd_coef) > 0.0
+    rnd_coef = float(cfg.rnd_coef)
+    rnd_target, rnd_pred = _init_rnd_params(jax, jnp, k_rnd, obs_dim, int(cfg.rnd_dim))
+    rnd_tx = optax.adam(float(cfg.lr), eps=1e-5)
+    rnd_opt_state = rnd_tx.init(rnd_pred)
+    rnd_var_ema = jnp.float32(1.0)
+
     obs0, st0 = v_reset(jax.random.split(k_reset, int(cfg.num_envs)), env_params)
     obs0 = obs0.reshape(int(cfg.num_envs), obs_dim).astype(jnp.float32)
 
     shaping_coef = float(cfg.shaping_coef)
+    shaping_anneal = str(cfg.shaping_anneal)
+    n_updates = int(cfg.num_updates)
     gamma = float(cfg.gamma)
     gae_lambda = float(cfg.gae_lambda)
     clip_eps = float(cfg.clip_eps)
@@ -316,8 +363,9 @@ def train_ppo(
     def _fwd(pp: Any, x: Any) -> tuple[Any, Any]:
         return _ac_forward(jax, jnp, pp, x, separate_trunks=sep, activation=act_name)
 
-    def _update_step(carry: Any, _unused: Any) -> Any:
-        cur_params, cur_opt, cur_obs, cur_st, cur_rng = carry
+    def _update_step(carry: Any, upd_idx: Any) -> Any:
+        cur_params, cur_opt, cur_obs, cur_st, cur_rng, cur_rnd_p, cur_rnd_opt, cur_rnd_var = carry
+        cur_s_coef = _shaping_schedule(jnp, shaping_coef, upd_idx, n_updates, shaping_anneal)
 
         def _env_step(step_carry: Any, _t: Any) -> Any:
             p, o, st, r_key = step_carry
@@ -333,18 +381,31 @@ def train_ppo(
                 term_f = (1.0 - info["discount"].astype(jnp.float32)) * done_f
             else:
                 term_f = done_f
+            trunc_f = done_f * (1.0 - term_f)
             rew_f = rew.astype(jnp.float32)
-            raw_bonus = jnp.nan_to_num(s_fn(o, nxt_o_f, rew_f, done_f, gamma), nan=0.0, posinf=0.0, neginf=0.0)
-            clipped_bonus = jnp.clip(raw_bonus, -_SHAPING_CLIP, _SHAPING_CLIP) * (1.0 - done_f)
-            shaped_r = rew_f + shaping_coef * clipped_bonus
-            shap_abs = jnp.mean(jnp.abs(clipped_bonus)) * shaping_coef
-            clip_frac = jnp.mean((jnp.abs(raw_bonus) >= _SHAPING_CLIP).astype(jnp.float32) * (1.0 - done_f))
-            return (p, nxt_o_f, nxt_st, r_key), (o, act, lp, val, shaped_r, term_f, shap_abs, clip_frac)
+            # True Ng-et-al PBRS terminal boundary: on death replace reset next_obs with 0.0
+            # so gamma*Phi(0)-Phi(s) = -Phi(s) pays the terminal drop; mask only timeout resets.
+            next_for_shap = jnp.where(term_f[:, None] > 0.5, jnp.zeros_like(nxt_o_f), nxt_o_f)
+            raw_bonus = jnp.nan_to_num(s_fn(o, next_for_shap, rew_f, term_f, gamma), nan=0.0, posinf=0.0, neginf=0.0)
+            clipped_bonus = jnp.clip(raw_bonus, -_SHAPING_CLIP, _SHAPING_CLIP) * (1.0 - trunc_f)
+            shaped_r = rew_f + cur_s_coef * clipped_bonus
+            if use_rnd:
+                t_feat = jax.lax.stop_gradient(_rnd_fwd(jax, jnp, rnd_target, next_for_shap))
+                p_feat = _rnd_fwd(jax, jnp, cur_rnd_p, next_for_shap)
+                err = jnp.mean((p_feat - t_feat) ** 2, axis=-1)
+                rnd_r = jnp.clip(err / jnp.sqrt(cur_rnd_var + 1e-6), 0.0, 5.0) * (1.0 - done_f)
+                shaped_r = shaped_r + rnd_coef * rnd_r
+            else:
+                rnd_r = jnp.zeros_like(rew_f)
+            shap_abs = jnp.mean(jnp.abs(clipped_bonus)) * cur_s_coef
+            clip_frac = jnp.mean((jnp.abs(raw_bonus) >= _SHAPING_CLIP).astype(jnp.float32) * (1.0 - trunc_f))
+            rnd_mean = jnp.mean(rnd_r) * rnd_coef
+            return (p, nxt_o_f, nxt_st, r_key), (o, act, lp, val, shaped_r, term_f, shap_abs, clip_frac, rnd_mean)
 
         (_, last_obs, last_st, cur_rng), traj = jax.lax.scan(
             _env_step, (cur_params, cur_obs, cur_st, cur_rng), None, int(cfg.rollout_len)
         )
-        obs_b, act_b, old_lp_b, val_b, rew_b, term_b, shap_abs_b, clip_frac_b = traj
+        obs_b, act_b, old_lp_b, val_b, rew_b, term_b, shap_abs_b, clip_frac_b, rnd_b = traj
         _, last_val = _fwd(cur_params, last_obs)
         adv_b, ret_b = a_fn(rew_b, val_b, last_val, term_b, gamma, gae_lambda)
         adv_b = jnp.nan_to_num(adv_b, nan=0.0, posinf=0.0, neginf=0.0)
@@ -355,6 +416,24 @@ def train_ppo(
         flat_old_lp = old_lp_b.reshape(batch_size)
         flat_adv = adv_b.reshape(batch_size)
         flat_ret = ret_b.reshape(batch_size)
+
+        if use_rnd:
+            cur_rng, k_rnd_mb = jax.random.split(cur_rng)
+            rnd_idx = jax.random.permutation(k_rnd_mb, batch_size)[: min(batch_size, 2048)]
+            rnd_obs = flat_obs[rnd_idx]
+            rnd_tgt_f = jax.lax.stop_gradient(_rnd_fwd(jax, jnp, rnd_target, rnd_obs))
+
+            def _rnd_loss(rp: Any) -> Any:
+                pf = _rnd_fwd(jax, jnp, rp, rnd_obs)
+                errs = jnp.mean((pf - rnd_tgt_f) ** 2, axis=-1)
+                return jnp.mean(errs), jnp.var(errs)
+
+            (_rl, rnd_batch_var), rnd_grads = jax.value_and_grad(_rnd_loss, has_aux=True)(cur_rnd_p)
+            r_upd, new_rnd_opt = rnd_tx.update(rnd_grads, cur_rnd_opt, cur_rnd_p)
+            new_rnd_p = optax.apply_updates(cur_rnd_p, r_upd)
+            new_rnd_var = 0.99 * cur_rnd_var + 0.01 * jnp.maximum(rnd_batch_var, 1e-6)
+        else:
+            new_rnd_p, new_rnd_opt, new_rnd_var = cur_rnd_p, cur_rnd_opt, cur_rnd_var
 
         def _epoch(ep_carry: Any, _e: Any) -> Any:
             p, os_, rk = ep_carry
@@ -388,10 +467,19 @@ def train_ppo(
         out_met = {k: jnp.mean(v) for k, v in ep_met.items()}
         out_met["shap_abs"] = jnp.mean(shap_abs_b)
         out_met["clip_frac"] = jnp.mean(clip_frac_b)
-        return (new_params, new_opt, last_obs, last_st, cur_rng), out_met
+        out_met["rnd_bonus"] = jnp.mean(rnd_b)
+        return (new_params, new_opt, last_obs, last_st, cur_rng, new_rnd_p, new_rnd_opt, new_rnd_var), out_met
 
-    train_scan = jax.jit(lambda p, os_, o, st, rk: jax.lax.scan(_update_step, (p, os_, o, st, rk), None, int(cfg.num_updates)))
-    (trained_params, _, _, _, _), all_met = train_scan(params, opt_state, obs0, st0, rng)
+    train_scan = jax.jit(
+        lambda p, os_, o, st, rk, rp, ros, rv: jax.lax.scan(
+            _update_step,
+            (p, os_, o, st, rk, rp, ros, rv),
+            jnp.arange(n_updates),
+        )
+    )
+    (trained_params, _, _, _, _, _, _, _), all_met = train_scan(
+        params, opt_state, obs0, st0, rng, rnd_pred, rnd_opt_state, rnd_var_ema
+    )
     jax.block_until_ready(trained_params)
     train_elapsed = max(1e-6, time.monotonic() - t0)
     total_steps = int(cfg.num_envs) * int(cfg.rollout_len) * int(cfg.num_updates)
@@ -460,6 +548,7 @@ def train_ppo(
         achievement_rates=ach_rates,
         mean_shaping_abs=float(np.asarray(all_met["shap_abs"]).mean()),
         shaping_clip_frac=float(np.asarray(all_met["clip_frac"]).mean()),
+        mean_rnd_bonus=float(np.asarray(all_met["rnd_bonus"]).mean()),
         ach_se=float(ach_counts.std(ddof=0) / np.sqrt(n_ev)),
         ret_se=float(ret_np.std(ddof=0) / np.sqrt(n_ev)),
         n_seeds=1,
@@ -505,6 +594,9 @@ def train_ppo_multi(
             ent_coef=cfg.ent_coef,
             max_grad_norm=cfg.max_grad_norm,
             shaping_coef=cfg.shaping_coef,
+            shaping_anneal=cfg.shaping_anneal,
+            rnd_coef=cfg.rnd_coef,
+            rnd_dim=cfg.rnd_dim,
             eval_envs=cfg.eval_envs,
             eval_max_steps=cfg.eval_max_steps,
             seed=int(sd),
@@ -552,6 +644,7 @@ def train_ppo_multi(
         achievement_rates=agg_ach,
         mean_shaping_abs=float(np.mean([r.mean_shaping_abs for r in per_seed])),
         shaping_clip_frac=float(np.mean([r.shaping_clip_frac for r in per_seed])),
+        mean_rnd_bonus=float(np.mean([r.mean_rnd_bonus for r in per_seed])),
         ach_se=ach_se,
         ret_se=ret_se,
         n_seeds=n,

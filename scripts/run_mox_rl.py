@@ -52,6 +52,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--vf-coef", type=float, default=0.5)
     p.add_argument("--clip-eps", type=float, default=0.2)
     p.add_argument("--shaping-coef", type=float, default=0.25)
+    p.add_argument("--shaping-anneal", default="cosine", choices=("none", "linear", "cosine"))
+    p.add_argument("--rnd-coef", type=float, default=0.0)
+    p.add_argument("--rnd-dim", type=int, default=64)
     p.add_argument("--eval-envs", type=int, default=256)
     p.add_argument("--eval-max-steps", type=int, default=2000)
     p.add_argument("--train-seeds", default="42,43")
@@ -83,6 +86,9 @@ def main(argv: list[str] | None = None) -> int:
         vf_coef=float(args.vf_coef),
         ent_coef=float(args.ent_coef),
         shaping_coef=float(args.shaping_coef),
+        shaping_anneal=str(args.shaping_anneal),
+        rnd_coef=float(args.rnd_coef),
+        rnd_dim=int(args.rnd_dim),
         eval_envs=int(args.eval_envs),
         eval_max_steps=int(args.eval_max_steps),
         seed=train_seeds[0] if train_seeds else 42,
@@ -118,7 +124,8 @@ def main(argv: list[str] | None = None) -> int:
         f"[MOX-RL boot] env={cfg.env_name} obs_dim={obs_dim_est} gens={args.generations} start={eng.start_gen} "
         f"envs={cfg.num_envs} rollout={cfg.rollout_len} updates={cfg.num_updates} "
         f"hidden={cfg.hidden_dim}({'sep' if cfg.separate_trunks else 'shared'}) "
-        f"seeds={train_seeds} steps/seed={steps_per_seed:,} axes={axes} shaping_coef={cfg.shaping_coef}"
+        f"seeds={train_seeds} steps/seed={steps_per_seed:,} axes={axes} "
+        f"shaping_coef={cfg.shaping_coef}({cfg.shaping_anneal}) rnd_coef={cfg.rnd_coef}"
     )
     for g in range(eng.start_gen, int(args.generations) + 1):
         gen_box["g"] = g
@@ -128,11 +135,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[MOX-RL g{g:02d}] {rec.axis:9s} status={rec.status:7s} prom=False ${rec.cost_usd:.4f} | {rec.notes}")
             continue
         n_ach = len(r.achievement_rates)
+        rnd_s = f" rnd={r.mean_rnd_bonus:.3f}" if cfg.rnd_coef > 0.0 else ""
         print(
             f"[MOX-RL g{g:02d}] {rec.axis:9s} prom={str(rec.promoted):5s} "
             f"ach={r.mean_achievements:.2f}±{r.ach_se:.2f}/{n_ach}(max={r.max_achievements}) "
             f"ret={r.mean_return:+.2f} surv={r.survival_rate:.0%} len={r.mean_length:.0f} "
-            f"ent={r.last_entropy:.2f} vf={r.last_vf_loss:.3f} shap={r.mean_shaping_abs:.3f}|{r.shaping_clip_frac:.0%} "
+            f"ent={r.last_entropy:.2f} vf={r.last_vf_loss:.3f} shap={r.mean_shaping_abs:.3f}|{r.shaping_clip_frac:.0%}{rnd_s} "
             f"sps={r.steps_per_sec:,.0f} {r.elapsed_secs:.1f}s ${rec.cost_usd:.4f} | top=[{r.top_achievements_str()}]"
         )
     return 0

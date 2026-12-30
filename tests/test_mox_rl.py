@@ -72,6 +72,9 @@ def test_ppo_and_rl_engine_smoke_and_resume(tmp_path: Path) -> None:
         num_minibatches=2,
         hidden_dim=32,
         separate_trunks=True,
+        shaping_anneal="cosine",
+        rnd_coef=0.05,
+        rnd_dim=16,
         eval_envs=4,
         eval_max_steps=15,
         seed=0,
@@ -80,6 +83,7 @@ def test_ppo_and_rl_engine_smoke_and_resume(tmp_path: Path) -> None:
     assert isinstance(res, PPOResult)
     assert res.total_env_steps == 128
     assert res.steps_per_sec > 0.0
+    assert res.mean_rnd_bonus >= 0.0
     assert len(res.achievement_rates) == 22
     _u, _p, zero = res.achievement_breakdown()
     assert len(zero) > 0
@@ -111,6 +115,10 @@ def test_ppo_and_rl_engine_smoke_and_resume(tmp_path: Path) -> None:
     assert "Zero / Stuck (0%)" in seen_prompts[0]
     assert "Attempt History" in seen_prompts[0]
     assert f"shaping_coef={cfg.shaping_coef}" in seen_prompts[0]
+
+    # G2 prompt includes Last Attempt Per-Achievement Diff
+    r2_diff_prompt_check = eng._last_diff_md()
+    assert "Last Attempt Per-Achievement Diff" in r2_diff_prompt_check
 
     # Aborted LLM call records explicit status='aborted' with result=None (never clones incumbent)
     def _abort_llm(sys_p: str, usr_p: str, role: str) -> str:
