@@ -318,6 +318,15 @@ def build_diagnostic_packet(
     if untouched:
         lines.append(f"- Untouched verbs (0% used, diagnostic only): {', '.join(untouched)}")
 
+    horizons = sum(1 for e in episodes if e.terminal_reason == "horizon")
+    if len(episodes) >= 4 and (horizons / n) >= 0.20 and mean_d < 2.5:
+        lines.append(
+            f"\n> **Horizon-wandering alert:** {horizons}/{len(episodes)} ({horizons / n:.0%}) episodes hit the step limit alive "
+            f"at mean depth={mean_d:.2f} (SEARCH={used_verbs.get('SEARCH', 0)}, "
+            f"OPEN={used_verbs.get('OPEN', 0)}, KICK={used_verbs.get('KICK', 0)}, "
+            f"DOWN={used_verbs.get('DOWN', 0)}) — inspect why exploration isn't uncovering/reaching stairs."
+        )
+
     # 5. Selected diverse snapshots for counterfactual REPL
     picked = select_diverse_snapshots(snapshots, limit=max_snaps)
     if picked:

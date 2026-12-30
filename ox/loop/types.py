@@ -44,14 +44,14 @@ class OxConfig:
     db_path: str = "data/ox.duckdb"
     role: str = "val-hum-law-fem"
     workers: int = 6
-    max_steps: int = 10_000
+    max_steps: int = 6_000
     dev_max_steps: int = 3_000
     dev_seeds_n: int = 24
     gate_mode: str = "llm"  # "llm" = model decides from raw metrics (no auto gate); "strict" = statistical gate
-    judge_n: int = 64
+    judge_n: int = 48
     screen_n: int = 32
     confirm_n: int = 192
-    bench_seeds_n: int = 128
+    bench_seeds_n: int = 64
     alpha: float = 0.10
     fan_out: int = 2
     architect_turns: int = 2
@@ -59,8 +59,8 @@ class OxConfig:
     rebuild_turns: int = 16
     rebuild_patience: int = 4
     rebuild_margin: float = 0.15
-    tune_evals: int = 12
-    tune_interval: int = 6
+    tune_evals: int = 8
+    tune_interval: int = 8
     tune_min_depth: float = 1.25
     distill_interval: int = 6
     distill_sloc_trigger: int = 850

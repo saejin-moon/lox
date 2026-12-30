@@ -186,6 +186,10 @@ class ObjectObs:
     is_corpse: bool
     corpse_monster: MonsterMeta | None = None
 
+    @property
+    def is_food(self) -> bool:
+        return self.oclass_name == "food"
+
 
 @dataclass(frozen=True)
 class InvItem:

@@ -176,10 +176,18 @@ def _run_episode_worker(
 class EvalPool:
     """Reusable process pool for deterministic parallel NLE evaluations."""
 
-    def __init__(self, *, workers: int = 4, role: str = "val-hum-law-fem", max_steps: int = 10_000) -> None:
+    def __init__(
+        self,
+        *,
+        workers: int = 4,
+        role: str = "val-hum-law-fem",
+        max_steps: int = 6_000,
+        batch_timeout_secs: float = 240.0,
+    ) -> None:
         self.workers = max(1, int(workers))
         self.role = role
         self.max_steps = int(max_steps)
+        self.batch_timeout_secs = float(batch_timeout_secs)
         self._pool: MPPool | None = None
 
     def _ensure_pool(self) -> MPPool | None:
@@ -218,17 +226,31 @@ class EvalPool:
             for s in seeds
         ]
         pool = self._ensure_pool()
-        raw_out = (
-            [_run_episode_worker(t) for t in tasks]
-            if pool is None
-            else pool.map(_run_episode_worker, tasks, chunksize=1)
-        )
+        if pool is None:
+            raw_out = [_run_episode_worker(t) for t in tasks]
+        else:
+            timeout_s = max(30.0, self.batch_timeout_secs) if self.batch_timeout_secs > 0 else None
+            try:
+                raw_out = pool.map_async(_run_episode_worker, tasks, chunksize=1).get(timeout=timeout_s)
+            except mp.TimeoutError as exc:
+                self._terminate_pool()
+                raise TimeoutError(
+                    f"EvalPool timed out after {timeout_s:.0f}s on cohort={cohort_id} (n={len(tasks)}, max_steps={ms})."
+                ) from exc
         eps: list[EpisodeRecord] = []
         snaps: list[SnapshotRecord] = []
         for ep, s_list in raw_out:
             eps.append(ep)
             snaps.extend(s_list)
         return eps, snaps
+
+    def _terminate_pool(self) -> None:
+        if self._pool is not None:
+            try:
+                self._pool.terminate()
+                self._pool.join()
+            finally:
+                self._pool = None
 
     def close(self) -> None:
         if self._pool is not None:

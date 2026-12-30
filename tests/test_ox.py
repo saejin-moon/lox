@@ -1422,3 +1422,61 @@ def test_v4_five_layer_safeguards(tmp_path: Path) -> None:
         assert all(not m.is_pet for m in adj_hostile)
     finally:
         env.close()
+
+    # 8. ObjectObs.is_food parity with InvItem.is_food
+    from ox.env import ObjectObs
+
+    assert ObjectObs(0, 0, "%", 0, "food ration", "food", False).is_food is True
+    assert ObjectObs(0, 0, ")", 0, "dagger", "weapon", False).is_food is False
+
+    # 9. Diagnoser emits Horizon-wandering alert when >=20% hit horizon at mean_depth < 2.5
+    hz_eps = [
+        EpisodeRecord(
+            run_id=f"hz{i}",
+            policy_hash="h",
+            seed=i,
+            depth=1.0,
+            score=100.0,
+            xp_level=2,
+            dungeons_seen=1,
+            steps=6000,
+            turns=4000,
+            terminal_reason="horizon",
+            action_hist={"E": 5000, "DOWN": 1},
+        )
+        for i in range(4)
+    ]
+    hz_pkt = build_diagnostic_packet(hz_eps, [])
+    assert "Horizon-wandering alert:" in hz_pkt.markdown
+    assert "SEARCH=0" in hz_pkt.markdown and "KICK=0" in hz_pkt.markdown
+
+    # 10. _consume_sse_stream wall-clock reasoning timeout aborts even with tiny reasoning_chars
+    import httpx
+    import pytest
+
+    from ox.llm import _consume_sse_stream
+
+    class _SlowResp:
+        def iter_lines(self) -> Any:
+            import time
+
+            yield 'data: {"choices":[{"delta":{"reasoning":"tiny"}}]}'
+            time.sleep(0.05)
+            yield 'data: {"choices":[{"delta":{"reasoning":"still tiny"}}]}'
+            yield "data: [DONE]"
+
+    with pytest.raises(ReasoningOverflowError, match="timeout"):
+        _consume_sse_stream(
+            _SlowResp(),  # type: ignore[arg-type]
+            rmax=32768,
+            usage=None,
+            role="impl_b1",
+            reasoning_timeout_secs=0.01,
+        )
+
+    _ = httpx
+    # 11. EvalPool defaults match faster CPU budget & _terminate_pool resets cleanly
+    ep_pool = EvalPool(workers=1)
+    assert ep_pool.max_steps == 6_000 and ep_pool.batch_timeout_secs == 240.0
+    ep_pool._terminate_pool()
+    ep_pool.close()

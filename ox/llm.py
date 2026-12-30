@@ -239,9 +239,11 @@ def _consume_sse_stream(
     usage: UsageStats | None,
     role: str,
     on_abort: Any = None,
+    reasoning_timeout_secs: float = 120.0,
 ) -> dict[str, Any]:
-    """Reads an OpenAI/OpenRouter SSE stream and aborts on rmax overflow or CoT repetition loops."""
+    """Reads an OpenAI/OpenRouter SSE stream and aborts on rmax overflow, repetition loops, or timeout."""
     char_limit = max(1, int(rmax)) * 4
+    stream_start = time.monotonic()
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     reasoning_details: list[Any] = []
@@ -320,6 +322,19 @@ def _consume_sse_stream(
                         slot["function"]["arguments"] += str(fn_d["arguments"])
 
         has_visible = bool("".join(content_parts).strip() or tool_calls_by_idx)
+        if not has_visible and reasoning_timeout_secs > 0 and (time.monotonic() - stream_start) > reasoning_timeout_secs:
+            est_tok = max(1, reasoning_chars // 4)
+            if usage is not None:
+                usage.add(role, prompt=0, cached=0, completion=est_tok, reasoning=est_tok, cost=0.0)
+            if callable(on_abort):
+                on_abort(
+                    reasoning_text="".join(reasoning_parts),
+                    content_text="".join(content_parts),
+                    est_tokens=est_tok,
+                )
+            raise ReasoningOverflowError(
+                f"Aborted stream: no visible output after {time.monotonic() - stream_start:.1f}s (timeout {reasoning_timeout_secs:.0f}s)."
+            )
         if not has_visible and reasoning_chars >= next_rep_check:
             next_rep_check = reasoning_chars + 400
             rep = _has_repetition_loop("".join(reasoning_parts[-80:]))
