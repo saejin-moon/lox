@@ -9,6 +9,7 @@ from mox.rl.ppo import (
     default_loss_fn,
     default_shaping_fn,
     train_ppo,
+    train_ppo_multi,
 )
 from mox.rl.spec import (
     DEFAULT_ADVANTAGE_CODE,
@@ -31,6 +32,7 @@ __all__ = [
     "default_loss_fn",
     "default_shaping_fn",
     "train_ppo",
+    "train_ppo_multi",
     "verify_advantage_code",
     "verify_loss_code",
     "verify_shaping_code",

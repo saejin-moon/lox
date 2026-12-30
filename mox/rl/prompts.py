@@ -8,14 +8,18 @@ Write ONE clean, pure-JAX function:
 ```python
 import jax.numpy as jnp
 
-def compute_shaping_reward(obs, next_obs, reward, done):
-    \"\"\"obs, next_obs: (B, obs_dim) float32; reward, done: (B,) float32 -> returns (B,) float32 bonus.\"\"\"
+def compute_shaping_reward(obs, next_obs, reward, done, gamma):
+    \"\"\"obs, next_obs: (B, obs_dim) float32; reward, done: (B,) float32; gamma: float -> returns (B,) float32 bonus.\"\"\"
     ...
 ```
 Rules:
-- Your bonus is scaled by `shaping_coef` and clipped to `[-5, 5]`. **Evaluation uses strictly unmodified raw env return & raw achievements on unseen seeds** — reward hacking fails!
-- Prefer smooth potential differences `Phi(next_obs) - Phi(obs)` grounded in the obs schema & locked achievement gaps.
-- Output ONLY a single fenced ```python ... ``` block. Allowed imports: `jax`, `jax.numpy`, `math`, `numpy`.
+- Your output is applied as `shaped_reward = reward + shaping_coef * clip(bonus, -5.0, 5.0) * (1.0 - done)`.
+- **Pay attention to scale!** Inventory/intrinsic obs entries are often divided by `10.0`, so a `+1` item delta is `+0.1` in `obs`. If `shaping_coef=0.25`, a weight of `0.5` only gives `0.0125` per item vs `+1.0` env reward (nearly invisible). Size your weights deliberately using the `shaping_coef` shown in the prompt.
+- Prefer smooth potential-based shaping `gamma * Phi(next_obs) - Phi(obs)` (zero-centered when `obs == next_obs`!). The trainer masks `done == 1.0` transitions.
+- **Evaluation uses strictly unmodified raw env return & raw achievements on unseen seeds** — reward hacking or farming loops fails!
+- Study the **Partial** and **Zero (0%)** achievements and **Attempt History** — do NOT repeat already-failed ideas.
+- Never call `numpy` on traced JAX arrays inside the function.
+- Output ONLY a single fenced ```python ... ``` block. Allowed imports: `jax`, `jax.numpy`, `math`, `numpy`, `functools`.
 """
 
 ADVANTAGE_PROMPT = """\
@@ -29,9 +33,11 @@ def compute_advantages(rewards, values, last_value, dones, gamma, gae_lambda):
     \"\"\"All rollout arrays have shape (T, B); last_value has shape (B,). Returns (advantages, returns) both (T, B).\"\"\"
     ...
 ```
-Ideas you may explore (pure algorithmic novelty, zero game rules):
-- Multi-scale GAE blending, Huber/asymmetric TD errors, value-bootstrap clipping, adaptive lambda/discount on high-magnitude rewards, variance-stabilized returns.
-- Output ONLY a single fenced ```python ... ``` block. Allowed imports: `jax`, `jax.numpy`, `math`, `numpy`.
+Rules:
+- Pure algorithmic novelty (zero game rules). Study the **Attempt History**, `survival_rate`, `last_vf_loss`, and `last_entropy` before editing.
+- Ideas you may explore: multi-scale GAE blending, Huber/asymmetric TD errors, value-bootstrap clipping, adaptive lambda on high-magnitude rewards, variance-stabilized returns, truncated importance / V-trace style corrections.
+- Never call `numpy` on traced JAX arrays inside the function. Ensure finite outputs on `dones == 1.0` and large rewards.
+- Output ONLY a single fenced ```python ... ``` block. Allowed imports: `jax`, `jax.numpy`, `math`, `numpy`, `functools`.
 """
 
 LOSS_PROMPT = """\
@@ -44,7 +50,9 @@ def compute_policy_loss(log_probs, old_log_probs, advantages, entropy, values, r
     \"\"\"All 1D arrays of shape (MB,). Returns (scalar_loss, {'pg_loss': ..., 'vf_loss': ..., 'entropy': ...}).\"\"\"
     ...
 ```
-Ideas you may explore (pure algorithmic novelty, zero game rules):
-- Asymmetric clipping, soft trust-region/KL penalties, SPO/V-MPO style weighting, Huber value loss, quantile/clipped value loss, adaptive entropy regularization.
-- Output ONLY a single fenced ```python ... ``` block. Allowed imports: `jax`, `jax.numpy`, `math`, `numpy`.
+Rules:
+- Pure algorithmic novelty (zero game rules). Study the **Attempt History**, `last_pg_loss`, `last_vf_loss`, and `last_entropy` before editing.
+- Ideas you may explore: asymmetric clipping, soft trust-region/KL penalties, SPO/V-MPO style weighting, Huber or clipped value loss, adaptive entropy regularization.
+- Gradients w.r.t. `log_probs` and `values` MUST be finite everywhere (guard `sqrt`/`log`/denominators with `1e-8`).
+- Output ONLY a single fenced ```python ... ``` block. Allowed imports: `jax`, `jax.numpy`, `math`, `numpy`, `functools`.
 """

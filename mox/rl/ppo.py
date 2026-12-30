@@ -12,16 +12,18 @@ from typing import Any, Callable
 
 import numpy as np
 
-ShapingFn = Callable[[Any, Any, Any, Any], Any]
+ShapingFn = Callable[[Any, Any, Any, Any, float], Any]
 AdvantageFn = Callable[[Any, Any, Any, Any, float, float], tuple[Any, Any]]
 LossFn = Callable[[Any, Any, Any, Any, Any, Any, float, float, float], tuple[Any, dict[str, Any]]]
 
+_SHAPING_CLIP = 5.0
 
-def default_shaping_fn(obs: Any, next_obs: Any, reward: Any, done: Any) -> Any:
+
+def default_shaping_fn(obs: Any, next_obs: Any, reward: Any, done: Any, gamma: float) -> Any:
     """Default zero shaping (pure unmodified environment reward)."""
     import jax.numpy as jnp
 
-    _ = (obs, next_obs, done)
+    _ = (obs, next_obs, done, gamma)
     return jnp.zeros_like(reward, dtype=jnp.float32)
 
 
@@ -84,22 +86,24 @@ def default_loss_fn(
 @dataclass(frozen=True)
 class PPOConfig:
     env_name: str = "Craftax-Classic-Symbolic-v1"
-    num_envs: int = 256
+    num_envs: int = 1024
     rollout_len: int = 64
-    num_updates: int = 60
+    num_updates: int = 160
     update_epochs: int = 4
-    num_minibatches: int = 4
-    hidden_dim: int = 256
-    lr: float = 2.5e-4
+    num_minibatches: int = 8
+    hidden_dim: int = 512
+    separate_trunks: bool = True
+    activation: str = "tanh"
+    lr: float = 2e-4
     gamma: float = 0.99
     gae_lambda: float = 0.95
     clip_eps: float = 0.2
     vf_coef: float = 0.5
     ent_coef: float = 0.01
     max_grad_norm: float = 0.5
-    shaping_coef: float = 0.10
-    eval_envs: int = 128
-    eval_max_steps: int = 1000
+    shaping_coef: float = 0.25
+    eval_envs: int = 256
+    eval_max_steps: int = 2000
     seed: int = 42
 
 
@@ -118,40 +122,120 @@ class PPOResult:
     last_vf_loss: float
     last_entropy: float
     achievement_rates: dict[str, float] = field(default_factory=dict)
+    mean_shaping_abs: float = 0.0
+    shaping_clip_frac: float = 0.0
+    ach_se: float = 0.0
+    ret_se: float = 0.0
+    n_seeds: int = 1
 
     def top_achievements_str(self, *, top_k: int = 8) -> str:
         nz = [(k, v) for k, v in self.achievement_rates.items() if v > 0.0]
         nz.sort(key=lambda kv: -kv[1])
         return ", ".join(f"{k}:{v:.0%}" for k, v in nz[:top_k]) or "(none)"
 
+    def achievement_breakdown(self) -> tuple[list[tuple[str, float]], list[tuple[str, float]], list[str]]:
+        """Returns `(unlocked>=80%, partial 0<r<80%, zero==0%)` sorted descending by rate."""
+        unlocked: list[tuple[str, float]] = []
+        partial: list[tuple[str, float]] = []
+        zero: list[str] = []
+        for k, v in sorted(self.achievement_rates.items(), key=lambda kv: (-kv[1], kv[0])):
+            if v >= 0.80:
+                unlocked.append((k, v))
+            elif v > 0.0:
+                partial.append((k, v))
+            else:
+                zero.append(k)
+        return unlocked, partial, zero
 
-def _init_ac_params(jax: Any, jnp: Any, key: Any, obs_dim: int, act_dim: int, hidden: int) -> dict[str, Any]:
-    keys = jax.random.split(key, 6)
 
-    def _ortho(k: Any, shape: tuple[int, int], scale: float) -> Any:
-        mat = jax.random.normal(k, shape, dtype=jnp.float32)
-        if shape[0] >= shape[1]:
-            q, _ = jnp.linalg.qr(mat)
-            return q * scale
-        q, _ = jnp.linalg.qr(mat.T)
-        return q.T * scale
+def _load_achievement_names(env_name: str, ach_dim: int) -> list[str]:
+    if "Classic" in env_name:
+        from craftax.craftax_classic.constants import Achievement as _CAch
 
+        return [str(a.name) for a in _CAch]
+    try:
+        from craftax.craftax.constants import Achievement as _FAch
+
+        return [str(a.name) for a in _FAch]
+    except Exception:
+        return [f"ACH_{i}" for i in range(int(ach_dim))]
+
+
+def _ortho(jax: Any, jnp: Any, key: Any, shape: tuple[int, int], scale: float) -> Any:
+    mat = jax.random.normal(key, shape, dtype=jnp.float32)
+    if shape[0] >= shape[1]:
+        q, _ = jnp.linalg.qr(mat)
+        return q * scale
+    q, _ = jnp.linalg.qr(mat.T)
+    return q.T * scale
+
+
+def _init_ac_params(
+    jax: Any,
+    jnp: Any,
+    key: Any,
+    obs_dim: int,
+    act_dim: int,
+    hidden: int,
+    separate_trunks: bool,
+) -> dict[str, Any]:
     s_h = float(np.sqrt(2.0))
+    if separate_trunks:
+        keys = jax.random.split(key, 6)
+        return {
+            "pi_w1": _ortho(jax, jnp, keys[0], (obs_dim, hidden), s_h),
+            "pi_b1": jnp.zeros((hidden,), dtype=jnp.float32),
+            "pi_w2": _ortho(jax, jnp, keys[1], (hidden, hidden), s_h),
+            "pi_b2": jnp.zeros((hidden,), dtype=jnp.float32),
+            "pi_w": _ortho(jax, jnp, keys[2], (hidden, act_dim), 0.01),
+            "pi_b": jnp.zeros((act_dim,), dtype=jnp.float32),
+            "v_w1": _ortho(jax, jnp, keys[3], (obs_dim, hidden), s_h),
+            "v_b1": jnp.zeros((hidden,), dtype=jnp.float32),
+            "v_w2": _ortho(jax, jnp, keys[4], (hidden, hidden), s_h),
+            "v_b2": jnp.zeros((hidden,), dtype=jnp.float32),
+            "v_w": _ortho(jax, jnp, keys[5], (hidden, 1), 1.0),
+            "v_b": jnp.zeros((1,), dtype=jnp.float32),
+        }
+    keys = jax.random.split(key, 4)
     return {
-        "w1": _ortho(keys[0], (obs_dim, hidden), s_h),
+        "w1": _ortho(jax, jnp, keys[0], (obs_dim, hidden), s_h),
         "b1": jnp.zeros((hidden,), dtype=jnp.float32),
-        "w2": _ortho(keys[1], (hidden, hidden), s_h),
+        "w2": _ortho(jax, jnp, keys[1], (hidden, hidden), s_h),
         "b2": jnp.zeros((hidden,), dtype=jnp.float32),
-        "pi_w": _ortho(keys[2], (hidden, act_dim), 0.01),
+        "pi_w": _ortho(jax, jnp, keys[2], (hidden, act_dim), 0.01),
         "pi_b": jnp.zeros((act_dim,), dtype=jnp.float32),
-        "v_w": _ortho(keys[3], (hidden, 1), 1.0),
+        "v_w": _ortho(jax, jnp, keys[3], (hidden, 1), 1.0),
         "v_b": jnp.zeros((1,), dtype=jnp.float32),
     }
 
 
-def _ac_forward(jnp: Any, params: dict[str, Any], x: Any) -> tuple[Any, Any]:
-    h = jnp.tanh(x @ params["w1"] + params["b1"])
-    h = jnp.tanh(h @ params["w2"] + params["b2"])
+def _apply_act(jax: Any, jnp: Any, x: Any, activation: str) -> Any:
+    if activation == "relu":
+        return jax.nn.relu(x)
+    if activation == "silu":
+        return jax.nn.silu(x)
+    return jnp.tanh(x)
+
+
+def _ac_forward(
+    jax: Any,
+    jnp: Any,
+    params: dict[str, Any],
+    x: Any,
+    *,
+    separate_trunks: bool,
+    activation: str,
+) -> tuple[Any, Any]:
+    if separate_trunks:
+        hp = _apply_act(jax, jnp, x @ params["pi_w1"] + params["pi_b1"], activation)
+        hp = _apply_act(jax, jnp, hp @ params["pi_w2"] + params["pi_b2"], activation)
+        hv = _apply_act(jax, jnp, x @ params["v_w1"] + params["v_b1"], activation)
+        hv = _apply_act(jax, jnp, hv @ params["v_w2"] + params["v_b2"], activation)
+        logits = hp @ params["pi_w"] + params["pi_b"]
+        value = (hv @ params["v_w"] + params["v_b"]).squeeze(-1)
+        return logits, value
+    h = _apply_act(jax, jnp, x @ params["w1"] + params["b1"], activation)
+    h = _apply_act(jax, jnp, h @ params["w2"] + params["b2"], activation)
     logits = h @ params["pi_w"] + params["pi_b"]
     value = (h @ params["v_w"] + params["v_b"]).squeeze(-1)
     return logits, value
@@ -172,7 +256,8 @@ def train_ppo(
     advantage_fn: AdvantageFn | None = None,
     loss_fn: LossFn | None = None,
     eval_seed: int = 999_001,
-) -> PPOResult:
+    return_params: bool = False,
+) -> PPOResult | tuple[PPOResult, dict[str, np.ndarray]]:
     """Runs fully fused JAX GPU PPO and evaluates on strictly unmodified unseen-seed episodes."""
     import jax
     import jax.numpy as jnp
@@ -192,13 +277,22 @@ def train_ppo(
     obs_shape = env.observation_space(env_params).shape
     obs_dim = int(np.prod(obs_shape))
     act_dim = int(env.action_space(env_params).n)
+    max_ts = int(getattr(env_params, "max_timesteps", 1000))
+    eval_steps = max_ts if int(cfg.eval_max_steps) <= 0 else min(int(cfg.eval_max_steps), max_ts)
+
+    sep = bool(cfg.separate_trunks)
+    act_name = str(cfg.activation).strip().lower() or "tanh"
 
     rng = jax.random.PRNGKey(int(cfg.seed))
     rng, k_init, k_reset = jax.random.split(rng, 3)
-    params = _init_ac_params(jax, jnp, k_init, obs_dim, act_dim, int(cfg.hidden_dim))
+    params = _init_ac_params(jax, jnp, k_init, obs_dim, act_dim, int(cfg.hidden_dim), sep)
 
     total_opt_steps = int(cfg.num_updates) * int(cfg.update_epochs) * int(cfg.num_minibatches)
-    lr_sched = optax.linear_schedule(init_value=float(cfg.lr), end_value=float(cfg.lr) * 0.1, transition_steps=max(1, total_opt_steps))
+    lr_sched = optax.linear_schedule(
+        init_value=float(cfg.lr),
+        end_value=float(cfg.lr) * 0.1,
+        transition_steps=max(1, total_opt_steps),
+    )
     tx = optax.chain(optax.clip_by_global_norm(float(cfg.max_grad_norm)), optax.adam(lr_sched, eps=1e-5))
     opt_state = tx.init(params)
 
@@ -215,30 +309,44 @@ def train_ppo(
     n_mb = max(1, min(int(cfg.num_minibatches), batch_size))
     mb_size = batch_size // n_mb
 
+    ach_dim = int(st0.achievements.shape[-1])
+    ach_names = _load_achievement_names(cfg.env_name, ach_dim)
+    info_ach_keys = [f"Achievements/{n.lower()}" for n in ach_names]
+
+    def _fwd(pp: Any, x: Any) -> tuple[Any, Any]:
+        return _ac_forward(jax, jnp, pp, x, separate_trunks=sep, activation=act_name)
+
     def _update_step(carry: Any, _unused: Any) -> Any:
         cur_params, cur_opt, cur_obs, cur_st, cur_rng = carry
 
         def _env_step(step_carry: Any, _t: Any) -> Any:
             p, o, st, r_key = step_carry
             r_key, k_act, k_env = jax.random.split(r_key, 3)
-            logits, val = _ac_forward(jnp, p, o)
+            logits, val = _fwd(p, o)
             act = jax.random.categorical(k_act, logits, axis=-1).astype(jnp.int32)
             lp, _ = _categorical_logprob_entropy(jax, jnp, logits, act)
-            nxt_o, nxt_st, rew, done, _info = v_step(jax.random.split(k_env, int(cfg.num_envs)), st, act, env_params)
+            nxt_o, nxt_st, rew, done, info = v_step(jax.random.split(k_env, int(cfg.num_envs)), st, act, env_params)
             nxt_o_f = nxt_o.reshape(int(cfg.num_envs), obs_dim).astype(jnp.float32)
             done_f = done.astype(jnp.float32)
+            # Distinguish true death (discount=0) vs timeout truncation (discount=1) when available
+            if isinstance(info, dict) and "discount" in info:
+                term_f = (1.0 - info["discount"].astype(jnp.float32)) * done_f
+            else:
+                term_f = done_f
             rew_f = rew.astype(jnp.float32)
-            bonus = jnp.nan_to_num(s_fn(o, nxt_o_f, rew_f, done_f), nan=0.0, posinf=0.0, neginf=0.0)
-            bonus = jnp.clip(bonus, -5.0, 5.0) * (1.0 - done_f)
-            shaped_r = rew_f + shaping_coef * bonus
-            return (p, nxt_o_f, nxt_st, r_key), (o, act, lp, val, shaped_r, done_f)
+            raw_bonus = jnp.nan_to_num(s_fn(o, nxt_o_f, rew_f, done_f, gamma), nan=0.0, posinf=0.0, neginf=0.0)
+            clipped_bonus = jnp.clip(raw_bonus, -_SHAPING_CLIP, _SHAPING_CLIP) * (1.0 - done_f)
+            shaped_r = rew_f + shaping_coef * clipped_bonus
+            shap_abs = jnp.mean(jnp.abs(clipped_bonus)) * shaping_coef
+            clip_frac = jnp.mean((jnp.abs(raw_bonus) >= _SHAPING_CLIP).astype(jnp.float32) * (1.0 - done_f))
+            return (p, nxt_o_f, nxt_st, r_key), (o, act, lp, val, shaped_r, term_f, shap_abs, clip_frac)
 
         (_, last_obs, last_st, cur_rng), traj = jax.lax.scan(
             _env_step, (cur_params, cur_obs, cur_st, cur_rng), None, int(cfg.rollout_len)
         )
-        obs_b, act_b, old_lp_b, val_b, rew_b, done_b = traj
-        _, last_val = _ac_forward(jnp, cur_params, last_obs)
-        adv_b, ret_b = a_fn(rew_b, val_b, last_val, done_b, gamma, gae_lambda)
+        obs_b, act_b, old_lp_b, val_b, rew_b, term_b, shap_abs_b, clip_frac_b = traj
+        _, last_val = _fwd(cur_params, last_obs)
+        adv_b, ret_b = a_fn(rew_b, val_b, last_val, term_b, gamma, gae_lambda)
         adv_b = jnp.nan_to_num(adv_b, nan=0.0, posinf=0.0, neginf=0.0)
         ret_b = jnp.nan_to_num(ret_b, nan=0.0, posinf=0.0, neginf=0.0)
 
@@ -262,7 +370,7 @@ def train_ppo(
                 mret = flat_ret[idx]
 
                 def _loss_wrap(pp: Any) -> Any:
-                    lg, v = _ac_forward(jnp, pp, mo)
+                    lg, v = _fwd(pp, mo)
                     lp, ent = _categorical_logprob_entropy(jax, jnp, lg, ma)
                     return l_fn(lp, mlp_old, madv, ent, v, mret, clip_eps, vf_coef, ent_coef)
 
@@ -277,7 +385,10 @@ def train_ppo(
         (new_params, new_opt, cur_rng), ep_met = jax.lax.scan(
             _epoch, (cur_params, cur_opt, cur_rng), None, int(cfg.update_epochs)
         )
-        return (new_params, new_opt, last_obs, last_st, cur_rng), {k: jnp.mean(v) for k, v in ep_met.items()}
+        out_met = {k: jnp.mean(v) for k, v in ep_met.items()}
+        out_met["shap_abs"] = jnp.mean(shap_abs_b)
+        out_met["clip_frac"] = jnp.mean(clip_frac_b)
+        return (new_params, new_opt, last_obs, last_st, cur_rng), out_met
 
     train_scan = jax.jit(lambda p, os_, o, st, rk: jax.lax.scan(_update_step, (p, os_, o, st, rk), None, int(cfg.num_updates)))
     (trained_params, _, _, _, _), all_met = train_scan(params, opt_state, obs0, st0, rng)
@@ -286,9 +397,6 @@ def train_ppo(
     total_steps = int(cfg.num_envs) * int(cfg.rollout_len) * int(cfg.num_updates)
 
     # Strictly unmodified unseen-seed evaluation (never uses shaping_fn!)
-    ach_keys = [k for k in sorted(env.reset(jax.random.PRNGKey(0), env_params)[1].achievements.shape[0] * [""])]
-    _ = ach_keys
-
     def _eval_unseen(ev_params: Any) -> tuple[Any, Any, Any, Any, Any]:
         e_n = int(cfg.eval_envs)
         ek = jax.random.PRNGKey(int(eval_seed))
@@ -298,19 +406,22 @@ def train_ppo(
         active = jnp.ones((e_n,), dtype=bool)
         ep_ret = jnp.zeros((e_n,), dtype=jnp.float32)
         ep_len = jnp.zeros((e_n,), dtype=jnp.int32)
-        ach_dim = int(est.achievements.shape[-1])
         ep_ach = jnp.zeros((e_n, ach_dim), dtype=jnp.float32)
 
         def _ev_body(carry: Any, _t: Any) -> Any:
             o, st, act_m, ret, elen, ach, rk = carry
             rk, k_a, k_e = jax.random.split(rk, 3)
-            logits, _ = _ac_forward(jnp, ev_params, o)
+            logits, _ = _fwd(ev_params, o)
             a = jax.random.categorical(k_a, logits, axis=-1).astype(jnp.int32)
-            no, nst, r, d, _info = v_step(jax.random.split(k_e, e_n), st, a, env_params)
+            no, nst, r, d, info = v_step(jax.random.split(k_e, e_n), st, a, env_params)
             no_f = no.reshape(e_n, obs_dim).astype(jnp.float32)
-            # Capture achievements just before auto-reset wipes them using st (pre-step!) + nst (non-done)
             pre_a = st.achievements.astype(jnp.float32)
-            live_a = jnp.where(d[:, None], pre_a, nst.achievements.astype(jnp.float32))
+            if isinstance(info, dict) and all(k in info for k in info_ach_keys):
+                info_a = jnp.stack([info[k].astype(jnp.float32) for k in info_ach_keys], axis=-1) / 100.0
+                term_a = jnp.maximum(pre_a, info_a)
+            else:
+                term_a = pre_a
+            live_a = jnp.where(d[:, None], term_a, nst.achievements.astype(jnp.float32))
             ach2 = jnp.where(act_m[:, None], jnp.maximum(ach, live_a), ach)
             ret2 = ret + jnp.where(act_m, r.astype(jnp.float32), 0.0)
             elen2 = elen + act_m.astype(jnp.int32)
@@ -318,7 +429,7 @@ def train_ppo(
             return (no_f, nst, act_m2, ret2, elen2, ach2, rk), None
 
         (_, _, act_end, ret_end, len_end, ach_end, _), _ = jax.lax.scan(
-            _ev_body, (eo, est, active, ep_ret, ep_len, ep_ach, ek), None, int(cfg.eval_max_steps)
+            _ev_body, (eo, est, active, ep_ret, ep_len, ep_ach, ek), None, eval_steps
         )
         return ret_end, len_end, act_end, ach_end, jnp.mean(ach_end, axis=0)
 
@@ -329,18 +440,11 @@ def train_ppo(
     ach_np = np.asarray(ev_ach, dtype=np.float32)
     ach_mean_np = np.asarray(ev_ach_mean, dtype=np.float32)
 
-    # Pull canonical achievement names cleanly from constants when available
-    ach_names: list[str]
-    if "Classic" in cfg.env_name:
-        from craftax.craftax_classic.constants import Achievement as _CAch
-
-        ach_names = [str(a.name) for a in _CAch]
-    else:
-        ach_names = [f"ACH_{i}" for i in range(int(ach_mean_np.shape[0]))]
     ach_rates = {ach_names[i]: float(ach_mean_np[i]) for i in range(min(len(ach_names), len(ach_mean_np)))}
     ach_counts = ach_np.sum(axis=-1)
+    n_ev = max(1, len(ret_np))
 
-    return PPOResult(
+    result = PPOResult(
         mean_return=float(ret_np.mean()),
         p90_return=float(np.percentile(ret_np, 90)),
         mean_achievements=float(ach_counts.mean()),
@@ -354,4 +458,102 @@ def train_ppo(
         last_vf_loss=float(np.asarray(all_met["vf_loss"])[-1]),
         last_entropy=float(np.asarray(all_met["entropy"])[-1]),
         achievement_rates=ach_rates,
+        mean_shaping_abs=float(np.asarray(all_met["shap_abs"]).mean()),
+        shaping_clip_frac=float(np.asarray(all_met["clip_frac"]).mean()),
+        ach_se=float(ach_counts.std(ddof=0) / np.sqrt(n_ev)),
+        ret_se=float(ret_np.std(ddof=0) / np.sqrt(n_ev)),
+        n_seeds=1,
     )
+    if return_params:
+        host_params = {k: np.asarray(v) for k, v in trained_params.items()}
+        return result, host_params
+    return result
+
+
+def train_ppo_multi(
+    cfg: PPOConfig,
+    *,
+    seeds: tuple[int, ...],
+    shaping_fn: ShapingFn | None = None,
+    advantage_fn: AdvantageFn | None = None,
+    loss_fn: LossFn | None = None,
+    eval_seed_base: int = 999_001,
+    return_best_params: bool = False,
+) -> tuple[PPOResult, list[PPOResult], dict[str, np.ndarray] | None]:
+    """Runs PPO across multiple training seeds sequentially and aggregates unbiased SE metrics."""
+    if not seeds:
+        seeds = (int(cfg.seed),)
+    per_seed: list[PPOResult] = []
+    best_p: dict[str, np.ndarray] | None = None
+    best_ach = -1.0
+    for i, sd in enumerate(seeds):
+        sub_cfg = PPOConfig(
+            env_name=cfg.env_name,
+            num_envs=cfg.num_envs,
+            rollout_len=cfg.rollout_len,
+            num_updates=cfg.num_updates,
+            update_epochs=cfg.update_epochs,
+            num_minibatches=cfg.num_minibatches,
+            hidden_dim=cfg.hidden_dim,
+            separate_trunks=cfg.separate_trunks,
+            activation=cfg.activation,
+            lr=cfg.lr,
+            gamma=cfg.gamma,
+            gae_lambda=cfg.gae_lambda,
+            clip_eps=cfg.clip_eps,
+            vf_coef=cfg.vf_coef,
+            ent_coef=cfg.ent_coef,
+            max_grad_norm=cfg.max_grad_norm,
+            shaping_coef=cfg.shaping_coef,
+            eval_envs=cfg.eval_envs,
+            eval_max_steps=cfg.eval_max_steps,
+            seed=int(sd),
+        )
+        out = train_ppo(
+            sub_cfg,
+            shaping_fn=shaping_fn,
+            advantage_fn=advantage_fn,
+            loss_fn=loss_fn,
+            eval_seed=int(eval_seed_base) + i * 10_000,
+            return_params=return_best_params,
+        )
+        if return_best_params:
+            assert isinstance(out, tuple)
+            r, p = out
+            if r.mean_achievements > best_ach:
+                best_ach = r.mean_achievements
+                best_p = p
+        else:
+            assert isinstance(out, PPOResult)
+            r = out
+        per_seed.append(r)
+
+    n = len(per_seed)
+    ach_vals = np.array([r.mean_achievements for r in per_seed], dtype=np.float64)
+    ret_vals = np.array([r.mean_return for r in per_seed], dtype=np.float64)
+    all_keys = sorted({k for r in per_seed for k in r.achievement_rates})
+    agg_ach = {k: float(np.mean([r.achievement_rates.get(k, 0.0) for r in per_seed])) for k in all_keys}
+    ach_se = float(ach_vals.std(ddof=1) / np.sqrt(n)) if n > 1 else per_seed[0].ach_se
+    ret_se = float(ret_vals.std(ddof=1) / np.sqrt(n)) if n > 1 else per_seed[0].ret_se
+
+    agg = PPOResult(
+        mean_return=float(ret_vals.mean()),
+        p90_return=float(np.mean([r.p90_return for r in per_seed])),
+        mean_achievements=float(ach_vals.mean()),
+        max_achievements=max(r.max_achievements for r in per_seed),
+        mean_length=float(np.mean([r.mean_length for r in per_seed])),
+        survival_rate=float(np.mean([r.survival_rate for r in per_seed])),
+        total_env_steps=sum(r.total_env_steps for r in per_seed),
+        steps_per_sec=float(np.mean([r.steps_per_sec for r in per_seed])),
+        elapsed_secs=float(sum(r.elapsed_secs for r in per_seed)),
+        last_pg_loss=float(np.mean([r.last_pg_loss for r in per_seed])),
+        last_vf_loss=float(np.mean([r.last_vf_loss for r in per_seed])),
+        last_entropy=float(np.mean([r.last_entropy for r in per_seed])),
+        achievement_rates=agg_ach,
+        mean_shaping_abs=float(np.mean([r.mean_shaping_abs for r in per_seed])),
+        shaping_clip_frac=float(np.mean([r.shaping_clip_frac for r in per_seed])),
+        ach_se=ach_se,
+        ret_se=ret_se,
+        n_seeds=n,
+    )
+    return agg, per_seed, best_p
