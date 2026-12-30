@@ -25,13 +25,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--eval-max-steps", type=int, default=500)
     p.add_argument("--horizon", type=int, default=2)
     p.add_argument("--beam", type=int, default=6)
-    p.add_argument("--experts-per-gen", type=int, default=2)
+    p.add_argument("--experts-per-gen", type=int, default=4)
+    p.add_argument("--macros-per-gen", type=int, default=1)
     p.add_argument("--provider", default="openrouter")
     p.add_argument("--model", default="deepseek/deepseek-v4.1-flash-1214")
     p.add_argument("--base-url", default=None)
     p.add_argument("--api-key", default=None)
+    p.add_argument("--reasoning-effort", default="low")
     p.add_argument("--reasoning-max-tokens", type=int, default=32768)
-    p.add_argument("--max-tokens", type=int, default=24576)
+    p.add_argument("--max-tokens", type=int, default=16384)
     return p.parse_args(argv)
 
 
@@ -48,6 +50,7 @@ def main(argv: list[str] | None = None) -> int:
         planner_horizon=int(args.horizon),
         planner_beam=int(args.beam),
         experts_per_gen=int(args.experts_per_gen),
+        macros_per_gen=int(args.macros_per_gen),
     )
     adapter = CraftaxClassicAdapter(env_name=cfg.env_name)
     library = MoxLibrary(db_path=cfg.db_path)
@@ -59,6 +62,7 @@ def main(argv: list[str] | None = None) -> int:
         base_url=args.base_url,
         api_key=args.api_key,
         max_tokens=int(args.max_tokens),
+        reasoning_effort=str(args.reasoning_effort).strip() or None,
         reasoning_max_tokens=int(args.reasoning_max_tokens),
     )
     caller = llm_cfg.make_caller(usage=usage, call_logger=library.log_llm_call, gen_getter=lambda: gen_box["g"])
@@ -74,7 +78,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"[MOX g{g:02d}] exp={res.n_experts} mac={res.n_macros} "
             f"surp={res.mean_surprise:.3f} ach={res.mean_achievements:.2f}(max={res.max_achievements}) "
-            f"ret={res.mean_return:.2f} {res.elapsed_secs:.1f}s ${res.cost_usd:.4f} | {res.accepted_experts}"
+            f"ret={res.mean_return:.2f} {res.elapsed_secs:.1f}s ${res.cost_usd:.4f} | "
+            f"exp+={res.accepted_experts} mac+={res.accepted_macros}"
         )
     return 0
 

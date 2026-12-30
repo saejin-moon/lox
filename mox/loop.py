@@ -1,10 +1,11 @@
-"""Dual-speed MOX orchestrator: Surprise -> PoE Experts -> Macros/Value -> CausalPlanner Gate."""
+"""Dual-speed MOX orchestrator: Surprise -> Parallel PoE Experts -> Macros/Value -> CausalPlanner Gate."""
 
 from __future__ import annotations
 
 import hashlib
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,6 +27,7 @@ from mox.core import (
 from mox.env.protocol import BatchedEnvAdapter
 from mox.synth import (
     EXPERT_SYSTEM_PROMPT,
+    MACRO_SYSTEM_PROMPT,
     VALUE_SYSTEM_PROMPT,
     LLMAbortError,
     MoxUsage,
@@ -49,11 +51,12 @@ class MoxConfig:
     collect_envs: int = 64
     collect_steps: int = 200
     eval_envs: int = 32
-    eval_max_steps: int = 500
+    eval_max_steps: int = 400
     planner_horizon: int = 2
     planner_beam: int = 6
     curiosity_weight: float = 0.05
-    experts_per_gen: int = 2
+    experts_per_gen: int = 4
+    macros_per_gen: int = 1
     epsilon_explore: float = 0.25
     replay_max: int = 120_000
     grade_limit: int = 2_500
@@ -65,6 +68,7 @@ class MoxGenResult:
     n_experts: int
     n_macros: int
     accepted_experts: list[str]
+    accepted_macros: list[str]
     mean_surprise: float
     mean_return: float
     mean_achievements: float
@@ -75,7 +79,7 @@ class MoxGenResult:
 
 
 class MoxEngine:
-    """Domain-agnostic Causal Triad synthesis engine (Belief/Experts/Macros/Value + Generic Planner)."""
+    """Domain-agnostic Causal Triad synthesis engine (Experts/Macros/Value + Generic Planner)."""
 
     def __init__(
         self,
@@ -102,6 +106,9 @@ class MoxEngine:
         self.last_eval: dict[str, Any] = {}
         self.current_gen: int = 0
         self._field_cooldown: dict[str, int] = {}
+        self._last_views: np.ndarray | None = None
+        self._last_mobs: np.ndarray | None = None
+        self._last_states: np.ndarray | None = None
         self._load_existing()
 
     def _load_existing(self) -> None:
@@ -142,33 +149,38 @@ class MoxEngine:
             curiosity_weight=self.cfg.curiosity_weight,
         )
 
-    def _synthesize_expert(
+    def _draft_expert_candidate(
         self,
         *,
         gen_idx: int,
         cluster_md: str,
         contrast_md: str,
         field_name: str,
-        tr_s: np.ndarray,
-        tr_ns: np.ndarray,
-        tr_a: np.ndarray,
+        existing_for_field: CompiledExpert | None,
+        existing_md: str,
         ho_s: np.ndarray,
         ho_ns: np.ndarray,
         ho_a: np.ndarray,
-    ) -> ExpertReport | None:
+    ) -> tuple[CompiledExpert, ExpertReport] | None:
+        """Synthesizes (or refines in-place) one PoE Expert candidate; thread-safe (no DB writes)."""
         fields = self.adapter.schema.scalar_fields
-        existing_md = (
-            ", ".join(f"`{e.name}`(claims={list(e.claims)}, F1={e.event_f1:.2f})" for e in self.experts.values())
-            or "(none yet)"
-        )
+        refine_block = ""
+        if existing_for_field is not None:
+            refine_block = (
+                f"### Existing Expert Claiming `{field_name}` — REFINE IN PLACE (keep EXPERT_NAME=`{existing_for_field.name}`)\n"
+                f"Current held-out MAE={existing_for_field.heldout_mae:.4f} (baseline={existing_for_field.baseline_mae:.4f}), "
+                f"F1={existing_for_field.event_f1:.2f}\n"
+                f"```python\n{existing_for_field.code}\n```"
+            )
         user_msg = "\n\n".join(
             p
             for p in [
                 self.adapter.schema.to_markdown(),
                 f"Existing PoE Experts: {existing_md}",
+                refine_block,
                 cluster_md,
                 contrast_md,
-                f"Write a single tiny, accurate PoE Expert module claiming `{field_name}` (and any tightly coupled fields seen in the same transitions).",
+                f"Write ONE tiny, accurate PoE Expert covering `{field_name}` (cover ALL relevant actions shown, not just one).",
             ]
             if p
         )
@@ -189,36 +201,73 @@ class MoxEngine:
             if not rep.ok:
                 last_err = rep.error_msg
                 continue
-            _ = (tr_s, tr_ns, tr_a)
-            prev = self.experts.get(exp.name)
-            improves_prev = prev is None or (rep.mae_gain > (prev.baseline_mae - prev.heldout_mae) + 1e-5)
-            # Strictly require positive held-out MAE gain — never accept a net-worse expert!
-            if rep.mae_gain > 1e-5 and improves_prev:
-                self.experts[exp.name] = CompiledExpert(
-                    name=exp.name,
-                    claims=exp.claims,
-                    code=exp.code,
-                    predict_fn=exp.predict_fn,
-                    heldout_mae=rep.expert_mae,
-                    baseline_mae=rep.baseline_mae,
-                    event_f1=rep.nonzero_f1,
-                )
-                self.library.save_expert(
-                    name=exp.name,
-                    claims=exp.claims,
-                    code=exp.code,
-                    baseline_mae=rep.baseline_mae,
-                    expert_mae=rep.expert_mae,
-                    mae_gain=rep.mae_gain,
-                    event_f1=rep.nonzero_f1,
-                    generation=gen_idx,
-                )
-                return rep
+            prev_gain = (
+                (existing_for_field.baseline_mae - existing_for_field.heldout_mae)
+                if existing_for_field is not None
+                else 0.0
+            )
+            # Strictly require positive held-out MAE gain AND beat any prior expert for this exact name/field!
+            if rep.mae_gain > 1e-5 and (existing_for_field is None or rep.mae_gain > prev_gain + 1e-5):
+                return exp, rep
             last_err = (
-                f"Did not beat zero-delta baseline on held-out transitions:\n{rep.to_markdown()}\n"
-                f"Top misses: {rep.top_misses[:4]}"
+                f"Did not improve held-out MAE (gain={rep.mae_gain:+.4f}, target>{prev_gain:.4f}):\n"
+                f"{rep.to_markdown()}\nTop misses: {rep.top_misses[:4]}"
             )
         return None
+
+    def _synthesize_macro(self, *, gen_idx: int) -> CompiledMacro | None:
+        if self._last_states is None or self._last_views is None or self._last_mobs is None:
+            return None
+        existing = ", ".join(f"`{m.name}`" for m in self.macros.values()) or "(none yet)"
+        exp_md = ", ".join(f"`{e.name}`({list(e.claims)})" for e in self.experts.values()) or "(none yet)"
+        ach_md = ""
+        if self.last_eval.get("achievement_rates"):
+            ar = self.last_eval["achievement_rates"]
+            zero = [k for k, v in ar.items() if v <= 0.0][:12]
+            done = [f"{k}:{v:.0%}" for k, v in sorted(ar.items(), key=lambda kv: -kv[1]) if v > 0.0][:8]
+            ach_md = f"Unlocked: {', '.join(done) or '(none)'} | Zero yet: {', '.join(zero)}"
+        user_msg = "\n\n".join(
+            p
+            for p in [
+                self.adapter.schema.to_markdown(),
+                f"Existing Macros: {existing}",
+                f"Verified PoE Experts: {exp_md}",
+                ach_md,
+                "Write ONE clean, reusable Macro-Action (`MACRO_NAME`, `can_run(obs, view, mobs)`, `step(obs, view, mobs) -> int`) "
+                "that navigates toward or executes a useful interaction using the local `(H, W)` view & `obs` dict.",
+            ]
+            if p
+        )
+        try:
+            raw = self.llm(MACRO_SYSTEM_PROMPT, user_msg, "macro")
+        except LLMAbortError as exc:
+            _LOG.warning("g%d macro LLM aborted: %s", gen_idx, exc)
+            return None
+        mac, errs = load_macro(extract_python_block(raw))
+        if mac is None:
+            _LOG.warning("g%d invalid macro: %s", gen_idx, errs)
+            return None
+        # Smoke-verify on 128 real states/views (0 exceptions, valid action IDs, fires at least once!)
+        fields = self.adapter.schema.scalar_fields
+        n_chk = min(128, int(self._last_states.shape[0]))
+        n_act = self.adapter.schema.num_actions
+        fired = 0
+        for i in range(n_chk):
+            sd = {fields[j]: float(self._last_states[i, j]) for j in range(len(fields))}
+            try:
+                if bool(mac.can_run_fn(sd, self._last_views[i], self._last_mobs[i])):
+                    a = int(mac.step_fn(sd, self._last_views[i], self._last_mobs[i]))
+                    if not (0 <= a < n_act):
+                        return None
+                    fired += 1
+            except Exception as exc:
+                _LOG.warning("g%d macro `%s` raised during smoke: %s", gen_idx, mac.name, exc)
+                return None
+        if fired == 0:
+            return None
+        self.macros[mac.name] = mac
+        self.library.save_macro(name=mac.name, code=mac.code, generation=gen_idx)
+        return mac
 
     def _synthesize_value(self, *, gen_idx: int) -> tuple[bool, dict[str, Any] | None]:
         schema_md = self.adapter.schema.to_markdown()
@@ -226,6 +275,7 @@ class MoxEngine:
             f"- `{e.name}` claims={list(e.claims)} MAE={e.heldout_mae:.4f} F1={e.event_f1:.2f}"
             for e in self.experts.values()
         ) or "(none yet)"
+        mac_md = ", ".join(f"`{m.name}`" for m in self.macros.values()) or "(none yet)"
         ach_md = ""
         if self.last_eval.get("achievement_rates"):
             ar = self.last_eval["achievement_rates"]
@@ -237,9 +287,10 @@ class MoxEngine:
             for p in [
                 schema_md,
                 f"### Verified PoE Experts\n{exp_md}",
+                f"### Active Macros\n{mac_md}",
                 ach_md,
                 f"### Current Best Value Function\n```python\n{self.value_code}\n```",
-                "Write an improved `value(state: dict[str, float]) -> float` aligned with what our PoE Experts actually predict and long-horizon achievement progression.",
+                "Write an improved `value(state: dict[str, float]) -> float` aligned with what our PoE Experts predict and long-horizon achievement progression.",
             ]
             if p
         )
@@ -315,6 +366,10 @@ class MoxEngine:
                 action_fn=_eps_step,
             )
         self.replay.add(batch)
+        if batch.views is not None and batch.mobs is not None:
+            self._last_states = batch.states[:256]
+            self._last_views = batch.views[:256]
+            self._last_mobs = batch.mobs[:256]
 
         # 2. Disjoint train/holdout split & bank surprise measurement
         tr_idx, ho_idx = self.replay.split_indices(seed=gen_idx)
@@ -332,21 +387,27 @@ class MoxEngine:
         )
         mean_surp = float(surp.mean()) if len(surp) else 0.0
 
-        # 3. Synthesize PoE Experts on diverse, reward-aware surprise clusters (skip cooling-down fields)
+        # 3. Parallel PoE Expert synthesis across diverse reward-aware clusters (refine in-place per field!)
         skip_f = {fn for fn, exp_g in self._field_cooldown.items() if gen_idx < exp_g}
+        k_exp = max(1, int(self.cfg.experts_per_gen))
         clusters = build_surprise_clusters(
             states=tr_s,
             next_states=tr_ns,
             actions=tr_a,
             rewards=tr_r,
             schema=self.adapter.schema,
-            top_k=max(2, self.cfg.experts_per_gen * 2),
+            top_k=k_exp,
             examples_per_cluster=5,
             skip_fields=skip_f,
             prefer_one_per_field=True,
         )
-        accepted: list[str] = []
-        for cl in clusters[: max(1, self.cfg.experts_per_gen)]:
+        existing_md = (
+            ", ".join(f"`{e.name}`(claims={list(e.claims)}, F1={e.event_f1:.2f})" for e in self.experts.values())
+            or "(none yet)"
+        )
+        drafts: list[tuple[str, CompiledExpert, ExpertReport]] = []
+        tasks: list[tuple[str, str, str, CompiledExpert | None]] = []
+        for cl in clusters[:k_exp]:
             contrast_md = format_no_change_contrast(
                 states=tr_s,
                 next_states=tr_ns,
@@ -355,24 +416,64 @@ class MoxEngine:
                 field_name=cl.field_name,
                 action_id=cl.action_id,
             )
-            rep = self._synthesize_expert(
-                gen_idx=gen_idx,
-                cluster_md=cl.to_markdown(),
-                contrast_md=contrast_md,
-                field_name=cl.field_name,
-                tr_s=tr_s,
-                tr_ns=tr_ns,
-                tr_a=tr_a,
-                ho_s=ho_s,
-                ho_ns=ho_ns,
-                ho_a=ho_a,
-            )
-            if rep is not None:
-                accepted.append(f"{rep.name}(+{rep.mae_gain:.3f},F1={rep.nonzero_f1:.2f})")
-            # Cooldown ensures we sweep across ALL fields instead of hammering one unobservable field
+            ex_match = next((e for e in self.experts.values() if cl.field_name in e.claims and len(e.claims) <= 3), None)
+            tasks.append((cl.field_name, cl.to_markdown(), contrast_md, ex_match))
             self._field_cooldown[cl.field_name] = gen_idx + 2
 
-        # 4. Synthesize / refine Value function and evaluate CausalPlanner on unseen seeds
+        if len(tasks) == 1:
+            fn, cmd, ctd, exm = tasks[0]
+            r = self._draft_expert_candidate(
+                gen_idx=gen_idx, cluster_md=cmd, contrast_md=ctd, field_name=fn,
+                existing_for_field=exm, existing_md=existing_md, ho_s=ho_s, ho_ns=ho_ns, ho_a=ho_a,
+            )
+            if r is not None:
+                drafts.append((fn, r[0], r[1]))
+        elif tasks:
+            with ThreadPoolExecutor(max_workers=len(tasks)) as pool_ex:
+                futs = {
+                    pool_ex.submit(
+                        self._draft_expert_candidate,
+                        gen_idx=gen_idx, cluster_md=cmd, contrast_md=ctd, field_name=fn,
+                        existing_for_field=exm, existing_md=existing_md, ho_s=ho_s, ho_ns=ho_ns, ho_a=ho_a,
+                    ): fn
+                    for fn, cmd, ctd, exm in tasks
+                }
+                for fut in as_completed(futs):
+                    r = fut.result()
+                    if r is not None:
+                        drafts.append((futs[fut], r[0], r[1]))
+
+        accepted: list[str] = []
+        for _fn, exp, rep in drafts:
+            self.experts[exp.name] = CompiledExpert(
+                name=exp.name,
+                claims=exp.claims,
+                code=exp.code,
+                predict_fn=exp.predict_fn,
+                heldout_mae=rep.expert_mae,
+                baseline_mae=rep.baseline_mae,
+                event_f1=rep.nonzero_f1,
+            )
+            self.library.save_expert(
+                name=exp.name,
+                claims=exp.claims,
+                code=exp.code,
+                baseline_mae=rep.baseline_mae,
+                expert_mae=rep.expert_mae,
+                mae_gain=rep.mae_gain,
+                event_f1=rep.nonzero_f1,
+                generation=gen_idx,
+            )
+            accepted.append(f"{exp.name}(+{rep.mae_gain:.3f},F1={rep.nonzero_f1:.2f})")
+
+        # 4. Synthesize Macro-Action (optional per gen)
+        accepted_macros: list[str] = []
+        for _ in range(max(0, int(self.cfg.macros_per_gen))):
+            mac = self._synthesize_macro(gen_idx=gen_idx)
+            if mac is not None:
+                accepted_macros.append(mac.name)
+
+        # 5. Synthesize / refine Value function and evaluate CausalPlanner on unseen seeds
         val_improved = False
         ev: dict[str, Any] = self.last_eval
         if self.experts:
@@ -385,7 +486,10 @@ class MoxEngine:
         max_ach = int(ev.get("max_achievements", 0)) if ev else 0
         elapsed = time.monotonic() - t0
         cost = self.usage.cost_usd - cost0
-        summary = f"experts+={accepted or ['none']} val_prom={val_improved} surp={mean_surp:.3f} ach={mean_ach:.2f}(max={max_ach}) ret={mean_ret:.2f}"
+        summary = (
+            f"exp+={accepted or ['none']} mac+={accepted_macros or ['none']} val_prom={val_improved} "
+            f"surp={mean_surp:.3f} ach={mean_ach:.2f}(max={max_ach}) ret={mean_ret:.2f}"
+        )
         self.library.save_generation(
             gen_idx=gen_idx,
             phase="TRIAD",
@@ -404,6 +508,7 @@ class MoxEngine:
             n_experts=len(self.experts),
             n_macros=len(self.macros),
             accepted_experts=accepted,
+            accepted_macros=accepted_macros,
             mean_surprise=mean_surp,
             mean_return=mean_ret,
             mean_achievements=mean_ach,
@@ -412,15 +517,3 @@ class MoxEngine:
             elapsed_secs=elapsed,
             summary=summary,
         )
-
-    def run_campaign(self, *, start_gen: int = 1, generations: int = 10) -> list[MoxGenResult]:
-        out: list[MoxGenResult] = []
-        for g in range(int(start_gen), int(start_gen) + max(0, int(generations))):
-            res = self.run_generation(g)
-            out.append(res)
-            print(
-                f"[MOX g{g:02d}] exp={res.n_experts} mac={res.n_macros} "
-                f"surp={res.mean_surprise:.3f} ach={res.mean_achievements:.2f}(max={res.max_achievements}) "
-                f"ret={res.mean_return:.2f} {res.elapsed_secs:.1f}s ${res.cost_usd:.4f} | {res.accepted_experts}"
-            )
-        return out

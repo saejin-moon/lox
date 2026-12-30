@@ -187,6 +187,7 @@ class CraftaxClassicAdapter:
         self._params = self._env.default_params
         self._v_reset = jax.jit(jax.vmap(self._env.reset, in_axes=(0, None)))
         self._v_step = jax.jit(jax.vmap(self._env.step, in_axes=(0, 0, 0, None)))
+        self._scan_cache: dict[tuple[int, int], Any] = {}
 
         acts = tuple(ActionSpec(int(a.value), str(a.name)) for a in cc.Action)
         blks = tuple(str(b.name) for b in cc.BlockType)
@@ -215,15 +216,19 @@ class CraftaxClassicAdapter:
         n_act = self._schema.num_actions
         env_step = self._v_step
 
-        def _body(carry: Any, step_key: Any) -> Any:
-            obs, state = carry
-            k_act, k_env = jax.random.split(step_key)
-            actions = jax.random.randint(k_act, (num_envs,), 0, n_act, dtype=jnp.int32)
-            step_keys = jax.random.split(k_env, num_envs)
-            next_obs, next_state, reward, done, _info = env_step(step_keys, state, actions, self._params)
-            return (next_obs, next_state), (obs, actions, next_obs, reward, done)
+        cache_key = (int(num_envs), int(num_steps))
+        scan_fn = self._scan_cache.get(cache_key)
+        if scan_fn is None:
+            def _body(carry: Any, step_key: Any) -> Any:
+                obs, state = carry
+                ka, ke = jax.random.split(step_key)
+                act = jax.random.randint(ka, (num_envs,), 0, n_act, dtype=jnp.int32)
+                step_keys = jax.random.split(ke, num_envs)
+                next_obs, next_state, reward, done, _info = env_step(step_keys, state, act, self._params)
+                return (next_obs, next_state), (obs, act, next_obs, reward, done)
 
-        scan_fn = jax.jit(lambda init_obs, init_st, keys: jax.lax.scan(_body, (init_obs, init_st), keys))
+            scan_fn = jax.jit(lambda init_obs, init_st, keys: jax.lax.scan(_body, (init_obs, init_st), keys))
+            self._scan_cache[cache_key] = scan_fn
         rng = jax.random.PRNGKey(int(seed))
         k_reset, k_scan = jax.random.split(rng)
         obs0, st0 = self._v_reset(jax.random.split(k_reset, num_envs), self._params)

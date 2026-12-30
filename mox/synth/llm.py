@@ -154,9 +154,10 @@ class MoxLLMConfig:
     model: str = "deepseek/deepseek-v4.1-flash-1214"
     base_url: str | None = None
     api_key: str | None = None
-    max_tokens: int = 24576
+    max_tokens: int = 16384
+    reasoning_effort: str | None = "low"
     reasoning_max_tokens: int = 32768
-    reasoning_timeout_secs: float = 120.0
+    reasoning_timeout_secs: float = 90.0
     temperature: float = 0.25
 
     def make_caller(
@@ -187,8 +188,11 @@ class MoxLLMConfig:
                 "temperature": float(self.temperature),
                 "stream": True,
             }
-            if self.provider.strip().lower() == "openrouter" and self.reasoning_max_tokens > 0:
-                payload["reasoning"] = {"max_tokens": int(self.reasoning_max_tokens)}
+            if self.provider.strip().lower() == "openrouter":
+                if self.reasoning_effort:
+                    payload["reasoning"] = {"effort": str(self.reasoning_effort)}
+                elif self.reasoning_max_tokens > 0:
+                    payload["reasoning"] = {"max_tokens": int(self.reasoning_max_tokens)}
 
             content = ""
             reasoning = ""

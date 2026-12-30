@@ -142,6 +142,8 @@ def predict(state: dict[str, float], action: int) -> tuple[dict[str, float], flo
         _ = (sys_p, usr_p)
         if role == "expert":
             return f"```python\n{expert_code}\n```"
+        if role == "macro":
+            return "```python\nMACRO_NAME = 'act_do'\ndef can_run(o, v, m): return True\ndef step(o, v, m): return 5\n```"
         return "```python\ndef value(state):\n    return state.get('wood', 0.0) * 2.0 + state.get('health', 0.0)\n```"
 
     eng = MoxEngine(
@@ -152,6 +154,7 @@ def predict(state: dict[str, float], action: int) -> tuple[dict[str, float], flo
             eval_envs=4,
             eval_max_steps=20,
             experts_per_gen=1,
+            macros_per_gen=1,
         ),
         adapter=adapter,
         library=lib,
@@ -159,4 +162,5 @@ def predict(state: dict[str, float], action: int) -> tuple[dict[str, float], flo
     )
     res = eng.run_generation(1)
     assert res.gen_idx == 1
+    assert res.n_macros == 1
     assert lib.load_best_value() is not None
