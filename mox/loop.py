@@ -101,6 +101,7 @@ class MoxEngine:
         self.best_score: tuple[float, float] = (-1.0, -1e9)
         self.last_eval: dict[str, Any] = {}
         self.current_gen: int = 0
+        self._field_cooldown: dict[str, int] = {}
         self._load_existing()
 
     def _load_existing(self) -> None:
@@ -190,8 +191,9 @@ class MoxEngine:
                 continue
             _ = (tr_s, tr_ns, tr_a)
             prev = self.experts.get(exp.name)
-            improves_prev = prev is None or (rep.mae_gain > (prev.baseline_mae - prev.heldout_mae) + 1e-5) or (rep.nonzero_f1 > prev.event_f1 + 0.02)
-            if (rep.mae_gain > 1e-5 or rep.nonzero_f1 > 0.10) and improves_prev:
+            improves_prev = prev is None or (rep.mae_gain > (prev.baseline_mae - prev.heldout_mae) + 1e-5)
+            # Strictly require positive held-out MAE gain — never accept a net-worse expert!
+            if rep.mae_gain > 1e-5 and improves_prev:
                 self.experts[exp.name] = CompiledExpert(
                     name=exp.name,
                     claims=exp.claims,
@@ -330,7 +332,8 @@ class MoxEngine:
         )
         mean_surp = float(surp.mean()) if len(surp) else 0.0
 
-        # 3. Synthesize PoE Experts on top real surprise clusters
+        # 3. Synthesize PoE Experts on diverse, reward-aware surprise clusters (skip cooling-down fields)
+        skip_f = {fn for fn, exp_g in self._field_cooldown.items() if gen_idx < exp_g}
         clusters = build_surprise_clusters(
             states=tr_s,
             next_states=tr_ns,
@@ -339,6 +342,8 @@ class MoxEngine:
             schema=self.adapter.schema,
             top_k=max(2, self.cfg.experts_per_gen * 2),
             examples_per_cluster=5,
+            skip_fields=skip_f,
+            prefer_one_per_field=True,
         )
         accepted: list[str] = []
         for cl in clusters[: max(1, self.cfg.experts_per_gen)]:
@@ -364,6 +369,8 @@ class MoxEngine:
             )
             if rep is not None:
                 accepted.append(f"{rep.name}(+{rep.mae_gain:.3f},F1={rep.nonzero_f1:.2f})")
+            # Cooldown ensures we sweep across ALL fields instead of hammering one unobservable field
+            self._field_cooldown[cl.field_name] = gen_idx + 2
 
         # 4. Synthesize / refine Value function and evaluate CausalPlanner on unseen seeds
         val_improved = False

@@ -52,6 +52,8 @@ def build_surprise_clusters(
     focus_fields: tuple[str, ...] | None = None,
     top_k: int = 5,
     examples_per_cluster: int = 5,
+    skip_fields: set[str] | None = None,
+    prefer_one_per_field: bool = True,
 ) -> list[SurpriseCluster]:
     """Finds top `(field, action)` clusters where real deltas occur or surprise is highest."""
     fields = schema.scalar_fields
@@ -59,29 +61,57 @@ def build_surprise_clusters(
     if n == 0:
         return []
     fidx = {f: i for i, f in enumerate(fields)}
-    targets = [f for f in (focus_fields if focus_fields else fields) if f in fidx]
+    targets = [
+        f
+        for f in (focus_fields if focus_fields else fields)
+        if f in fidx and (not skip_fields or f not in skip_fields)
+    ]
+    if not targets:
+        targets = [f for f in (focus_fields if focus_fields else fields) if f in fidx]
     if not targets:
         return []
 
     actual = next_states - states
     err_sum: dict[tuple[str, int], float] = defaultdict(float)
+    r_corr: dict[tuple[str, int], float] = defaultdict(float)
     cnt: Counter[tuple[str, int]] = Counter()
     buckets: dict[tuple[str, int], list[int]] = defaultdict(list)
 
     for i in range(n):
         a = int(actions[i])
         w = float(surprise[i]) if surprise is not None else 1.0
+        rw = abs(float(rewards[i]))
         for fn in targets:
             fi = fidx[fn]
             dv = abs(float(actual[i, fi]))
             if dv > 1e-3:
                 key = (fn, a)
-                err_sum[key] += dv * (1.0 + w)
+                # Slightly boost clusters that co-occur with non-zero reward (pure signal, zero game rules!)
+                err_sum[key] += (dv * (1.0 + w)) + 2.0 * rw
+                r_corr[key] += rw
                 cnt[key] += 1
                 if len(buckets[key]) < 64:
                     buckets[key].append(i)
 
-    ranked = sorted(err_sum.items(), key=lambda kv: -kv[1])[: max(1, int(top_k))]
+    # Order reward-linked clusters first, then total weighted surprise; optionally one per field for diversity.
+    ordered_keys = sorted(err_sum.items(), key=lambda kv: (-(r_corr[kv[0]] > 0.0), -kv[1]))
+    ranked: list[tuple[tuple[str, int], float]] = []
+    seen_fields: set[str] = set()
+    for item in ordered_keys:
+        fn = item[0][0]
+        if prefer_one_per_field and fn in seen_fields:
+            continue
+        seen_fields.add(fn)
+        ranked.append(item)
+        if len(ranked) >= max(1, int(top_k)):
+            break
+    if len(ranked) < max(1, int(top_k)):
+        picked_keys = {k for k, _ in ranked}
+        for item in ordered_keys:
+            if item[0] not in picked_keys:
+                ranked.append(item)
+                if len(ranked) >= max(1, int(top_k)):
+                    break
     out: list[SurpriseCluster] = []
     for (fn, aid), es in ranked:
         idxs = buckets[(fn, aid)]
