@@ -352,10 +352,13 @@ class CraftaxClassicAdapter:
             ep_return += np.where(active, r_np, 0.0)
             ep_len += active.astype(np.int32)
             # Capture achievements on finishing step (auto_reset clears state.achievements after done!)
+            # Note: Craftax emits info["Achievements/*"] scaled 0..100, while state.achievements is 0..1.
             for ai, aname in enumerate(self._schema.achievement_names):
                 key = f"Achievements/{aname.lower()}"
                 if key in info:
                     vals = np.asarray(info[key], dtype=np.float32)
+                    if float(vals.max()) > 1.0:
+                        vals = vals / 100.0
                     ep_ach[:, ai] = np.where(active & d_np, vals, ep_ach[:, ai])
             # Also record live achievements for episodes that reach max_steps without dying
             live_ach = np.asarray(state.achievements, dtype=np.float32)

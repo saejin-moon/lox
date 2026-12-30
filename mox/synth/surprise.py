@@ -53,6 +53,7 @@ def build_surprise_clusters(
     top_k: int = 5,
     examples_per_cluster: int = 5,
     skip_fields: set[str] | None = None,
+    uncovered_fields: set[str] | None = None,
     prefer_one_per_field: bool = True,
 ) -> list[SurpriseCluster]:
     """Finds top `(field, action)` clusters where real deltas occur or surprise is highest."""
@@ -93,8 +94,15 @@ def build_surprise_clusters(
                 if len(buckets[key]) < 64:
                     buckets[key].append(i)
 
-    # Order reward-linked clusters first, then total weighted surprise; optionally one per field for diversity.
-    ordered_keys = sorted(err_sum.items(), key=lambda kv: (-(r_corr[kv[0]] > 0.0), -kv[1]))
+    # Order uncovered fields & reward-linked clusters first, then total weighted surprise.
+    ordered_keys = sorted(
+        err_sum.items(),
+        key=lambda kv: (
+            -(r_corr[kv[0]] > 0.0),
+            -(bool(uncovered_fields) and kv[0][0] in uncovered_fields),
+            -kv[1],
+        ),
+    )
     ranked: list[tuple[tuple[str, int], float]] = []
     seen_fields: set[str] = set()
     for item in ordered_keys:

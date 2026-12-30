@@ -24,6 +24,7 @@ from mox.core import (
     load_macro,
     load_value_fn,
 )
+from mox.critic import JaxValueCritic
 from mox.env.protocol import BatchedEnvAdapter
 from mox.synth import (
     EXPERT_SYSTEM_PROMPT,
@@ -60,6 +61,8 @@ class MoxConfig:
     epsilon_explore: float = 0.25
     replay_max: int = 120_000
     grade_limit: int = 2_500
+    use_critic: bool = True
+    critic_steps: int = 250
 
 
 @dataclass(frozen=True)
@@ -109,6 +112,9 @@ class MoxEngine:
         self._last_views: np.ndarray | None = None
         self._last_mobs: np.ndarray | None = None
         self._last_states: np.ndarray | None = None
+        self.critic: JaxValueCritic | None = None
+        self.critic_weight: float = 0.0
+        self.last_critic_loss: float = 0.0
         self._load_existing()
 
     def _load_existing(self) -> None:
@@ -137,12 +143,24 @@ class MoxEngine:
                 self.value_fn = vfn
                 self.best_score = (float(bv["mean_achievements"]), float(bv["mean_return"]))
 
+    def _active_value_fn(self) -> Any:
+        base_fn = self.value_fn
+        crit = self.critic
+        cw = float(self.critic_weight)
+        if crit is None or cw <= 0.0:
+            return base_fn
+
+        def _hybrid(state: dict[str, float]) -> float:
+            return float(base_fn(state)) + cw * crit.predict_state(state)
+
+        return _hybrid
+
     def _make_planner(self) -> CausalPlanner:
         return CausalPlanner(
             num_actions=self.adapter.schema.num_actions,
             fields=self.adapter.schema.scalar_fields,
             experts=list(self.experts.values()),
-            value_fn=self.value_fn,
+            value_fn=self._active_value_fn(),
             macros=list(self.macros.values()),
             horizon=self.cfg.planner_horizon,
             beam_width=self.cfg.planner_beam,
@@ -247,9 +265,9 @@ class MoxEngine:
         if mac is None:
             _LOG.warning("g%d invalid macro: %s", gen_idx, errs)
             return None
-        # Smoke-verify on 128 real states/views (0 exceptions, valid action IDs, fires at least once!)
+        # Smoke-verify on up to 2,048 real states/views (0 exceptions, valid action IDs, fires at least once!)
         fields = self.adapter.schema.scalar_fields
-        n_chk = min(128, int(self._last_states.shape[0]))
+        n_chk = min(2048, int(self._last_states.shape[0]))
         n_act = self.adapter.schema.num_actions
         fired = 0
         for i in range(n_chk):
@@ -258,12 +276,14 @@ class MoxEngine:
                 if bool(mac.can_run_fn(sd, self._last_views[i], self._last_mobs[i])):
                     a = int(mac.step_fn(sd, self._last_views[i], self._last_mobs[i]))
                     if not (0 <= a < n_act):
+                        _LOG.warning("g%d macro `%s` returned invalid action %d", gen_idx, mac.name, a)
                         return None
                     fired += 1
             except Exception as exc:
                 _LOG.warning("g%d macro `%s` raised during smoke: %s", gen_idx, mac.name, exc)
                 return None
         if fired == 0:
+            _LOG.warning("g%d macro `%s` never fired across %d states", gen_idx, mac.name, n_chk)
             return None
         self.macros[mac.name] = mac
         self.library.save_macro(name=mac.name, code=mac.code, generation=gen_idx)
@@ -367,9 +387,10 @@ class MoxEngine:
             )
         self.replay.add(batch)
         if batch.views is not None and batch.mobs is not None:
-            self._last_states = batch.states[:256]
-            self._last_views = batch.views[:256]
-            self._last_mobs = batch.mobs[:256]
+            n_keep = min(2048, int(batch.states.shape[0]))
+            self._last_states = batch.states[:n_keep]
+            self._last_views = batch.views[:n_keep]
+            self._last_mobs = batch.mobs[:n_keep]
 
         # 2. Disjoint train/holdout split & bank surprise measurement
         tr_idx, ho_idx = self.replay.split_indices(seed=gen_idx)
@@ -387,8 +408,10 @@ class MoxEngine:
         )
         mean_surp = float(surp.mean()) if len(surp) else 0.0
 
-        # 3. Parallel PoE Expert synthesis across diverse reward-aware clusters (refine in-place per field!)
+        # 3. Parallel PoE Expert synthesis across diverse uncovered/reward-aware clusters (refine in-place per field!)
         skip_f = {fn for fn, exp_g in self._field_cooldown.items() if gen_idx < exp_g}
+        covered_f = {c for e in self.experts.values() for c in e.claims}
+        uncovered_f = {f for f in fields if f not in covered_f}
         k_exp = max(1, int(self.cfg.experts_per_gen))
         clusters = build_surprise_clusters(
             states=tr_s,
@@ -399,6 +422,7 @@ class MoxEngine:
             top_k=k_exp,
             examples_per_cluster=5,
             skip_fields=skip_f,
+            uncovered_fields=uncovered_f,
             prefer_one_per_field=True,
         )
         existing_md = (
@@ -481,13 +505,48 @@ class MoxEngine:
             if cand_ev is not None and (val_improved or not ev):
                 ev = cand_ev
 
+        # 5b. Phase 2: Train tiny JAX MLP Critic V_theta(s) on ReplayBuffer & test hybrid value on unseen seeds!
+        critic_tag = ""
+        if self.cfg.use_critic and self.experts and len(self.replay) >= 512:
+            if self.critic is None:
+                self.critic = JaxValueCritic(fields=fields, seed=gen_idx)
+            c_idx = np.arange(len(self.replay), dtype=np.int32)
+            cm = self.critic.fit(
+                states=self.replay.states[c_idx],
+                next_states=self.replay.next_states[c_idx],
+                rewards=self.replay.rewards[c_idx],
+                dones=self.replay.dones[c_idx],
+                steps=int(self.cfg.critic_steps),
+                seed=gen_idx,
+            )
+            self.last_critic_loss = cm.end_loss
+            prev_cw = self.critic_weight
+            self.critic_weight = 0.5
+            h_planner = self._make_planner()
+            h_ev = self.adapter.evaluate_policy(
+                step_fn=h_planner.step_batch,
+                num_envs=self.cfg.eval_envs,
+                max_steps=self.cfg.eval_max_steps,
+                seed=900_000 + gen_idx,
+            )
+            h_score = (float(h_ev["mean_achievements"]), float(h_ev["mean_return"]))
+            if h_score > (self.best_score[0] + 1e-6, self.best_score[1] + 1e-6):
+                self.best_score = h_score
+                self.last_eval = h_ev
+                ev = h_ev
+                val_improved = True
+                critic_tag = f" critic_prom(loss={cm.end_loss:.4f})"
+            else:
+                self.critic_weight = prev_cw
+                critic_tag = f" critic(loss={cm.end_loss:.4f},kept={prev_cw:.1f})"
+
         mean_ret = float(ev.get("mean_return", 0.0)) if ev else 0.0
         mean_ach = float(ev.get("mean_achievements", 0.0)) if ev else 0.0
         max_ach = int(ev.get("max_achievements", 0)) if ev else 0
         elapsed = time.monotonic() - t0
         cost = self.usage.cost_usd - cost0
         summary = (
-            f"exp+={accepted or ['none']} mac+={accepted_macros or ['none']} val_prom={val_improved} "
+            f"exp+={accepted or ['none']} mac+={accepted_macros or ['none']} val_prom={val_improved}{critic_tag} "
             f"surp={mean_surp:.3f} ach={mean_ach:.2f}(max={max_ach}) ret={mean_ret:.2f}"
         )
         self.library.save_generation(

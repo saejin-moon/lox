@@ -33,7 +33,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--api-key", default=None)
     p.add_argument("--reasoning-effort", default="low")
     p.add_argument("--reasoning-max-tokens", type=int, default=32768)
-    p.add_argument("--max-tokens", type=int, default=16384)
+    p.add_argument("--max-tokens", type=int, default=32768)
+    p.add_argument("--use-critic", action="store_true", default=True)
+    p.add_argument("--no-critic", action="store_false", dest="use_critic")
+    p.add_argument("--critic-steps", type=int, default=250)
     return p.parse_args(argv)
 
 
@@ -51,6 +54,8 @@ def main(argv: list[str] | None = None) -> int:
         planner_beam=int(args.beam),
         experts_per_gen=int(args.experts_per_gen),
         macros_per_gen=int(args.macros_per_gen),
+        use_critic=bool(args.use_critic),
+        critic_steps=int(args.critic_steps),
     )
     adapter = CraftaxClassicAdapter(env_name=cfg.env_name)
     library = MoxLibrary(db_path=cfg.db_path)

@@ -164,3 +164,20 @@ def predict(state: dict[str, float], action: int) -> tuple[dict[str, float], flo
     assert res.gen_idx == 1
     assert res.n_macros == 1
     assert lib.load_best_value() is not None
+
+    # Phase 2 JaxValueCritic learns simple reward signal & runs pure-NumPy inference fast
+    from mox.critic import JaxValueCritic
+
+    crit = JaxValueCritic(fields=SCALAR_FIELDS, hidden_dim=32, seed=0)
+    rng = np.random.default_rng(0)
+    cs = rng.normal(0.0, 0.5, size=(128, len(SCALAR_FIELDS))).astype(np.float32)
+    cns = cs.copy()
+    cr = np.where(cs[:, wi] > 0.0, 1.0, 0.0).astype(np.float32)
+    cd = np.zeros((128,), dtype=bool)
+    cm = crit.fit(states=cs, next_states=cns, rewards=cr, dones=cd, steps=80, batch_size=64, seed=1)
+    assert cm.steps == 80 and np.isfinite(cm.end_loss)
+    hi = {f: 0.0 for f in SCALAR_FIELDS}
+    lo = {f: 0.0 for f in SCALAR_FIELDS}
+    hi["wood"] = 2.0
+    lo["wood"] = -2.0
+    assert crit.predict_state(hi) > crit.predict_state(lo)

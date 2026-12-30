@@ -154,7 +154,7 @@ class MoxLLMConfig:
     model: str = "deepseek/deepseek-v4.1-flash-1214"
     base_url: str | None = None
     api_key: str | None = None
-    max_tokens: int = 16384
+    max_tokens: int = 32768
     reasoning_effort: str | None = "low"
     reasoning_max_tokens: int = 32768
     reasoning_timeout_secs: float = 90.0
