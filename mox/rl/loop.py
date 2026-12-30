@@ -100,9 +100,19 @@ _CLASSIC_OBS_GUIDE = """\
 """
 
 _FULL_CRAFTAX_OBS_GUIDE = """\
-### Raw `Craftax-Symbolic-v1` Flat Obs Layout (`obs_dim = 8268`)
-- Symbolic flattened map view + player inventory/equipment/intrinsics/potions/spells/floor state (see `obs_dim`).
-- Prefer general progress signals, survival/energy stability, and inventory/state deltas without assuming Classic offsets.
+### Raw `Craftax-Symbolic-v1` Flat Obs Layout (`obs_dim = 8268`, `act_dim = 43`, 67 achievements, 9 floors)
+- `0..8217`: `(9, 11, 83)` local egocentric view masked by light (`all_map.flatten()`):
+  - channels `0..37`: one-hot `BlockType` (`2=GRASS,3=WATER,4=STONE,5=TREE,6=WOOD,7=PATH,8=COAL,9=IRON,10=DIAMOND,11=CRAFTING_TABLE,12=FURNACE,13=SAND,14=LAVA,15=PLANT,16=RIPE_PLANT,17=WALL,18=DARKNESS,19=WALL_MOSS,20=STALAGMITE,21=SAPPHIRE,22=RUBY,23=CHEST,24=FOUNTAIN,25=FIRE_GRASS,26=ICE_GRASS,27=GRAVEL,28=FIRE_TREE,29=ICE_SHRUB,30=ENCHANTMENT_TABLE_FIRE,31=ENCHANTMENT_TABLE_ICE,32=NECROMANCER,33=GRAVE,34=GRAVE2,35=GRAVE3,36=NECROMANCER_VULNERABLE`).
+  - channels `37..42`: one-hot `ItemType` (`37=NONE,38=TORCH,39=LADDER_DOWN,40=LADDER_UP,41=LADDER_DOWN_BLOCKED`).
+  - channels `42..82`: 5 mob classes x 8 types (`melee, passive, ranged, mob_proj, player_proj`).
+  - channel `82`: `light_map_view` binary mask (`> 0.05`).
+- `8217..8233` (16 floats, **note `sqrt(x)/10` for counts!**): `wood, stone, coal, iron, diamond, sapphire, ruby, sapling, torches, arrows` (`sqrt/10`), `books/2` (`8227`), `pickaxe/4` (`8228`), `sword/4` (`8229`), `sword_enchantment` (`8230`), `bow_enchantment` (`8231`), `bow` (`8232`).
+- `8233..8239` (6 floats): `sqrt(potions)/10`.
+- `8239..8248` (9 floats, scaled `/10.0`): `health, food, drink, energy, mana, xp, dexterity, strength, intelligence`.
+- `8248..8252` (4 floats): facing `direction` one-hot.
+- `8252..8256` (4 floats): `armour / 2.0`.
+- `8256..8260` (4 floats): `armour_enchantments`.
+- `8260..8268` (8 floats): `light_level, is_sleeping, is_resting, learned_spell_0, learned_spell_1, player_level/10.0, level_cleared, is_boss_vulnerable`.
 """
 
 
