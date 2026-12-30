@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from mox.archive import MoxLibrary
+from mox.bank import MoxLibrary
 from mox.core import (
     CausalPlanner,
     ReplayBuffer,

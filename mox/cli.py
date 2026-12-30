@@ -7,7 +7,7 @@ import sys
 
 from dotenv import load_dotenv
 
-from mox.archive import DEFAULT_MOX_DB, MoxLibrary
+from mox.bank import DEFAULT_MOX_DB, MoxLibrary
 from mox.env import CraftaxClassicAdapter
 from mox.loop import MoxConfig, MoxEngine
 from mox.synth import MoxLLMConfig, MoxUsage

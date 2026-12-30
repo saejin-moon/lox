@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 
-from mox.archive import MoxLibrary
+from mox.bank import MoxLibrary
 from mox.core import (
     CausalPlanner,
     CompiledExpert,
