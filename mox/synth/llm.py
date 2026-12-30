@@ -157,7 +157,7 @@ class MoxLLMConfig:
     max_tokens: int = 32768
     reasoning_effort: str | None = "low"
     reasoning_max_tokens: int = 32768
-    reasoning_timeout_secs: float = 90.0
+    reasoning_timeout_secs: float = 55.0
     temperature: float = 0.25
 
     def make_caller(

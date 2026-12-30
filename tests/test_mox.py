@@ -135,6 +135,22 @@ def predict(state: dict[str, float], action: int) -> tuple[dict[str, float], flo
     st_tree["front_block"] = 5.0
     assert planner.plan_one(st_tree, np.zeros((7, 9), dtype=np.uint8), np.zeros((7, 9, 4), dtype=np.uint8)) == 5
 
+    # Empirical delta fallback lets planner use uncovered-field transitions before an expert exists!
+    emp = np.zeros((17, len(SCALAR_FIELDS)), dtype=np.float32)
+    emp[6, FIELD_IDX["energy"]] = 1.0  # action 6 empirically boosts energy
+    val_e, _ = load_value_fn("def value(s):\n    return float(s.get('energy', 0.0)) * 3.0\n")
+    emp_planner = CausalPlanner(
+        num_actions=17,
+        fields=SCALAR_FIELDS,
+        experts=[],
+        value_fn=val_e,
+        empirical_deltas=emp,
+        horizon=2,
+        beam_width=4,
+        curiosity_weight=0.0,
+    )
+    assert emp_planner.plan_one({f: 0.0 for f in SCALAR_FIELDS}, np.zeros((7, 9), dtype=np.uint8), np.zeros((7, 9, 4), dtype=np.uint8)) == 6
+
     # Full MoxEngine 1-gen loop with fake LLM persists expert, value, and generation cleanly
     lib = MoxLibrary(str(tmp_path / "mox.duckdb"))
 

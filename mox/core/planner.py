@@ -23,6 +23,7 @@ class CausalPlanner:
         experts: list[CompiledExpert],
         value_fn: Any,
         macros: list[CompiledMacro] | None = None,
+        empirical_deltas: np.ndarray | None = None,
         horizon: int = 2,
         beam_width: int = 6,
         curiosity_weight: float = 0.05,
@@ -33,6 +34,7 @@ class CausalPlanner:
         self.experts = list(experts)
         self.value_fn = value_fn
         self.macros = list(macros or [])
+        self.empirical_deltas = empirical_deltas  # optional (num_actions, F) mean real delta fallback
         self.horizon = max(1, min(5, int(horizon)))
         self.beam_width = max(1, min(32, int(beam_width)))
         self.curiosity_weight = float(curiosity_weight)
@@ -46,12 +48,20 @@ class CausalPlanner:
             return -1e6
 
     def _apply_model(self, state: dict[str, float], action: int) -> tuple[dict[str, float], float]:
-        if not self.experts:
-            return state, 1.0
-        delta, unc = poe_predict_delta(self.experts, state, action)
-        if not delta:
+        delta, unc = poe_predict_delta(self.experts, state, action) if self.experts else ({}, 1.0)
+        emp = self.empirical_deltas
+        if emp is None and not delta:
             return state, unc
         nxt = dict(state)
+        if emp is not None and 0 <= action < int(emp.shape[0]):
+            row = emp[action]
+            fields = self.fields
+            for j in range(len(fields)):
+                fn = fields[j]
+                if fn not in delta:
+                    dv = float(row[j])
+                    if abs(dv) > 1e-4:
+                        nxt[fn] = nxt.get(fn, 0.0) + dv
         for k, dv in delta.items():
             nxt[k] = nxt.get(k, 0.0) + dv
         return nxt, unc
@@ -78,7 +88,7 @@ class CausalPlanner:
         cand_acts = self._candidate_actions(state, view, mobs)
         if len(cand_acts) == 1:
             return cand_acts[0]
-        if not self.experts:
+        if not self.experts and self.empirical_deltas is None:
             return cand_acts[0]
 
         # Beam entries: (score, first_action, cur_state)

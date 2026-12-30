@@ -23,9 +23,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--collect-steps", type=int, default=200)
     p.add_argument("--eval-envs", type=int, default=32)
     p.add_argument("--eval-max-steps", type=int, default=500)
-    p.add_argument("--horizon", type=int, default=2)
+    p.add_argument("--horizon", type=int, default=3)
     p.add_argument("--beam", type=int, default=6)
-    p.add_argument("--experts-per-gen", type=int, default=4)
+    p.add_argument("--experts-per-gen", type=int, default=3)
     p.add_argument("--macros-per-gen", type=int, default=1)
     p.add_argument("--provider", default="openrouter")
     p.add_argument("--model", default="deepseek/deepseek-v4.1-flash-1214")
@@ -36,7 +36,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-tokens", type=int, default=32768)
     p.add_argument("--use-critic", action="store_true", default=True)
     p.add_argument("--no-critic", action="store_false", dest="use_critic")
-    p.add_argument("--critic-steps", type=int, default=250)
+    p.add_argument("--critic-steps", type=int, default=400)
     return p.parse_args(argv)
 
 

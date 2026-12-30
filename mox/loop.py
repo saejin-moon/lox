@@ -109,6 +109,8 @@ class MoxEngine:
         self.last_eval: dict[str, Any] = {}
         self.current_gen: int = 0
         self._field_cooldown: dict[str, int] = {}
+        self._field_fails: dict[str, int] = {}
+        self._empirical_deltas: np.ndarray | None = None
         self._last_views: np.ndarray | None = None
         self._last_mobs: np.ndarray | None = None
         self._last_states: np.ndarray | None = None
@@ -155,6 +157,27 @@ class MoxEngine:
 
         return _hybrid
 
+    def _update_empirical_deltas(self) -> None:
+        """Pure 0-token online effect estimator: mean(next_state - state | action) for uncovered fields."""
+        n = len(self.replay)
+        if n < 32:
+            return
+        n_act = self.adapter.schema.num_actions
+        f_dim = len(self.adapter.schema.scalar_fields)
+        emp = np.zeros((n_act, f_dim), dtype=np.float32)
+        s = self.replay.states[:n]
+        ns = self.replay.next_states[:n]
+        a = self.replay.actions[:n]
+        diff = ns - s
+        for aid in range(n_act):
+            m = a == aid
+            cnt = int(m.sum())
+            if cnt >= 8:
+                mean_d = diff[m].mean(axis=0)
+                # Zero out tiny drift noise so planner only follows meaningful effects.
+                emp[aid] = np.where(np.abs(mean_d) >= 0.015, mean_d, 0.0)
+        self._empirical_deltas = emp
+
     def _make_planner(self) -> CausalPlanner:
         return CausalPlanner(
             num_actions=self.adapter.schema.num_actions,
@@ -162,6 +185,7 @@ class MoxEngine:
             experts=list(self.experts.values()),
             value_fn=self._active_value_fn(),
             macros=list(self.macros.values()),
+            empirical_deltas=self._empirical_deltas,
             horizon=self.cfg.planner_horizon,
             beam_width=self.cfg.planner_beam,
             curiosity_weight=self.cfg.curiosity_weight,
@@ -386,6 +410,7 @@ class MoxEngine:
                 action_fn=_eps_step,
             )
         self.replay.add(batch)
+        self._update_empirical_deltas()
         if batch.views is not None and batch.mobs is not None:
             n_keep = min(2048, int(batch.states.shape[0]))
             self._last_states = batch.states[:n_keep]
@@ -468,7 +493,10 @@ class MoxEngine:
                         drafts.append((futs[fut], r[0], r[1]))
 
         accepted: list[str] = []
+        accepted_fields: set[str] = set()
         for _fn, exp, rep in drafts:
+            accepted_fields.add(_fn)
+            self._field_fails[_fn] = 0
             self.experts[exp.name] = CompiledExpert(
                 name=exp.name,
                 claims=exp.claims,
@@ -489,6 +517,12 @@ class MoxEngine:
                 generation=gen_idx,
             )
             accepted.append(f"{exp.name}(+{rep.mae_gain:.3f},F1={rep.nonzero_f1:.2f})")
+        # Exponential cooldown on repeatedly failing/unobservable fields (2 -> 4 -> 8 gens).
+        for fn, _cmd, _ctd, _exm in tasks:
+            if fn not in accepted_fields:
+                nf = self._field_fails.get(fn, 0) + 1
+                self._field_fails[fn] = nf
+                self._field_cooldown[fn] = gen_idx + min(8, 2 ** nf)
 
         # 4. Synthesize Macro-Action (optional per gen)
         accepted_macros: list[str] = []
@@ -545,9 +579,18 @@ class MoxEngine:
         max_ach = int(ev.get("max_achievements", 0)) if ev else 0
         elapsed = time.monotonic() - t0
         cost = self.usage.cost_usd - cost0
+        ach_tag = ""
+        if ev and ev.get("achievement_rates"):
+            top_a = [
+                f"{k}:{v:.0%}"
+                for k, v in sorted(ev["achievement_rates"].items(), key=lambda kv: -kv[1])
+                if v > 0.0
+            ][:6]
+            if top_a:
+                ach_tag = f" top=[{','.join(top_a)}]"
         summary = (
             f"exp+={accepted or ['none']} mac+={accepted_macros or ['none']} val_prom={val_improved}{critic_tag} "
-            f"surp={mean_surp:.3f} ach={mean_ach:.2f}(max={max_ach}) ret={mean_ret:.2f}"
+            f"surp={mean_surp:.3f} ach={mean_ach:.2f}(max={max_ach}) ret={mean_ret:.2f}{ach_tag}"
         )
         self.library.save_generation(
             gen_idx=gen_idx,
